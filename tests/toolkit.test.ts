@@ -163,7 +163,7 @@ test("automatic route profiles keep their measured provider order", (t) => {
   });
   assert.equal(autoCandidates("context", "max", request)[0]?.nativeArguments?.mode, "advanced");
   assert.deepEqual(names("current"), [
-    "you_search", "exa_web_search_advanced_exa", "octen_search", "serper_news", "brave_news_search", "tavily_tavily_search", "deepseek_search", "vercel_deepseek_search",
+    "you_search", "exa_web_search_advanced_exa", "octen_news_search", "serper_news", "brave_news_search", "tavily_tavily_search", "deepseek_search", "vercel_deepseek_search",
   ]);
   const weekAgo = new Date(Date.now() - 604_800_000).toISOString().slice(0, 10);
   assert.deepEqual(autoCandidates("current", "balanced", request).slice(0, 6).map((item) => item.nativeArguments), [

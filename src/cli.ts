@@ -341,9 +341,12 @@ function readCallArguments(tool: string, positional: string[], inputSource: stri
 
 function formatQuotaRow(row: QuotaRow, verbose: boolean): string {
   const who = [row.tier, row.label].filter(Boolean).join(" ");
+  const source = row.account ? `account ${row.account}` : row.slot === null
+    ? "billing account"
+    : `slot ${row.slot} ${row.masked}${who ? ` [${who}]` : ""}`;
   const fields = Object.entries(row.quota ?? {}).map(([field, value]) => `${field}=${value}`).join(" ");
   if (!row.ok) {
-    return `${row.provider} slot ${row.slot} ${row.masked}${who ? ` [${who}]` : ""}  error: ${row.error ?? "unknown error"}`;
+    return `${row.provider} ${source}  error: ${row.error ?? "unknown error"}`;
   }
   const parts: string[] = [];
   if (row.displayRemaining !== undefined && row.displayUnit) {
@@ -352,12 +355,13 @@ function formatQuotaRow(row: QuotaRow, verbose: boolean): string {
     parts.push(`remaining=${row.remaining}${row.unit ? ` ${row.unit}` : ""}`);
   }
   if (row.planLimit !== undefined) parts.push(`limit=${row.planLimit}`);
+  if (row.billingMode === "invoice") parts.push("billing=invoice");
   if (row.billingPeriodEnd) parts.push(`resets=${row.billingPeriodEnd}`);
   if (row.lowBalance) parts.push("[LOW]");
   if (row.cached) parts.push("(cached)");
   if (verbose && fields) parts.push(fields);
   const detail = parts.join("  ").trim() || fields || "(no balance fields)";
-  return `${row.provider} slot ${row.slot} ${row.masked}${who ? ` [${who}]` : ""}  ${detail}`;
+  return `${row.provider} ${source}  ${detail}`;
 }
 
 /** Print what a model would read; --json prints the complete structured result instead. */

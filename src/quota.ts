@@ -1,5 +1,6 @@
+import { loadBillingCredential } from "./config.js";
 import { slotTier } from "./keys.js";
-import { redact } from "./provenance.js";
+import { redact, registerKnownSecrets } from "./provenance.js";
 import { KNOWN_ENDPOINT_SUFFIX, readLimitedText } from "./rest/base.js";
 import { keyFingerprint, maskKey, type QuotaUnit, type RotationStore } from "./rotation.js";
 import type { ProviderConfig } from "./types.js";
@@ -37,13 +38,18 @@ export interface QuotaEndpoint {
   isLowBalance?(data: unknown, remaining: number): boolean;
   /** When false, a 0 reading is recorded for display without benching the key (e.g. TinyFish $0 wallet with free daily tier). */
   exhaustOnZero?: boolean;
+  /** An account balance does not prove that a key-specific spending cap has reset. */
+  preserveStatusOnPositive?: boolean;
   /** Minimum interval between live reads when `!force`. */
   minCooldownMs?: number;
 }
 
 export interface QuotaRow {
   provider: string;
-  slot: number;
+  slot: number | null;
+  account?: string;
+  checkedAt?: number;
+  billingMode?: "prepaid" | "invoice";
   masked: string;
   tier?: string;
   label?: string;
@@ -213,6 +219,86 @@ function deepseekIsLowBalance(data: unknown, remaining: number): boolean {
 
 const bearer = (key: string): Record<string, string> => ({ Authorization: `Bearer ${key}` });
 
+const ACCOUNT_QUOTA_ENDPOINTS = {
+  exa: {
+    url: "https://admin-api.exa.ai/team-management/credits",
+    unit: "USD",
+    headers: (key) => ({ "x-api-key": key }),
+    remaining: (data) => numberAt(data, "credits_usd"),
+  },
+  parallel: {
+    url: "https://api.parallel.ai/account/service/v1/balance",
+    unit: "cents",
+    headers: bearer,
+    remaining: (data) => valueAt(data, "will_invoice") === true ? undefined : numberAt(data, "credit_balance_cents"),
+    display: (_data, remaining) => ({ remaining: remaining / 100, unit: "USD" }),
+  },
+} satisfies Record<string, QuotaEndpoint>;
+
+function accountEndpointFor(name: string, config: ProviderConfig): QuotaEndpoint | undefined {
+  if (name === "exa") return ACCOUNT_QUOTA_ENDPOINTS.exa;
+  if (config.integration.kind === "rest" && config.integration.adapter === "parallel") return ACCOUNT_QUOTA_ENDPOINTS.parallel;
+  return undefined;
+}
+
+export function accountQuotaStatus(provider: string, config: ProviderConfig, rotation: RotationStore): QuotaRow[] {
+  const accounts = config.billingAccounts;
+  if (!accounts) return [];
+  const rows = rotation.database().prepare(
+    "SELECT account, reading FROM billing_account WHERE provider = ?",
+  ).all(provider) as Array<{ account: string; reading: string }>;
+  return rows
+    .filter(({ account }) => Object.hasOwn(accounts, account))
+    .map(({ reading }) => JSON.parse(reading) as QuotaRow);
+}
+
+async function readAccountQuotas(
+  name: string,
+  config: ProviderConfig,
+  endpoint: QuotaEndpoint,
+  rotation: RotationStore | undefined,
+  options: ReadQuotaOptions,
+): Promise<QuotaRow[]> {
+  const rows: QuotaRow[] = [];
+  for (const [account, reference] of Object.entries(config.billingAccounts ?? {})) {
+    const base = { provider: name, slot: null, account, masked: "<account>" };
+    let row: QuotaRow;
+    try {
+      const key = loadBillingCredential(config, account, reference);
+      registerKnownSecrets([key]);
+      const response = await fetch(endpoint.url, {
+        headers: { Accept: "application/json", ...endpoint.headers(key) },
+        redirect: "error",
+        signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+      });
+      const text = await readLimitedText(response, MAX_QUOTA_RESPONSE_BYTES);
+      if (!response.ok) throw new Error(`HTTP ${response.status}: ${redact(text).slice(0, 160)}`);
+      const data = JSON.parse(text) as unknown;
+      const remaining = endpoint.remaining(data);
+      const display = remaining === undefined ? undefined : endpoint.display?.(data, remaining);
+      const invoice = endpoint === ACCOUNT_QUOTA_ENDPOINTS.parallel && valueAt(data, "will_invoice") === true;
+      if (remaining === undefined && !invoice) throw new Error("unexpected account balance response schema");
+      row = {
+        ...base, ok: true, checkedAt: Date.now(), billingMode: invoice ? "invoice" : "prepaid",
+        ...(remaining !== undefined ? {
+          remaining, unit: endpoint.unit,
+          lowBalance: computeLowBalance(remaining, endpoint.unit, undefined, display?.remaining, display?.unit),
+        } : {}),
+        ...(display ? { displayRemaining: display.remaining, displayUnit: display.unit } : {}),
+        quota: quotaFields(data),
+      };
+    } catch (error) {
+      row = { ...base, ok: false, checkedAt: Date.now(), error: formatQuotaError(error) };
+    }
+    rotation?.database().prepare(`
+      INSERT INTO billing_account(provider, account, reading) VALUES (?, ?, ?)
+      ON CONFLICT(provider, account) DO UPDATE SET reading = excluded.reading
+    `).run(name, account, JSON.stringify(row));
+    rows.push(row);
+  }
+  return rows;
+}
+
 export const QUOTA_ENDPOINTS: Record<string, QuotaEndpoint> = {
   serper: {
     url: "https://google.serper.dev/account",
@@ -250,6 +336,7 @@ export const QUOTA_ENDPOINTS: Record<string, QuotaEndpoint> = {
     headers: (key) => ({ "X-API-Key": key }),
     remaining: (data) => numberAt(data, "data.attributes.balance"),
     display: (_data, rem) => ({ remaining: Number((rem / 100).toFixed(2)), unit: "USD" }),
+    preserveStatusOnPositive: true,
   },
   tinyfish: {
     url: "https://agent.tinyfish.ai/v1/wallet",
@@ -471,6 +558,14 @@ export async function readQuota(
       error: "provider is disabled",
     }];
   }
+  const accountEndpoint = accountEndpointFor(name, config);
+  if (accountEndpoint) {
+    if (!Object.keys(config.billingAccounts ?? {}).length) {
+      throw new Error(`${name} requires a separate billingAccounts credential`);
+    }
+    return readAccountQuotas(name, config, accountEndpoint, rotation,
+      typeof optionsOrTimeout === "number" ? { timeoutMs: optionsOrTimeout } : optionsOrTimeout);
+  }
   const endpoint = quotaEndpointFor(name, config);
   if (!endpoint) {
     throw new Error(`${name} has no known balance endpoint (supported: ${Object.keys(QUOTA_ENDPOINTS).join(", ")})`);
@@ -579,7 +674,7 @@ export async function readQuota(
 
       rotation?.recordQuota(name, key, remaining, {
         exhaustOnZero: endpoint.exhaustOnZero !== false,
-        preserveStatusOnPositive: endpoint.exhaustOnZero === false,
+        preserveStatusOnPositive: endpoint.preserveStatusOnPositive ?? endpoint.exhaustOnZero === false,
         ...(unit !== undefined ? { unit } : {}),
       });
 
@@ -621,7 +716,8 @@ export async function readAllQuotas(
   const requested = options.providers !== undefined
     ? Array.from(new Set(options.providers))
     : Object.entries(configs)
-        .filter(([provider, config]) => config.enabled && Boolean(quotaEndpointFor(provider, config)))
+        .filter(([provider, config]) => config.enabled && (
+          Boolean(quotaEndpointFor(provider, config)) || Object.keys(config.billingAccounts ?? {}).length > 0))
         .map(([provider]) => provider);
 
   const perProviderOptions: ReadQuotaOptions = {
@@ -651,7 +747,7 @@ export async function readAllQuotas(
           error: "provider is disabled",
         }];
       }
-      if (!quotaEndpointFor(provider, config)) {
+      if (!quotaEndpointFor(provider, config) && !accountEndpointFor(provider, config)) {
         return [{
           provider,
           slot: 0,
@@ -659,6 +755,9 @@ export async function readAllQuotas(
           ok: false,
           error: `${provider} has no known balance endpoint (supported: ${Object.keys(QUOTA_ENDPOINTS).join(", ")})`,
         }];
+      }
+      if (accountEndpointFor(provider, config) && !Object.keys(config.billingAccounts ?? {}).length) {
+        return [{ provider, slot: null, masked: "<account>", ok: false, error: "no separate billingAccounts credential configured" }];
       }
       return readQuota(provider, config, rotation, perProviderOptions);
     }),

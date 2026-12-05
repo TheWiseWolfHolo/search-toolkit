@@ -44,5 +44,6 @@ Streamable HTTP authenticates with a bearer token whose SHA-256 hash is compared
 
 - Both `tools` and argument restrictions are enforced on direct calls, inside `provider_call`, and on `search_rotation_probe`; `provider_tools` hides disallowed tools.
 - `search_pool_status` live `refreshQuota: true` is restricted to owner callers.
+- Stored upstream error text, startup warnings, and account billing details are shown to owners. Client status reports counters and timestamps.
 - `POST /admin/reload` and `POST /admin/shutdown` require an owner token and are mounted only on loopback listeners (`127.0.0.1`, `::1`, `localhost`) when `SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS` is unset or contains only loopback hosts.
 - Requests are capped at 100 KiB and 10,000 JSON argument elements before schema validation, `X-Powered-By` is disabled, cross-origin requests are rejected unless allowed, and the `Host` header is validated case-insensitively when allowed hosts are set. Provider keys never leave the server.

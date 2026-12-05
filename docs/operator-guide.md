@@ -45,6 +45,8 @@ Keys are tracked in SQLite (`state.db`) by truncated SHA-256 fingerprint, so reo
 - `sticky`: stays on one key until it fails, minimizing upstream MCP sessions/subprocesses (AnySearch).
 - `drain`: always uses the first healthy key in configured order so older prepaid or resetting monthly balances are spent before top-ups (Parallel, Firecrawl).
 
+For a primary and backup key, put the primary first and set `strategy: "drain"`. The backup is eligible when the primary cannot serve the request. The primary takes precedence again when its cooldown ends.
+
 ### Failure Classification & Backoff
 
 | Failure | Key penalty | Key retries | Provider failover |
@@ -78,9 +80,19 @@ Automatic-route failures update a per-capability (`search`, `images`, `fetch`) E
 | TinyFish | `GET /v1/wallet` | `USD` | `exhaustOnZero: false` and `preserveStatusOnPositive: true`: a `$0` paid wallet never benches the separate free 1,000 URLs/day Fetch tier, and a `$10` wallet does not clear `free_allowance_exhausted` |
 | DeepSeek | `GET /user/balance` | `USD` / currency | Preserves per-currency fields without summing different currencies |
 | Vercel AI Gateway | `GET /v1/credits` | `USD` | `exhaustOnZero: false`: a `$0` credit balance still allows `$0` promo tools such as `vercel_parallel_fast` (hosted DeepSeek tools draw `$0.75/1k` from gateway credits on the `$0` default host model `nvidia/nemotron-3.5-lightning-free`; check Vercel AI Gateway pricing for current promo windows) |
-| Brave | Passive header tracking | `credits` | Reads monthly remaining quota from `X-RateLimit-Remaining` / `X-RateLimit-Limit` headers on live requests |
+| Exa | `GET /team-management/credits` | `USD` | Team Management service key |
+| Parallel | `GET /account/service/v1/balance` | `cents` | Account API OAuth access token. Invoice organizations are shown as invoiced. |
+| Brave | Passive header tracking | requests | Shows monthly request limits separately from balances. A zero monthly limit is displayed as unlimited. |
 
-Readings at or below zero mark the key `exhausted` (6h bench) unless `exhaustOnZero: false`. Confirmed billing 401/402 errors are surfaced as health warnings. Calling `search_pool_status` with `refreshQuota: true` triggers live reads for owner callers only.
+Set `billingAccounts` on Exa and Parallel to map account labels to `file:` or `env:` references. For example, `"billingAccounts": {"workspace": "file:secrets/exa-billing.key"}`. Billing credentials are read at refresh time. Exa uses a Team Management service key. Parallel uses a current Account API OAuth access token. Account readings are kept separately from search-key health and are visible to the owner. The CLI reports each account separately.
+
+A key balance at or below zero marks the key `exhausted` for six hours unless the provider has a separate free allowance. The status response marks readings that predate an exhaustion error as stale and reports each slot's balance in its own unit. Calling `search_pool_status` with `refreshQuota: true` triggers live reads for owner callers only.
+
+### Keyless providers and specialist retrieval
+
+`config.example.json` includes disabled examples for `parallel_mcp`, `you_mcp`, `tavily_keyless`, and `firecrawl_mcp`. Enable the providers to use their keyless tools. Balanced web search uses anonymous routes for short queries without domain or time filters. You.com tries its paid pool first when it is eligible. Balanced fetch can try Direct Markdown, Parallel and Firecrawl keyless before billed readers. Text-to-image search can use Parallel Fast when a language filter is absent. Tavily keyless uses the published REST access mode. Upstream free limits apply. The unified search counts both access routes to the same index as one source. Vercel Parallel Fast leaves automatic routing when the promotion ends on January 31, 2027 and remains available as a specialist tool.
+
+Quoted English queries in `exact` mode can use Exa Auto and keep results whose returned titles or passages contain every quoted phrase. News retrieval uses Octen's article search when that route is selected. Parallel Search and Extract accept `asOf` for separately provisioned Lookback accounts. TinyFish Fetch supports `includeValidators`, `ifNoneMatch`, and `ifModifiedSince`. For a conditional response, `validators[].notModified` signals that the caller's copy can be reused.
 
 ## HTTP Token Policies & Admin Controls
 

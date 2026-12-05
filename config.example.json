@@ -14,6 +14,33 @@
         "auth": { "kind": "header", "name": "x-api-key" }
       }
     },
+    "parallel_mcp": {
+      "enabled": false,
+      "auto": ["search", "images", "fetch"],
+      "keys": [],
+      "integration": { "kind": "remote_mcp", "url": "https://mcp.parallel.ai/mcp", "auth": { "kind": "none" } },
+      "toolPolicy": { "allow": ["web_search", "web_fetch", "image_search"] }
+    },
+    "you_mcp": {
+      "enabled": false,
+      "auto": ["search", "fetch"],
+      "keys": [],
+      "integration": { "kind": "remote_mcp", "url": "https://api.you.com/mcp/free", "auth": { "kind": "none" } },
+      "toolPolicy": { "allow": ["you-search", "you-extract"] }
+    },
+    "tavily_keyless": {
+      "enabled": false,
+      "auto": ["search", "fetch"],
+      "keys": [],
+      "integration": { "kind": "rest", "adapter": "tavily_keyless" }
+    },
+    "firecrawl_mcp": {
+      "enabled": false,
+      "auto": ["fetch"],
+      "keys": [],
+      "integration": { "kind": "remote_mcp", "url": "https://mcp.firecrawl.dev/v2/mcp", "auth": { "kind": "none" } },
+      "toolPolicy": { "allow": ["firecrawl_scrape"] }
+    },
     "tavily": {
       "enabled": true,
       "auto": ["search", "fetch"],

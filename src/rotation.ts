@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { AutoCapability, KeySelection, KeyStrategy, QuotaUnit } from "./types.js";
+import type { AutoCapability, KeySelection, KeyStrategy, MonthlyRequestQuota, QuotaUnit } from "./types.js";
 
 export type { QuotaUnit } from "./types.js";
 
@@ -136,12 +136,22 @@ export class RotationStore {
     this.addColumn("quota_remaining", "REAL");
     this.addColumn("quota_checked_at", "INTEGER");
     this.addColumn("quota_unit", "TEXT");
+    this.addColumn("monthly_requests_limit", "INTEGER");
+    this.addColumn("monthly_requests_remaining", "INTEGER");
+    this.addColumn("monthly_requests_reset_at", "INTEGER");
+    this.addColumn("monthly_requests_checked_at", "INTEGER");
     this.addColumn("probe_until", "INTEGER");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS provider_health (
         provider TEXT PRIMARY KEY,
         failure_score REAL NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS billing_account (
+        provider TEXT NOT NULL,
+        account TEXT NOT NULL,
+        reading TEXT NOT NULL,
+        PRIMARY KEY (provider, account)
       );
     `);
   }
@@ -494,6 +504,19 @@ export class RotationStore {
     return this.slotSummary(provider, keys, eligible).sunk;
   }
 
+  recordMonthlyRequestQuota(selection: KeySelection, quota: MonthlyRequestQuota): void {
+    this.statement(`
+      INSERT INTO key_state(
+        provider, fp, monthly_requests_limit, monthly_requests_remaining, monthly_requests_reset_at, monthly_requests_checked_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(provider, fp) DO UPDATE SET
+        monthly_requests_limit = excluded.monthly_requests_limit,
+        monthly_requests_remaining = excluded.monthly_requests_remaining,
+        monthly_requests_reset_at = excluded.monthly_requests_reset_at,
+        monthly_requests_checked_at = excluded.monthly_requests_checked_at
+    `).run(selection.provider, selection.fingerprint, quota.limit, quota.remaining, quota.resetsAt ?? null, Date.now());
+  }
+
   /**
    * Store what a provider's billing API says is left on a key. An empty key
    * sinks to the back of the pool at once; an exhausted key that has credit
@@ -620,7 +643,8 @@ export class RotationStore {
     const rows = this.statement(`
       SELECT fp, status, cooldown_until, strikes, requests, successes, failures, tool_errors,
              last_http_status, last_latency_ms, last_used_at, last_error, last_error_at,
-             quota_remaining, quota_checked_at, quota_unit
+             quota_remaining, quota_checked_at, quota_unit, monthly_requests_limit,
+             monthly_requests_remaining, monthly_requests_reset_at, monthly_requests_checked_at
       FROM key_state WHERE provider = ?
     `).all(provider) as Array<Record<string, unknown> & { fp: string }>;
     const byFingerprint = new Map(rows.map((item) => [item.fp, item]));
@@ -635,6 +659,10 @@ export class RotationStore {
           quota_remaining: remaining,
           quota_checked_at: checkedAt,
           quota_unit: quotaUnit,
+          monthly_requests_limit: requestLimit,
+          monthly_requests_remaining: requestsRemaining,
+          monthly_requests_reset_at: requestsResetAt,
+          monthly_requests_checked_at: requestsCheckedAt,
           cooldown_until: cooldownUntil,
           strikes: rawStrikes,
           ...row
@@ -660,7 +688,17 @@ export class RotationStore {
                   quota_checked: `${formatDuration(Math.max(0, now - checkedAt))} ago`,
                   quota_checked_at: checkedAt,
                   ...(typeof quotaUnit === "string" ? { quota_unit: quotaUnit } : {}),
+                  ...(shown === "exhausted" && typeof row.last_error_at === "number" && row.last_error_at > checkedAt
+                    ? { quota_stale: true } : {}),
                 }
+              : {}),
+            ...(typeof requestLimit === "number" && typeof requestsCheckedAt === "number"
+              ? { monthlyRequests: {
+                limit: requestLimit || null,
+                remaining: requestsRemaining ?? null,
+                checkedAt: requestsCheckedAt,
+                ...(typeof requestsResetAt === "number" ? { resetsAt: requestsResetAt } : {}),
+              } }
               : {}),
           } as Record<string, unknown>,
         };

@@ -76,7 +76,7 @@ export function spaced(text: string): string {
 
 export class OctenAdapter implements RestAdapter {
   tools(): Tool[] {
-    return [searchTool(
+    const search = searchTool(
       "octen_search",
       "Octen Search",
       "Search Octen's live web index; each result carries a query-relevant highlight. Fast per call.",
@@ -89,7 +89,16 @@ export class OctenAdapter implements RestAdapter {
         fullContentMaxTokens: { type: "integer", minimum: 100, description: "Token cap per page when fullContent is on" },
         premier: { type: "boolean", default: false, description: "Use Octen's /search-premier endpoint for higher-precision ranking" },
       },
-    ), EXTRACT_TOOL];
+    );
+    const news = searchTool("octen_news_search", "Octen News Search",
+      "Search live news articles by publication time. Domain rules apply to articles.", {
+        query: { type: "string", minLength: 1, maxLength: 500 },
+        includeDomains: { type: "array", items: { type: "string", maxLength: 60 }, maxItems: 1200 },
+        excludeDomains: { type: "array", items: { type: "string", maxLength: 60 }, maxItems: 1200 },
+        freshness: { type: "string", enum: FRESHNESS },
+        language: { type: "array", items: { type: "string", minLength: 2, maxLength: 2 } },
+      });
+    return [search, news, EXTRACT_TOOL];
   }
 
   async call(
@@ -100,6 +109,7 @@ export class OctenAdapter implements RestAdapter {
     context?: RestAdapterContext,
   ): Promise<unknown> {
     if (tool === "octen_extract") return this.extract(args, key, config, context);
+    const news = tool === "octen_news_search";
     const limit = Math.max(1, Math.round(numberArg(args, "limit", 6)));
     const body: Record<string, unknown> = { query: stringArg(args, "query"), count: limit };
     const includeDomains = cleanHosts(arrayArg(args, "includeDomains"));
@@ -109,7 +119,10 @@ export class OctenAdapter implements RestAdapter {
     if (excludeDomains.length) body.exclude_domains = excludeDomains;
     if (language.length) body.language = language;
     const freshness = stringArg(args, "freshness");
-    if (FRESHNESS.includes(freshness)) body.time_range = freshness;
+    if (FRESHNESS.includes(freshness)) {
+      body.time_range = freshness;
+      if (news) body.time_basis = "published";
+    }
     const fullContent = args.fullContent === true;
     const premier = args.premier === true;
     if (fullContent) {
@@ -120,7 +133,7 @@ export class OctenAdapter implements RestAdapter {
           : {}),
       };
     }
-    const path = premier ? "/search-premier" : "/search";
+    const path = news ? "/news-search" : premier ? "/search-premier" : "/search";
     const data = checked(await requestJson(endpointOf(config, "https://api.octen.ai", path), {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Api-Key": key },

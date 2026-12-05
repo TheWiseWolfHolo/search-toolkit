@@ -90,11 +90,11 @@ export function isUsableFetchText(text: string): boolean {
 
 export function isUsableFetchResult(output: unknown): boolean {
   const structured = (output as {
-    structuredContent?: { provider?: string; data?: { results?: Array<{ full_content?: unknown }> } };
+    structuredContent?: { provider?: string; data?: { results?: Array<{ full_content?: unknown }> }; extract_id?: string; results?: Array<{ full_content?: unknown }> };
   } | undefined)?.structuredContent;
-  if (structured?.provider === "parallel") {
+  if (structured?.provider === "parallel" || typeof structured?.extract_id === "string") {
     // Extract returns excerpts separately; their length does not make them the page body.
-    const body = structured.data?.results?.[0]?.full_content;
+    const body = (structured.data?.results ?? structured.results)?.[0]?.full_content;
     return typeof body === "string" && isUsableFetchText(body);
   }
   return isUsableFetchText(bodyText(output));
@@ -180,13 +180,15 @@ function envelopeText(value: unknown): string | undefined {
     }
     return undefined;
   }
-  return pageText(record.data && typeof record.data === "object" ? record.data : record);
+  return pageText(record.output ?? record.data ?? record);
 }
 
 function pageText(value: unknown): string | undefined {
   if (!value || typeof value !== "object") return undefined;
   const page = value as Record<string, unknown>;
-  const body = [page.markdown, page.raw_content, page.content, page.text].find((item) => typeof item === "string" && item.trim()) as string | undefined;
+  const fullPage = (page.contents as { full_page?: { markdown?: unknown } } | undefined)?.full_page;
+  const body = [page.markdown, page.full_content, fullPage?.markdown, page.raw_content, page.content, page.text]
+    .find((item) => typeof item === "string" && item.trim()) as string | undefined;
   if (!body) return undefined;
   const metadata = page.metadata && typeof page.metadata === "object" ? page.metadata as Record<string, unknown> : {};
   const title = typeof page.title === "string" ? page.title : typeof metadata.title === "string" ? metadata.title : undefined;

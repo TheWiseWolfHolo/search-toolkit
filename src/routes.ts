@@ -112,12 +112,32 @@ function supportsMixedIncludeExclude(name: string): boolean {
     || name === "tavily_tavily_search";
 }
 
-export function autoCandidates(mode: AutoMode, quality: AutoQuality, args: Record<string, unknown> = {}): AutoCandidate[] {
+export function autoCandidates(
+  mode: AutoMode, quality: AutoQuality, args: Record<string, unknown> = {}, keyless?: ReadonlySet<string>,
+): AutoCandidate[] {
   // A long site: list goes to providers with native domain filters instead of failing or being cut short.
   const filtered = routeCandidates(mode, quality, args).filter((candidate) =>
     fitsQueryLimit(candidate.name, effectiveQueryForLimit(candidate)));
   const includeDomains = cleanDomains(args.includeDomains);
   const excludeDomains = cleanDomains(args.excludeDomains);
+  const query = String(args.query ?? "").trim();
+  const words = query.split(/\s+/);
+  if (mode === "general" && quality === "balanced" && !args.freshness && !includeDomains.length && !excludeDomains.length
+    && Number(args.limit ?? 6) <= 10 && query.length <= 200 && words.length >= 3 && words.length <= 6
+    && /^[\p{L}\p{N} ._+-]+$/u.test(query) && !chineseScript(query)) {
+    // These keyless tools use server-managed search settings. Config must opt them into auto routing.
+    if (keyless?.has("parallel_mcp")) {
+      filtered.unshift({ name: "parallel_mcp_web_search", nativeArguments: { objective: query, search_queries: [query] } });
+    }
+    const youIndex = filtered.findIndex(({ name }) => name === "you_search");
+    if (youIndex >= 0 && keyless?.has("you_mcp")) filtered.splice(youIndex + 1, 0, {
+      name: "you_mcp_you_search", nativeArguments: { query, count: Math.min(Number(args.limit ?? 6) + 2, 10) },
+    });
+    const tavilyIndex = filtered.findIndex(({ name }) => name === "tavily_tavily_search");
+    if (tavilyIndex >= 0 && keyless?.has("tavily_keyless")) filtered.splice(tavilyIndex, 0, {
+      name: "tavily_keyless_search", nativeArguments: { query, limit: Number(args.limit ?? 6) },
+    });
+  }
   const hasPathExclude = excludeDomains.some((domain) => domain.includes("/"));
   const hasMixedPathRules = includeDomains.length > 0 && excludeDomains.length > 0 && (
     hasPathExclude || includeDomains.some((domain) => domain.includes("/"))
@@ -143,8 +163,8 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
   const limit = Number(args.limit ?? 6);
   // Ask for a little more than shown: duplicates and mirrors are dropped before the list is capped to `limit`.
   const requested = Math.min(limit + 2, 20);
-  // Serper charges 2x credits for num > 10; stay within the 1-credit tier whenever the caller asked for <= 10.
-  const serperRequested = limit <= 10 ? Math.min(requested, 10) : requested;
+  // Serper, Exa Lite and Parallel charge extra past ten results.
+  const basePriceRequested = limit <= 10 ? Math.min(requested, 10) : requested;
   const parallelMode = quality === "max" ? "advanced" : "fast";
   const tavilyDepth = quality === "max" ? "advanced" : "basic";
   const braveTokens = typeof args.maximumNumberOfTokens === "number" ? args.maximumNumberOfTokens : 4096;
@@ -175,7 +195,7 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
       };
     }
     // Host-only providers: never strip a path prefix from excludeDomains into a whole-host exclusion.
-    if (name === "you_search" || name === "octen_search") {
+    if (name === "you_search" || name === "octen_search" || name === "octen_news_search") {
       return {
         ...(includeHosts.length ? { includeDomains: includeHosts } : {}),
         ...(excludeHostsOnly.length ? { excludeDomains: excludeHostsOnly } : {}),
@@ -222,7 +242,8 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
     if (name !== requestedName) delete extraArgs.objective;
     const isDeepSeek = name === "deepseek_search" || name === "vercel_deepseek_search";
     const usesSiteQuery = hasDomains && (name.startsWith("brave_") || name.startsWith("serper_") || name === "exa_web_search_exa");
-    const effectiveLimit = name.startsWith("serper_") ? serperRequested : requested;
+    const billedPerResult = name.startsWith("serper_") || name === "parallel_search" || nativeArguments.type === "lite";
+    const effectiveLimit = billedPerResult ? basePriceRequested : requested;
     const queryValue = isDeepSeek
       ? deepseekOperatorQuery(query, includeDomains, excludeDomains, publishedSince)
       : usesSiteQuery
@@ -300,6 +321,9 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
         : [
             candidate("parallel_search", "maxResults", { mode: parallelMode }),
             candidate("brave_web_search", "limit", braveMax),
+            ...(quotedPhrases(query).length ? [candidate("exa_web_search_advanced_exa", "numResults", {
+              type: "auto", enableHighlights: true, textMaxCharacters: 6500,
+            })] : []),
             candidate("serper_search", "limit"),
             candidate("you_search", "limit", { ...youLang, contentLevel: youLevel }),
             candidate("tavily_tavily_search", "max_results", { search_depth: tavilyDepth, exact_match: true }),
@@ -327,7 +351,7 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
       const newsExa = exaNews();
       return [
         ...(zh ? [newsExa, you] : [you, newsExa]),
-        candidate("octen_search", "limit", { freshness, ...(zh ? { language: ["zh"] } : {}) }),
+        candidate("octen_news_search", "limit", { freshness, ...(zh ? { language: ["zh"] } : {}) }),
         candidate("serper_news", "limit", { tbs: serperFreshness, ...serperLang }),
         candidate("brave_news_search", "limit", { freshness: braveFreshness, ...braveLang, ...braveMax }),
         candidate("tavily_tavily_search", "max_results", { search_depth: tavilyDepth, topic: "news", time_range: freshness }),
@@ -407,6 +431,11 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
   }
 }
 
+export function quotedPhrases(query: string): string[] {
+  return Array.from(query.matchAll(/"([^"\r\n]+)"/g), ([, phrase]) => phrase?.trim().toLowerCase() ?? "")
+    .filter(Boolean);
+}
+
 // High-frequency strictly Traditional vs strictly Simplified Han discriminators (excludes shared chars like 台).
 const TRADITIONAL_ONLY_HAN = /[體國灣臺學發與為說這來時會們經過對開關點機電書車長門問間雲龍華萬億專業東產從優價僅儲儀兒兌黨蘭興養內寫軍農決況準減幾擊創刪劑劍劇辦務動勵勞勢匯區醫協單賣衛廠廳歷壓縣參叢號葉術語詞試請調論證變讓財貨費資買購輪軟輕載較輩輸轉運遠適選還邊達違郵鄭釋量銀錢錄錯鍵鎖鎮鏡防陽陰際險雜離霧靈靜響頁頂項順須預領頭題額顏飛食飯飲館馬駐驗驅鮮魚鳥鳴鳳黃齊龜繁簡積舉規範報]/g;
 const SIMPLIFIED_ONLY_HAN = /[体国湾学发与为说这来时会们经过对开关点机电书车长门问间云龙华万亿专业东产从优价仅储仪儿兑党兰兴养内写军农决况准减几击创删剂剑剧办务动励劳势汇区医协单卖卫厂厅历压县参丛号叶术语词试请调论证变让财货费资买购轮软轻载较辈输转运远适选还边达违邮郑释量银钱录错键锁镇镜防阳阴际险杂离雾灵静响页顶项顺须预领头题额颜飞食饭饮馆马驻验驱鲜鱼鸟鸣凤黄齐龟繁简积举规范报铁线联档评测]/g;
@@ -445,7 +474,7 @@ function normalizeImageLang(language: string | undefined, target: "brave" | "ser
   return language.trim();
 }
 
-export function imageCandidates(args: Record<string, unknown> = {}): AutoCandidate[] {
+export function imageCandidates(args: Record<string, unknown> = {}, keyless?: ReadonlySet<string>): AutoCandidate[] {
   const query = String(args.query ?? "");
   const limit = Number(args.limit ?? 10);
   const language = typeof args.language === "string" && args.language ? args.language : undefined;
@@ -464,6 +493,10 @@ export function imageCandidates(args: Record<string, unknown> = {}): AutoCandida
       name: "serper_images",
       nativeArguments: { query, limit, ...(serperHl ? { hl: serperHl } : {}) },
     },
+    ...(keyless?.has("parallel_mcp") && !language && query.trim().length <= 200 ? [{
+      name: "parallel_mcp_image_search",
+      nativeArguments: { objective: query, search_queries: [query], mode: "fast" },
+    }] : []),
     {
       name: "parallel_image_search",
       nativeArguments: { query, limit, mode: "fast" },
@@ -479,7 +512,9 @@ export const DEFAULT_FETCH_CHARS = 12_000;
  * negotiation (when enabled), then the cheapest faithful readers; max leads
  * with Firecrawl for JavaScript-heavy or difficult pages.
  */
-export function fetchCandidates(quality: AutoQuality, args: Record<string, unknown> = {}): AutoCandidate[] {
+export function fetchCandidates(
+  quality: AutoQuality, args: Record<string, unknown> = {}, keyless?: ReadonlySet<string>,
+): AutoCandidate[] {
   const url = String(args.url ?? "");
   const maxChars = typeof args.maxChars === "number" ? args.maxChars : DEFAULT_FETCH_CHARS;
   const directMarkdown: AutoCandidate = { name: "direct_markdown_fetch", nativeArguments: { url } };
@@ -494,14 +529,19 @@ export function fetchCandidates(quality: AutoQuality, args: Record<string, unkno
     name: "parallel_extract",
     nativeArguments: { urls: [url], fullContent: true, maxCharsPerResult: maxChars },
   };
+  const parallelMcp: AutoCandidate = { name: "parallel_mcp_web_fetch", nativeArguments: { urls: [url], full_content: true } };
   const you: AutoCandidate = {
     name: "you_contents",
     nativeArguments: { urls: [url], formats: ["markdown"] },
   };
+  const youMcp: AutoCandidate = { name: "you_mcp_you_extract", nativeArguments: { url } };
+  const firecrawlArgs = { url, formats: ["markdown"], onlyMainContent: true };
   const firecrawl: AutoCandidate = {
     name: "firecrawl_firecrawl_scrape",
-    nativeArguments: { url, formats: ["markdown"], onlyMainContent: true },
+    nativeArguments: firecrawlArgs,
   };
+  const firecrawlMcp: AutoCandidate = { name: "firecrawl_mcp_firecrawl_scrape", nativeArguments: firecrawlArgs };
+  const tavilyKeyless: AutoCandidate = { name: "tavily_keyless_fetch", nativeArguments: { url } };
   const linkup: AutoCandidate = { name: "linkup_linkup_fetch", nativeArguments: { url, ...(quality === "max" ? { renderJs: true } : {}) } };
   const anysearch: AutoCandidate = { name: "anysearch_extract", nativeArguments: { url } };
   // TinyFish renders in Chromium; Octen's advanced mode targets hard pages. Both are opt-in through auto: ["fetch"].
@@ -509,5 +549,11 @@ export function fetchCandidates(quality: AutoQuality, args: Record<string, unkno
   const octen: AutoCandidate = { name: "octen_extract", nativeArguments: { urls: [url], ...(quality === "max" ? { mode: "auto" } : {}) } };
   return quality === "max"
     ? [firecrawl, tinyfish, tavily, parallel, exa, deepseek, vercelDeepseek, you, octen, linkup, anysearch]
-    : [directMarkdown, exa, deepseek, vercelDeepseek, tavily, parallel, tinyfish, you, octen, firecrawl, linkup, anysearch];
+    : [
+      directMarkdown, ...(keyless?.has("parallel_mcp") ? [parallelMcp] : []),
+      ...(keyless?.has("firecrawl_mcp") ? [firecrawlMcp] : []),
+      exa, deepseek, vercelDeepseek, ...(keyless?.has("tavily_keyless") ? [tavilyKeyless] : []),
+      tavily, parallel, tinyfish, you, ...(keyless?.has("you_mcp") ? [youMcp] : []),
+      octen, firecrawl, linkup, anysearch,
+    ];
 }

@@ -1,5 +1,5 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { TargetPageError } from "../../errors.js";
+import { InvalidRequestError, TargetPageError } from "../../errors.js";
 import type { ProviderConfig } from "../../types.js";
 import {
   cleanDomains, collectValidatedUrls, endpointOf, formatExtractedLink, formatExtractedPage, READ_ONLY_OPEN,
@@ -14,6 +14,18 @@ function mergeWarnings(upstream: unknown, extra: readonly string[]): unknown {
   if (!extra.length) return upstream;
   const list = Array.isArray(upstream) ? [...upstream, ...extra] : [...extra];
   return list;
+}
+
+function parallelFetchPolicy(args: Record<string, unknown>): Record<string, string | number> | undefined {
+  const asOf = stringArg(args, "asOf").trim();
+  if (asOf) {
+    if (args.maxAgeSeconds !== undefined) throw new InvalidRequestError("asOf and maxAgeSeconds cannot be combined");
+    return { as_of: asOf };
+  }
+  if (typeof args.maxAgeSeconds === "number" && Number.isFinite(args.maxAgeSeconds)) {
+    return { max_age_seconds: Math.max(600, Math.round(args.maxAgeSeconds)) };
+  }
+  return undefined;
 }
 
 export class ParallelAdapter implements RestAdapter {
@@ -43,6 +55,10 @@ export class ParallelAdapter implements RestAdapter {
         excludeDomains: { type: "array", items: { type: "string" } },
         afterDate: { type: "string", format: "date", description: "Only include content published on or after this YYYY-MM-DD date" },
         maxAgeSeconds: { type: "integer", minimum: 600, description: "Max cached page age in seconds before a live fetch (not a publish-date filter; use afterDate)" },
+        asOf: {
+          anyOf: [{ type: "string", format: "date" }, { type: "string", format: "date-time" }],
+          description: "Lookback snapshot cutoff. Requires Parallel account access and cannot be combined with maxAgeSeconds.",
+        },
         location: { type: "string", minLength: 2, maxLength: 2, description: "ISO 3166-1 alpha-2 country code" },
         sessionId: { type: "string", maxLength: 1000 },
         clientModel: { type: "string" },
@@ -76,6 +92,10 @@ export class ParallelAdapter implements RestAdapter {
           maxCharsPerResult: { type: "integer", minimum: 100, description: "Max characters per URL" },
           maxCharsTotal: { type: "integer", minimum: 100 },
           maxAgeSeconds: { type: "integer", minimum: 600, description: "Max cached content age in seconds before live fetch (min 600)" },
+          asOf: {
+            anyOf: [{ type: "string", format: "date" }, { type: "string", format: "date-time" }],
+            description: "Lookback snapshot cutoff. Requires Parallel account access and cannot be combined with maxAgeSeconds.",
+          },
           sessionId: { type: "string", maxLength: 1000 },
           clientModel: { type: "string" },
         },
@@ -160,9 +180,8 @@ export class ParallelAdapter implements RestAdapter {
     }
     if (afterDate) sourcePolicy.after_date = afterDate;
     if (Object.keys(sourcePolicy).length) advanced.source_policy = sourcePolicy;
-    if (typeof args.maxAgeSeconds === "number" && Number.isFinite(args.maxAgeSeconds)) {
-      advanced.fetch_policy = { max_age_seconds: Math.max(600, Math.round(args.maxAgeSeconds)) };
-    }
+    const fetchPolicy = parallelFetchPolicy(args);
+    if (fetchPolicy) advanced.fetch_policy = fetchPolicy;
     const maxResults = typeof args.maxResults === "number" && Number.isFinite(args.maxResults)
       ? Math.min(20, Math.max(1, Math.round(args.maxResults)))
       : Math.min(20, Math.max(1, Math.round(numberArg(args, "limit", 6))));
@@ -223,9 +242,8 @@ export class ParallelAdapter implements RestAdapter {
     } else if (maxCharsPerResult !== undefined) {
       advanced.excerpt_settings = { max_chars_per_result: maxCharsPerResult };
     }
-    if (typeof args.maxAgeSeconds === "number" && Number.isFinite(args.maxAgeSeconds)) {
-      advanced.fetch_policy = { max_age_seconds: Math.max(600, Math.round(args.maxAgeSeconds)) };
-    }
+    const fetchPolicy = parallelFetchPolicy(args);
+    if (fetchPolicy) advanced.fetch_policy = fetchPolicy;
     if (args.links === true) advanced.links = true;
     if (Object.keys(advanced).length) body.advanced_settings = advanced;
     const data = await requestJson(endpointOf(config, "https://api.parallel.ai", "/v1/extract"), {

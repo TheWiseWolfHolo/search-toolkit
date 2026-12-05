@@ -544,7 +544,7 @@ test("You.com supports knowledge cards and Contents API extraction", async () =>
       includeDomains: ["example.com"],
       excludeDomains: ["ignored-when-include-present.com"],
     }, "test-key", config) as { items: Array<Record<string, unknown>> };
-    assert.equal(requests[0]?.body.knowledge, "core");
+    assert.deepEqual(requests[0]?.body.knowledge, { mode: "standard" });
     assert.deepEqual(requests[0]?.body.include_domains, ["example.com"]);
     assert.equal(requests[0]?.body.exclude_domains, undefined);
     assert.equal(searchOut.items[0]?.section, "knowledge");

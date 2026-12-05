@@ -270,6 +270,12 @@ export class GrokAdapter implements RestAdapter {
     const stripAt = (handle: string) => handle.replace(/^@+/, "");
     const allowedXHandles = arrayArg(args, "allowedXHandles").map(stripAt).filter(Boolean);
     const excludedXHandles = arrayArg(args, "excludedXHandles").map(stripAt).filter(Boolean);
+    if (new URL(base).hostname !== "api.x.ai" && (
+      (wantsWeb && (allowedDomains.length || excludedDomains.length)) ||
+      (wantsX && (allowedXHandles.length || excludedXHandles.length))
+    )) {
+      warnings.push("The configured Grok gateway may treat domain or handle filters as prompt hints. Use the official xAI endpoint when those constraints must be enforced upstream.");
+    }
 
     if (wantsWeb) {
       const web: Record<string, unknown> = { type: "web_search" };

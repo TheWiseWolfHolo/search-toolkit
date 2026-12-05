@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { REST_ADAPTER_NAMES } from "./rest/adapters.js";
+import { isKeylessRestAdapter } from "./rest/base.js";
 import type { AutoCapability, KeyMeta, KeyStrategy, KeyTier, ProviderConfig, ToolkitConfig } from "./types.js";
 
 const projectDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -30,7 +31,7 @@ const CONSUMED_OPTIONS: Record<string, readonly string[]> = {
 };
 const PROVIDER_FIELDS = new Set([
   "enabled", "automatic", "manualOnly", "auto", "keys", "integration", "toolPolicy", "options",
-  "strategy", "defaultTier", "paidTools",
+  "strategy", "defaultTier", "paidTools", "billingAccounts",
 ]);
 
 export interface LoadedConfig {
@@ -148,12 +149,32 @@ function normalizeProvider(
   if (raw.strategy !== undefined) provider.strategy = raw.strategy as KeyStrategy;
   if (raw.defaultTier !== undefined) provider.defaultTier = raw.defaultTier as KeyTier;
   if (raw.paidTools !== undefined) provider.paidTools = raw.paidTools as string[];
+  if (raw.billingAccounts !== undefined) {
+    if (name !== "exa" && !(integration?.kind === "rest" && integration.adapter === "parallel")) {
+      throw new Error(`${name}.billingAccounts is supported by Exa and Parallel`);
+    }
+    const accounts = asRecord(raw.billingAccounts, `${name}.billingAccounts`);
+    provider.billingAccounts = Object.fromEntries(Object.entries(accounts).map(([account, reference]) => {
+      const label = `${name}.billingAccounts.${account}`;
+      if (!/^[a-zA-Z0-9_-]+$/.test(account) || typeof reference !== "string") {
+        throw new Error(`${label} must be an env: or file: reference`);
+      }
+      const { ref } = resolveKeyRef(reference, false, label, baseDir);
+      if (ref === undefined) throw new Error(`${label} must be an env: or file: reference`);
+      return [account, ref];
+    }));
+    if (baseDir) provider.billingBaseDir = baseDir;
+  }
   if (raw.toolPolicy !== undefined) provider.toolPolicy = raw.toolPolicy as NonNullable<ProviderConfig["toolPolicy"]>;
   if (options && consumed.length) {
     const kept = Object.fromEntries(Object.entries(options).filter(([key]) => consumed.includes(key)));
     if (Object.keys(kept).length) provider.options = kept;
   }
   return provider;
+}
+
+export function loadBillingCredential(config: ProviderConfig, account: string, reference: string): string {
+  return resolveKeyRef(reference, true, `billingAccounts.${account}`, config.billingBaseDir).value;
 }
 
 /**
@@ -280,6 +301,7 @@ export function migrateConfig(raw: unknown, baseDir?: string): { document: Recor
     ...(provider.defaultTier ? { defaultTier: provider.defaultTier } : {}),
     keys: provider.keys.map((key, slot) => keyDocument(provider.keyRefs?.[slot] ?? key, provider.keyMeta?.[slot])),
     ...(provider.paidTools ? { paidTools: provider.paidTools } : {}),
+    ...(provider.billingAccounts ? { billingAccounts: provider.billingAccounts } : {}),
     integration: provider.integration,
     ...(provider.toolPolicy ? { toolPolicy: provider.toolPolicy } : {}),
     ...(provider.options ? { options: provider.options } : {}),
@@ -427,7 +449,10 @@ function validateProvider(name: string, provider: ProviderConfig): void {
   validateIntegration(name, provider.integration);
   if (!Array.isArray(provider.keys)) throw new Error(`${name}.keys must be an array`);
   const keylessAllowed = (provider.integration.kind === "remote_mcp" && provider.integration.auth.kind === "none")
-    || (provider.integration.kind === "rest" && provider.integration.adapter === "direct_markdown");
+    || (provider.integration.kind === "rest" && isKeylessRestAdapter(provider.integration.adapter));
+  if (provider.integration.kind === "rest" && provider.integration.adapter === "tavily_keyless" && provider.keys.length) {
+    throw new Error(`${name}.keys must be empty for Tavily keyless access`);
+  }
   if (provider.enabled && provider.keys.length === 0 && !keylessAllowed) {
     throw new Error(`${name} is enabled but has no keys`);
   }
@@ -501,6 +526,7 @@ export function sanitizedConfig(config: ToolkitConfig): unknown {
         enabled: value.enabled,
         auto: value.auto,
         keyCount: value.keys.length,
+        ...(value.billingAccounts ? { billingAccounts: Object.keys(value.billingAccounts) } : {}),
         ...(value.strategy ? { strategy: value.strategy } : {}),
         ...tierCounts(value),
         integration: value.integration.kind,

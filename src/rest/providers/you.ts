@@ -186,7 +186,7 @@ export class YouAdapter implements RestAdapter {
       if (excludeDomains.length) body.exclude_domains = excludeDomains;
       if (boostDomains.length) body.boost_domains = boostDomains;
     }
-    if (args.knowledge === true) body.knowledge = "core";
+    if (args.knowledge === true) body.knowledge = { mode: "standard" };
     if (typeof args.strictOperators === "boolean") body.strict_operators = args.strictOperators;
     const contentLevel = stringArg(args, "contentLevel");
     const extractionSource = stringArg(args, "extractionSource");

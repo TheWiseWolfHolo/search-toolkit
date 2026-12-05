@@ -33,6 +33,7 @@ export type IntegrationConfig =
       adapter:
         | "querit"
         | "serper"
+        | "tavily_keyless"
         | "doubao"
         | "jina"
         | "tinyfish"
@@ -81,6 +82,9 @@ export interface ProviderConfig {
   defaultTier?: KeyTier;
   /** Tools that only paid-tier keys may call. */
   paidTools?: string[];
+  /** Account-level billing credentials are separate from the pool's search keys. */
+  billingAccounts?: Record<string, string>;
+  billingBaseDir?: string;
   integration: IntegrationConfig;
   toolPolicy?: {
     allow?: string[];
@@ -111,6 +115,12 @@ export interface CacheConfig {
 }
 
 export type QuotaUnit = "credits" | "USD" | "cents" | "CNY";
+
+export interface MonthlyRequestQuota {
+  limit: number;
+  remaining: number | null;
+  resetsAt?: number;
+}
 
 export interface ToolkitConfig {
   version: 2;

@@ -562,7 +562,7 @@ export function appendRotationMetadata(
     tool: `${provider}_${sanitizeName(upstreamTool)}`,
     upstreamTool,
   };
-  const extracted = extractUpstreamSearchItems(upstreamTool, record);
+  const extracted = extractUpstreamSearchItems(upstreamTool, record, provider);
   const items = extracted ? dedupeItems(extracted) : undefined;
   const upstreamStructured = record.structuredContent && typeof record.structuredContent === "object"
     ? record.structuredContent as Record<string, unknown>

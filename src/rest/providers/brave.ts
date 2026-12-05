@@ -2,29 +2,22 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { HttpError } from "../../errors.js";
 import type { ProviderConfig } from "../../types.js";
 import {
-  endpointOf, READ_ONLY_OPEN, requestJson, searchTool, timeoutOf,
+  endpointOf, rateLimitWindows, READ_ONLY_OPEN, requestJson, searchTool, timeoutOf,
   type RestAdapter, type RestAdapterContext,
 } from "../base.js";
 import { normalizeBraveImage, normalizeItem, numberArg, stringArg } from "../normalize.js";
 
 function observeBraveQuota(headers: Headers, context?: RestAdapterContext): void {
-  if (!context?.recordPassiveQuota) return;
-  const rawRemaining = headers.get("x-ratelimit-remaining") ?? headers.get("ratelimit-remaining");
-  if (!rawRemaining) return;
-  const parts = rawRemaining.split(",").map((part) => Number(part.trim()));
-  if (parts.length >= 2) {
-    const monthly = parts[1];
-    if (monthly !== undefined && Number.isFinite(monthly) && monthly >= 0) {
-      context.recordPassiveQuota(monthly, "credits");
-    }
-    return;
-  }
-  const single = parts[0];
-  const rawLimit = headers.get("x-ratelimit-limit") ?? headers.get("ratelimit-limit");
-  const limitVal = rawLimit ? Number(rawLimit.split(",")[0]?.trim()) : undefined;
-  if (single !== undefined && Number.isFinite(single) && single >= 0 && limitVal !== undefined && Number.isFinite(limitVal) && limitVal > 100) {
-    context.recordPassiveQuota(single, "credits");
-  }
+  if (!context?.recordMonthlyRequestQuota) return;
+  const limit = rateLimitWindows(headers.get("x-ratelimit-limit") ?? headers.get("ratelimit-limit"))[1];
+  if (limit === undefined) return;
+  const remaining = rateLimitWindows(headers.get("x-ratelimit-remaining") ?? headers.get("ratelimit-remaining"))[1];
+  const reset = rateLimitWindows(headers.get("x-ratelimit-reset") ?? headers.get("ratelimit-reset"))[1];
+  context.recordMonthlyRequestQuota({
+    limit,
+    remaining: limit > 0 ? remaining ?? null : null,
+    ...(limit > 0 && reset !== undefined ? { resetsAt: Date.now() + reset * 1000 } : {}),
+  });
 }
 
 export class BraveAdapter implements RestAdapter {
@@ -227,6 +220,7 @@ export class BraveAdapter implements RestAdapter {
       "Accept-Encoding": "gzip",
       "Content-Type": "application/json",
       "X-Subscription-Token": key,
+      "Api-Version": "2026-07-31",
     };
     for (const [source, target] of [
       ["locationLatitude", "X-Loc-Lat"],

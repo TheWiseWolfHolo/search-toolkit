@@ -1,5 +1,5 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { TargetPageError } from "../../errors.js";
+import { InvalidRequestError, TargetPageError } from "../../errors.js";
 import type { ProviderConfig } from "../../types.js";
 import {
   cleanHosts, collectValidatedUrls, formatExtractedLink, formatExtractedPage, READ_ONLY_OPEN, requestJson,
@@ -23,6 +23,9 @@ const FETCH_TOOL: Tool = {
       purpose: { type: "string", minLength: 1, maxLength: 2000, description: "Why the pages are being read; helps extraction" },
       links: { type: "boolean", description: "Also return the page's links" },
       ttl: { type: "integer", minimum: 0, description: "Accept cached copies younger than this many seconds; 0 forces a live fetch" },
+      includeValidators: { type: "boolean", description: "Return ETag and Last-Modified validators for each URL when available" },
+      ifNoneMatch: { type: "string", minLength: 1, description: "ETag from a previous fetch. Single URL only" },
+      ifModifiedSince: { type: "string", minLength: 1, description: "Last-Modified value from a previous fetch. Single URL only" },
       includeSelectors: { type: "array", minItems: 1, maxItems: 20, items: { type: "string", minLength: 1 }, description: "CSS selectors to keep" },
       excludeSelectors: { type: "array", minItems: 1, maxItems: 20, items: { type: "string", minLength: 1 }, description: "CSS selectors to drop" },
       perUrlTimeoutMs: { type: "integer", minimum: 5_000, maximum: 110_000, default: 45_000, description: "Per-URL render timeout in milliseconds (up to 110000)" },
@@ -130,6 +133,13 @@ export class TinyfishAdapter implements RestAdapter {
     if (stringArg(args, "purpose").trim()) body.purpose = stringArg(args, "purpose").trim();
     if (typeof args.links === "boolean") body.links = args.links;
     if (typeof args.ttl === "number" && Number.isFinite(args.ttl)) body.ttl = args.ttl;
+    if (args.includeValidators === true) body.include_etag_and_last_modified = true;
+    for (const [source, target] of [["ifNoneMatch", "if_none_match"], ["ifModifiedSince", "if_modified_since"]] as const) {
+      const value = stringArg(args, source);
+      if (!value) continue;
+      if (urls.length !== 1) throw new InvalidRequestError("TinyFish conditional fetch requires one URL");
+      body[target] = value;
+    }
     for (const [source, target] of [["includeSelectors", "include_selectors"], ["excludeSelectors", "exclude_selectors"]] as const) {
       const values = arrayArg(args, source);
       if (values.length) body[target] = values;
@@ -146,6 +156,21 @@ export class TinyfishAdapter implements RestAdapter {
     const results = Array.isArray(data.results) ? data.results.map(objectRecord) : [];
     const errors = Array.isArray(data.errors) ? data.errors.map(objectRecord) : [];
     const readable = results.filter((page) => readableText(page.text));
+    const validators = results.flatMap((page) => {
+      const url = stringValue(page.final_url) ?? stringValue(page.url);
+      const etag = stringValue(page.etag);
+      const lastModified = stringValue(page.last_modified);
+      const notModified = page.not_modified === true;
+      return url && (etag || lastModified || notModified) ? [{
+        url,
+        ...(etag ? { etag } : {}),
+        ...(lastModified ? { lastModified } : {}),
+        ...(notModified ? { notModified } : {}),
+      }] : [];
+    });
+    if (!readable.length && validators.some((page) => page.notModified)) {
+      return { text: "Not modified", validators };
+    }
     if (!readable.length) {
       // Per-URL failures are about the page (bot_blocked, page_not_found, timeout), not the key.
       const first = errors[0] ?? {};
@@ -172,7 +197,7 @@ export class TinyfishAdapter implements RestAdapter {
         ...(links.length ? { links } : {}),
       });
     }).join("\n\n---\n\n");
-    return { text, ...(errors.length ? { errors } : {}) };
+    return { text, ...(validators.length ? { validators } : {}), ...(errors.length ? { errors } : {}) };
   }
 }
 

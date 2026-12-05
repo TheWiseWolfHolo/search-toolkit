@@ -241,10 +241,21 @@ export function normalizeParallelItem(value: unknown, maxChars = DEFAULT_ITEM_TE
  * Parse search results from an upstream MCP tool response (Exa text blocks,
  * Tavily/Firecrawl/AnySearch JSON or structuredContent) into normalized SearchItems.
  */
-export function extractUpstreamSearchItems(upstreamTool: string, output: unknown): SearchItem[] | undefined {
+export function extractUpstreamSearchItems(upstreamTool: string, output: unknown, provider?: string): SearchItem[] | undefined {
   if (!/search/i.test(upstreamTool) || /(?:fetch|extract|scrape|crawl|map)/i.test(upstreamTool)) return undefined;
   const record = objectRecord(output);
   if (record.isError === true) return undefined;
+
+  const structured = objectRecord(record.structuredContent);
+  if (provider === "parallel_mcp" && Array.isArray(structured.results)) {
+    return upstreamTool === "image_search"
+      ? structured.results.map(normalizeParallelImage).filter((item) => Boolean(item.imageUrl))
+      : structured.results.map((item) => normalizeParallelItem(item)).filter((item) => Boolean(item.url));
+  }
+  if (provider === "you_mcp" && structured.results) {
+    const results = objectRecord(structured.results);
+    return [...normalizeYouSection(results.web, "web"), ...normalizeYouSection(results.news, "news")];
+  }
 
   const fromStructured = itemsFromObject(record.structuredContent);
   if (fromStructured?.length) return fromStructured;

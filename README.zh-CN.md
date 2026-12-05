@@ -21,7 +21,7 @@
 | `general` | 日常查询 | Parallel -> Serper -> Exa Lite -> You.com -> Octen -> Brave -> Tavily -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel -> Vercel Parallel Fast -> Tavily |
 | `exact` | 带引号的原文、报错信息 | Parallel -> Brave -> Serper -> You.com -> Tavily -> DeepSeek -> Vercel DeepSeek | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel |
 | `official` | 厂商、产品、政府官网 | Exa Lite -> Brave -> Serper -> You.com -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Exa Lite -> Serper -> DeepSeek -> Vercel DeepSeek -> Parallel -> Brave |
-| `current` | 新闻 | You.com（`preferNews`）-> Exa 新闻 -> Octen -> Serper News -> Brave News -> Tavily 新闻 -> DeepSeek -> Vercel DeepSeek | Exa 新闻 -> You.com（`preferNews`）-> Octen -> Serper News -> Brave News -> Tavily 新闻 -> DeepSeek -> Vercel DeepSeek |
+| `current` | 新闻 | You.com（`preferNews`）-> Exa 新闻 -> Octen News -> Serper News -> Brave News -> Tavily 新闻 -> DeepSeek -> Vercel DeepSeek | Exa 新闻 -> You.com（`preferNews`）-> Octen News -> Serper News -> Brave News -> Tavily 新闻 -> DeepSeek -> Vercel DeepSeek |
 | `scholar` | 论文、预印本、综述 | Exa Lite（`category: publication`）-> Parallel -> You.com -> Serper Scholar -> Vercel Parallel Fast | 同左 |
 | `code` | 代码仓库、示例、API 用法 | Exa Lite（`includeDomains: github.com`）-> Parallel -> Serper -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | 同左 |
 | `context` | 限定 token 预算的 grounding 片段 | Brave LLM Context -> Parallel -> You.com -> Tavily -> DeepSeek -> Vercel DeepSeek | 同左 |
@@ -171,7 +171,7 @@ default_tools_approval_mode = "writes"
 
 ### 结果去重与 Provider 健康度
 
-同一份结果里，重复的 URL（包括文档的 `.md` / `.html` 镜像）和同一页面的近重复镜像只留排名最靠前的一条，同时合并更完整的正文和日期。为了去重后条数不缩水，会向 Provider 多要两条（Serper 在 `limit <= 10` 时上限压在 10 条，避免触发 2 倍额度扣费）。自动路由里连续失败两次的 Provider 会排到健康的 Provider 后面，成功一次或安静半小时后恢复；健康度按能力（`search`、`images`、`fetch`）独立统计，`search_pool_status` 里的 `recentFailure` 展示当前最高失败分。
+同一份结果里的重复 URL（包括文档的 `.md` / `.html` 镜像）和近重复页面只保留排名最高的一条，并合并更完整的正文和日期。搜索通常会多取两条供去重。请求 10 条以内时，Serper、Exa Lite 和 Parallel 直连最多取 10 条，避免额外收费。自动路由里连续失败两次的 Provider 会排到健康的 Provider 后面，成功一次或安静半小时后恢复。健康度按 `search`、`images`、`fetch` 分开统计，`search_pool_status` 的 `recentFailure` 展示当前最高失败分。
 
 ### 上下文成本
 
@@ -234,7 +234,7 @@ HTTP 入口使用 MCP SDK 1.32.2，JSON 请求上限为 100 KiB，工具参数�
 
 ### 余额
 
-`search-toolkit quota [provider]` 会按 Provider 并发读取各家账单接口的剩余额度（免费读取：Serper、Tavily、Firecrawl、LinkUp、You.com、TinyFish、DeepSeek、Vercel AI Gateway；Brave 也会在真实请求响应头中被动追踪月度余量）。读数记录单位（`credits`、`USD`、`cents`）、折算后的易读余额和低余额预警，并自动跳过已禁用的 Provider 防止未解析的密钥引用外发。owner 调用方也可在 `search_pool_status` 中传 `refreshQuota: true` 触发实时刷新。各接口细节及特例（TinyFish、Vercel AI Gateway、Tavily 冷却保护）见 [docs/operator-guide.md](docs/operator-guide.md)。
+`search-toolkit quota [provider]` 从各家账单接口并发读取剩余额度。Exa 和 Parallel 可以配置独立的 `billingAccounts` 凭证读取账户余额。其他账单读数按槽位显示，并标注单位和过期状态。Brave 在真实请求的响应头中记录月请求限额。owner 调用方可以在 `search_pool_status` 中传 `refreshQuota: true` 刷新账单。 [配置和接口说明](docs/operator-guide.md)
 
 `providers.json`、真实 Key 和状态库都被 Git 忽略，输出里只显示 Key 掩码。
 

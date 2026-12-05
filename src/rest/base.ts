@@ -4,8 +4,8 @@ import { callWithRotation, failureFlags } from "../keys.js";
 import { dedupeItems } from "../merge.js";
 import { cleanError, redact, routeBlock } from "../provenance.js";
 import { renderPayload } from "../render.js";
-import type { QuotaUnit, RotationStore } from "../rotation.js";
-import type { CallOptions, KeySelection, ProviderConfig, SearchItem, ToolBinding } from "../types.js";
+import type { RotationStore } from "../rotation.js";
+import type { CallOptions, KeySelection, MonthlyRequestQuota, ProviderConfig, SearchItem, ToolBinding } from "../types.js";
 
 export const READ_ONLY_OPEN = {
   readOnlyHint: true,
@@ -14,14 +14,18 @@ export const READ_ONLY_OPEN = {
   openWorldHint: true,
 } as const;
 
-export const KNOWN_ENDPOINT_SUFFIX = /\/(?:(?:res\/)?v\d+\/(?:web\/search|news\/search|images\/search|llm\/context|tools\/(?:search|fetch)|search-premier|search|extract|contents|scrape|fetch|chat\/completions|responses|ai\/language-model)|api\/v3\/contents\/search|web\/search|news\/search|images\/search|llm\/context|search-premier|search|extract|contents|scrape|fetch|chat\/completions|responses|(?:res\/)?v\d+)$/i;
+export const KNOWN_ENDPOINT_SUFFIX = /\/(?:(?:res\/)?v\d+\/(?:web\/search|news\/search|images\/search|llm\/context|tools\/(?:search|fetch)|search-premier|news-search|search|extract|contents|scrape|fetch|chat\/completions|responses|ai\/language-model)|api\/v3\/contents\/search|web\/search|news\/search|images\/search|llm\/context|search-premier|news-search|search|extract|contents|scrape|fetch|chat\/completions|responses|(?:res\/)?v\d+)$/i;
 
 export const DEFAULT_MAX_JSON_BYTES = 10 * 1024 * 1024;
 export const MAX_FETCH_URL_LENGTH = 8_192;
 
+export function isKeylessRestAdapter(adapter: string): boolean {
+  return adapter === "direct_markdown" || adapter === "tavily_keyless";
+}
+
 export interface RestAdapterContext {
   signal?: AbortSignal;
-  recordPassiveQuota?: (remaining: number, unit?: QuotaUnit) => void;
+  recordMonthlyRequestQuota?: (quota: MonthlyRequestQuota) => void;
   recordFailure?: (error: unknown) => void;
 }
 
@@ -58,7 +62,7 @@ export class RestProvider {
     args: Record<string, unknown>,
     options: CallOptions & { signal?: AbortSignal } = {},
   ): Promise<unknown> {
-    if (this.config.keys.length === 0 && this.config.integration.kind === "rest" && this.config.integration.adapter === "direct_markdown") {
+    if (this.config.keys.length === 0 && this.config.integration.kind === "rest" && isKeylessRestAdapter(this.config.integration.adapter)) {
       return this.callWith({ provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" }, tool, args, false, options.signal, false);
     }
     const allowExhausted = options.allowExhausted === true;
@@ -107,17 +111,8 @@ export class RestProvider {
     let partialFatalError: unknown;
     const context: RestAdapterContext = {
       ...(signal ? { signal } : {}),
-      recordPassiveQuota: (remaining, unit) => {
-        if (!trackRotation || !Number.isFinite(remaining)) return;
-        try {
-          this.rotation.recordQuota(this.name, selection.key, remaining, {
-            exhaustOnZero: false,
-            preserveStatusOnPositive: true,
-            ...(unit ? { unit } : {}),
-          });
-        } catch {
-          // Passive quota observation is advisory and must never break a live response.
-        }
+      recordMonthlyRequestQuota: (quota) => {
+        if (trackRotation) this.rotation.recordMonthlyRequestQuota(selection, quota);
       },
       recordFailure: (error) => {
         if (partialFatalError === undefined) partialFatalError = error;
@@ -409,25 +404,17 @@ export function parseRateLimitResetMs(headers: Headers, now = Date.now()): numbe
   const trimmed = rawReset.trim();
   if (!trimmed) return undefined;
 
-  // Brave sends comma-separated "<perSec>, <perMonth>" pairs in X-RateLimit-Reset and X-RateLimit-Remaining.
   if (trimmed.includes(",")) {
-    const resetParts = trimmed.split(",").map((part) => Number(part.trim()));
+    const resets = rateLimitWindows(trimmed);
     const rawRem = headers.get("x-ratelimit-remaining") ?? headers.get("ratelimit-remaining");
-    const remParts = rawRem ? rawRem.split(",").map((part) => Number(part.trim())) : [];
-    const perSecReset = resetParts[0];
-    const perMonthReset = resetParts[1];
-    const perSecRem = remParts[0];
-    const perMonthRem = remParts[1];
-    if (perSecRem === 0 && (perMonthRem === undefined || perMonthRem > 0) && perSecReset !== undefined && Number.isFinite(perSecReset) && perSecReset >= 0) {
-      return Math.round(perSecReset * 1000);
-    }
-    if (perMonthRem === 0 && perMonthReset !== undefined && Number.isFinite(perMonthReset) && perMonthReset >= 0) {
-      return Math.round(perMonthReset * 1000);
-    }
-    if (perSecReset !== undefined && Number.isFinite(perSecReset) && perSecReset >= 0) {
-      return Math.round(perSecReset * 1000);
-    }
-    return undefined;
+    const rawLimit = headers.get("x-ratelimit-limit") ?? headers.get("ratelimit-limit");
+    const remaining = rateLimitWindows(rawRem);
+    const limits = rateLimitWindows(rawLimit);
+    // Brave orders windows by subscription second, subscription month and optional organization second.
+    const exhausted = resets.filter((reset, index): reset is number =>
+      reset !== undefined && remaining[index] === 0 && (limits[index] ?? 0) > 0);
+    const seconds = exhausted.length ? Math.max(...exhausted) : resets[0];
+    return seconds === undefined ? undefined : Math.round(seconds * 1000);
   }
 
   // OpenAI/xAI-style duration strings: "500ms", "2s", "1m30s", "2m".
@@ -450,6 +437,13 @@ export function parseRateLimitResetMs(headers: Headers, now = Date.now()): numbe
 
   const parsedDate = Date.parse(trimmed);
   return Number.isFinite(parsedDate) ? Math.max(0, parsedDate - now) : undefined;
+}
+
+export function rateLimitWindows(value: string | null): Array<number | undefined> {
+  return value?.split(",").map((part) => {
+    const seconds = Number(part.trim());
+    return part.trim() && Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined;
+  }) ?? [];
 }
 
 export interface RequestJsonOptions {

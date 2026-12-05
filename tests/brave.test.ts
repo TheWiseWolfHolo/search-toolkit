@@ -223,8 +223,10 @@ test("Brave captures passive monthly X-RateLimit-Remaining quota via RestProvide
     assert.ok(web && llm);
     await web.call({ query: "quota test" });
     const status = rotation.status("brave", config.keys).keys[0]?.status;
-    assert.equal(status?.quota_remaining, 1450);
-    assert.equal(status?.quota_unit, "credits");
+    const monthly = status?.monthlyRequests as { limit: number; remaining: number };
+    assert.equal(monthly.limit, 2000);
+    assert.equal(monthly.remaining, 1450);
+    assert.equal(status?.quota_remaining, undefined);
 
     await assert.rejects(
       llm.call({ query: "missing grounding" }),

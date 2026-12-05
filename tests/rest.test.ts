@@ -318,11 +318,11 @@ test("requestJson enforces redirect=error, rejects non-object JSON, readLimitedT
 
   // parseRateLimitResetMs: Brave perSec/perMonth pairs + duration strings + epoch seconds.
   assert.equal(
-    parseRateLimitResetMs(new Headers({ "X-RateLimit-Reset": "1, 86400", "X-RateLimit-Remaining": "0, 1999" })),
+    parseRateLimitResetMs(new Headers({ "X-RateLimit-Limit": "50, 0", "X-RateLimit-Reset": "1, 86400", "X-RateLimit-Remaining": "0, 0" })),
     1_000,
   );
   assert.equal(
-    parseRateLimitResetMs(new Headers({ "X-RateLimit-Reset": "1, 86400", "X-RateLimit-Remaining": "1, 0" })),
+    parseRateLimitResetMs(new Headers({ "X-RateLimit-Limit": "50, 2000", "X-RateLimit-Reset": "1, 86400", "X-RateLimit-Remaining": "1, 0" })),
     86_400_000,
   );
   assert.equal(parseRateLimitResetMs(new Headers({ "X-RateLimit-Reset": "1m30s" })), 90_000);

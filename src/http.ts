@@ -59,7 +59,7 @@ interface Session {
   lastSeenAt: number;
   inFlight: number;
   retired?: boolean;
-  retireTimer?: NodeJS.Timeout | undefined;
+  closePromise?: Promise<void>;
 }
 
 interface ScopedArgumentRule {
@@ -168,7 +168,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
   let reloadEpoch = 0;
   let appClosed = false;
   const activeCalls = new WeakMap<SearchToolkit, number>();
-  const retiredToolkits = new Map<SearchToolkit, NodeJS.Timeout>();
+  const retiredToolkits = new Set<SearchToolkit>();
   let reloadInFlight: Promise<{ tools: number; warnings: string[] }> | undefined;
 
   const acquireToolkitInstance = (tk: SearchToolkit): SearchToolkit => {
@@ -181,10 +181,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
   const releaseToolkit = (tk: SearchToolkit): void => {
     const remaining = Math.max(0, (activeCalls.get(tk) ?? 1) - 1);
     activeCalls.set(tk, remaining);
-    if (remaining === 0 && retiredToolkits.has(tk)) {
-      const timer = retiredToolkits.get(tk);
-      if (timer) clearTimeout(timer);
-      retiredToolkits.delete(tk);
+    if (remaining === 0 && retiredToolkits.delete(tk)) {
       void tk.close().catch(() => undefined);
     }
   };
@@ -194,22 +191,18 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       void previous.close().catch(() => undefined);
       return;
     }
-    const timer = setTimeout(() => {
-      retiredToolkits.delete(previous);
-      void previous.close().catch(() => undefined);
-    }, 15_000);
-    timer.unref();
-    retiredToolkits.set(previous, timer);
+    // In-flight calls already have provider deadlines. Keep their resources
+    // open across reload; shutdown still closes all retired instances.
+    retiredToolkits.add(previous);
   };
 
-  const closeSession = async (session: Session): Promise<void> => {
-    if (session.retireTimer) {
-      clearTimeout(session.retireTimer);
-      session.retireTimer = undefined;
-    }
-    retiredSessions.delete(session);
-    await session.transport.close().catch(() => undefined);
-    await session.server.close().catch(() => undefined);
+  const closeSession = (session: Session): Promise<void> => {
+    session.closePromise ??= (async () => {
+      await session.transport.close().catch(() => undefined);
+      await session.server.close().catch(() => undefined);
+      retiredSessions.delete(session);
+    })();
+    return session.closePromise;
   };
 
   const drainAndCloseSession = (session: Session): Promise<void> => {
@@ -218,10 +211,6 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       return closeSession(session);
     }
     retiredSessions.add(session);
-    session.retireTimer = setTimeout(() => {
-      void closeSession(session);
-    }, 15_000);
-    session.retireTimer.unref();
     return Promise.resolve();
   };
 
@@ -443,10 +432,13 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       const transport = new StreamableHTTPServerTransport({
         maxRequestBodySize: MAX_HTTP_REQUEST_BYTES,
       });
-      response.once("close", () => {
-        void transport.close().catch(() => undefined);
-        void server.close().catch(() => undefined);
-      });
+      let closePromise: Promise<void> | undefined;
+      const closeProtocol = (): Promise<void> => closePromise ??= (async () => {
+        await transport.close().catch(() => undefined);
+        await server.close().catch(() => undefined);
+      })();
+      const onClose = (): void => { void closeProtocol(); };
+      response.once("close", onClose);
       try {
         await server.connect(transport);
         await transport.handleRequest(request, response, request.body);
@@ -454,8 +446,8 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         console.error("Search Toolkit stateless HTTP request failed", error);
         if (!response.headersSent) response.status(500).json(protocolError(-32_603, "Internal server error"));
       } finally {
-        await transport.close().catch(() => undefined);
-        await server.close().catch(() => undefined);
+        response.off("close", onClose);
+        await closeProtocol();
         releaseToolkit(active);
       }
       return;
@@ -609,8 +601,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         const cutoff = Date.now() - sessionTtlMs;
         for (const session of sessions.values()) {
           if (session.inFlight === 0 && session.lastSeenAt < cutoff) {
-            void session.transport.close().catch(() => undefined);
-            void session.server.close().catch(() => undefined);
+            void closeSession(session);
           }
         }
       }, Math.min(sessionTtlMs, 60_000));
@@ -629,10 +620,9 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       const drainingSessions = Array.from(retiredSessions);
       retiredSessions.clear();
       await Promise.allSettled([...activeSessionsList, ...drainingSessions].map((session) => closeSession(session)));
-      const retired = Array.from(retiredToolkits.entries());
+      const retired = Array.from(retiredToolkits);
       retiredToolkits.clear();
-      for (const [, timer] of retired) clearTimeout(timer);
-      await Promise.allSettled(retired.map(([tk]) => tk.close()));
+      await Promise.allSettled(retired.map((tk) => tk.close()));
     },
   };
 }

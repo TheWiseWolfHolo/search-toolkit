@@ -14,6 +14,19 @@ import {
 } from "./deepseek.js";
 
 const DEFAULT_HOST_MODEL = "nvidia/nemotron-3.5-lightning-free";
+const PARALLEL_PROMO_END = Date.UTC(2027, 1, 1);
+
+export function isVercelParallelFree(config: ProviderConfig | undefined): boolean {
+  const model = config?.options?.model;
+  const fallbackModels = config?.options?.fallbackModels;
+  return isVercelParallelPromotionActive()
+    && (typeof model !== "string" || !model.trim() || model.trim() === DEFAULT_HOST_MODEL)
+    && (!Array.isArray(fallbackModels) || fallbackModels.every((entry) => !String(entry ?? "").trim()));
+}
+
+export function isVercelParallelPromotionActive(): boolean {
+  return Date.now() < PARALLEL_PROMO_END;
+}
 const DEFAULT_REASONING = "none";
 const GATEWAY_PROTOCOL_VERSION = "0.0.1";
 const GATEWAY_SPEC_VERSION = "4";
@@ -72,7 +85,7 @@ export class VercelGatewayAdapter implements RestAdapter {
     const parallelFast = searchTool(
       "vercel_parallel_fast",
       "Vercel Gateway Parallel Fast Search",
-      "Search via Vercel AI Gateway's hosted gateway.parallel_search pinned to mode=fast ($0 free promo through 2027-01-31 on Vercel AI Gateway).",
+      "Search via Vercel AI Gateway's hosted gateway.parallel_search pinned to mode=fast (tool promo through 2027-01-31; host model, if billed, is separate).",
       {
         maxResults: { type: "integer", minimum: 1, maximum: 20, description: "Result cap (1-20); overrides limit" },
         maxCharsTotal: { type: "integer", minimum: 100, description: "Total excerpt character budget across results" },

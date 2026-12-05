@@ -9,6 +9,7 @@ import { OctenAdapter } from "./providers/octen.js";
 import { ParallelAdapter } from "./providers/parallel.js";
 import { QueritAdapter } from "./providers/querit.js";
 import { SerperAdapter } from "./providers/serper.js";
+import { TavilyKeylessAdapter } from "./providers/tavily-keyless.js";
 import { TinyfishAdapter } from "./providers/tinyfish.js";
 import { VercelGatewayAdapter } from "./providers/vercel-gateway.js";
 import { YouAdapter } from "./providers/you.js";
@@ -22,6 +23,7 @@ export {
 const ADAPTERS: Record<string, () => RestAdapter> = {
   querit: () => new QueritAdapter(),
   serper: () => new SerperAdapter(),
+  tavily_keyless: () => new TavilyKeylessAdapter(),
   doubao: () => new DoubaoAdapter(),
   jina: () => new JinaAdapter(),
   tinyfish: () => new TinyfishAdapter(),

@@ -171,7 +171,7 @@ Over MCP only `content` and `_meta` are sent. Clients such as Claude Code show `
 
 ### Result hygiene and provider health
 
-Within one result list, duplicate URLs (including `.md` / `.html` documentation mirrors) and near-duplicate release mirrors keep their best-ranked copy while merging richer text and dates, and providers are asked for two extra results so the list stays full (Serper caps `num` at 10 when `limit <= 10` to stay in its 1-credit tier). A provider whose automatic calls failed twice in a row is tried after healthy peers until one success or a quiet half hour; health is isolated per capability (`search`, `images`, `fetch`), and `search_pool_status` reports each provider's worst active score as `recentFailure`.
+Within one result list, duplicate URLs and near-duplicate mirrors keep their best-ranked copy while merging richer text and dates. The router normally asks for two extra results. When the caller requests at most 10, Serper, Exa Lite and direct Parallel stay within the 10 results included in the base rate. A provider whose automatic calls failed twice in a row is tried after healthy peers until one success or a quiet half hour. Health is tracked separately for `search`, `images`, and `fetch`. `search_pool_status` reports each provider's worst active score as `recentFailure`.
 
 ### Context cost
 
@@ -234,7 +234,7 @@ Keys can be strings or annotated objects in the same pool (`tier`, `label`, `all
 
 ### Balances
 
-`search-toolkit quota [provider]` reads remaining credit concurrently across providers from each provider's billing API (free reads: Serper, Tavily, Firecrawl, LinkUp, You.com, TinyFish, DeepSeek, Vercel AI Gateway; Brave balances are also tracked passively from response rate-limit headers). Readings record units (`credits`, `USD`, `cents`), display human-friendly currency conversions, flag low balances, and skip disabled providers so unresolved secret references are never transmitted. Owner callers can also pass `refreshQuota: true` to `search_pool_status`. See [docs/operator-guide.md](docs/operator-guide.md) for endpoint details and special cases (TinyFish, Vercel AI Gateway, Tavily cooldown).
+`search-toolkit quota [provider]` reads balances concurrently across enabled providers. Exa and Parallel support separate account-level credentials through `billingAccounts`. Other balance readings are displayed by key with their units and freshness. Brave monthly request limits come from live response headers. Owner callers can also pass `refreshQuota: true` to `search_pool_status`. See the [operator guide](docs/operator-guide.md) for setup and endpoint details.
 
 `providers.json`, raw keys, and state are ignored by Git, and output shows only masked key slots.
 

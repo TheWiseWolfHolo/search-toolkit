@@ -18,13 +18,15 @@ import {
   attachRouteMetadata, bodyBlocks, cleanError, isRouteContentBlock, isToolErrorResult, registerKnownSecrets,
   result, routeBlock, type Route, updateAutoMetadata,
 } from "./provenance.js";
-import { readAllQuotas, type QuotaRow } from "./quota.js";
+import { accountQuotaStatus, readAllQuotas, type QuotaRow } from "./quota.js";
 import { renderItems, renderPayload } from "./render.js";
 import { adapterFor } from "./rest/adapters.js";
 import { RestProvider } from "./rest/base.js";
+import { objectRecord, stringValue } from "./rest/normalize.js";
+import { isVercelParallelFree, isVercelParallelPromotionActive } from "./rest/providers/vercel-gateway.js";
 import { FLAKY_SCORE, formatDuration, RotationStore } from "./rotation.js";
 import {
-  autoCandidates, autoMode, cleanDomains, fetchCandidates, imageCandidates,
+  autoCandidates, autoMode, cleanDomains, fetchCandidates, imageCandidates, quotedPhrases,
   type AutoCandidate, type AutoFreshness, type AutoQuality,
 } from "./routes.js";
 import { shapeTool } from "./shape.js";
@@ -91,11 +93,9 @@ interface FetchCacheEntry {
 }
 
 /** Readers that return their JSON envelope as text. */
-const ENVELOPE_READERS = new Set(["tavily", "firecrawl"]);
+const ENVELOPE_READERS = new Set(["tavily", "firecrawl", "firecrawl_mcp", "parallel_mcp", "you_mcp"]);
 /** Fetch providers that accept and enforce a max-characters cap on their response. */
 const CAPPED_FETCH_PROVIDERS = new Set(["exa", "parallel"]);
-/** Zero-cost promotional tools that remain usable even when a provider's paid credit balance hits 402. */
-const ZERO_COST_PROMO_TOOLS = new Set(["vercel_parallel_fast"]);
 
 export interface ToolkitOptions {
   profile?: ToolkitProfile;
@@ -227,7 +227,7 @@ export class SearchToolkit {
     const args = this.validateArguments(binding.exposed, arguments_);
     if (name === GATEWAY_LIST_TOOL.name) return this.gatewayList(args, callOptions?.allowTool);
     if (name === GATEWAY_CALL_TOOL.name) return this.gatewayCall(args, callOptions?.allowTool);
-    if (name === PROBE_TOOL.name) return this.probe(args, callOptions?.allowTool);
+    if (name === PROBE_TOOL.name) return this.probe(args, callOptions);
     if (name === STATUS_TOOL.name) {
       if (args.refreshQuota === true) {
         if (callOptions?.isOwner === false) {
@@ -243,7 +243,7 @@ export class SearchToolkit {
   }
 
   private async invokeBinding(binding: ToolBinding, args: Record<string, unknown>): Promise<unknown> {
-    const callOpts = ZERO_COST_PROMO_TOOLS.has(binding.exposed.name) ? { allowExhausted: true } : undefined;
+    const callOpts = this.routeCallOptions(binding);
     if (!CACHED_DIRECT_PROVIDERS.has(binding.provider)) return binding.call(args, callOpts);
     // A Grok multi-agent answer costs dollars; asking the same question again within minutes reuses it.
     const key = cacheKey(binding.exposed.name, { ...args, query: typeof args.query === "string" ? args.query.trim() : args.query });
@@ -288,7 +288,7 @@ export class SearchToolkit {
     return this.closePromise;
   }
 
-  status(verbose = false, scope?: Pick<CallToolOptions, "profile" | "allowTool">): unknown {
+  status(verbose = false, scope?: CallToolOptions): unknown {
     const activeProfile = scope?.profile ?? this.profile;
     const tools = this.listTools(activeProfile).filter((tool) => scope?.allowTool?.(tool) ?? true);
     const failureScores = this.rotation.providerFailureScores();
@@ -303,15 +303,28 @@ export class SearchToolkit {
         integration: config.integration.kind,
         ...((failureScores.get(name) ?? 0) >= 0.05 ? { recentFailure: Number((failureScores.get(name) ?? 0).toFixed(2)) } : {}),
         ...(config.strategy && config.strategy !== "round_robin" ? { strategy: config.strategy } : {}),
-        rotation: verbose
-          ? annotateSlots(config, this.rotation.status(name, config.keys))
-          : compactRotation(annotateSlots(config, this.rotation.status(name, config.keys))),
+        rotation: this.poolStatus(name, config, verbose, scope?.isOwner !== false),
+        ...(scope?.isOwner !== false && config.billingAccounts
+          ? { billingAccounts: accountQuotaStatus(name, config, this.rotation) }
+          : {}),
       })),
       toolCount: tools.length,
       cache: this.cache ? { entries: this.cache.entries() } : { enabled: false },
       ...(verbose ? { tools: tools.map((tool) => tool.name) } : {}),
-      warnings: this.warnings,
+      warnings: scope?.isOwner === false ? [] : this.warnings,
     };
+  }
+
+  private poolStatus(provider: string, config: ProviderConfig, verbose: boolean, isOwner: boolean): unknown {
+    const rotation = annotateSlots(config, this.rotation.status(provider, config.keys), isOwner);
+    return verbose ? rotation : compactRotation(rotation);
+  }
+
+  private routeCallOptions(binding: ToolBinding): { allowExhausted: true } | undefined {
+    if (binding.exposed.name === "vercel_parallel_fast" && isVercelParallelFree(this.config.providers[binding.provider])) {
+      return { allowExhausted: true };
+    }
+    return undefined;
   }
 
   private async providerBindings(
@@ -427,7 +440,7 @@ export class SearchToolkit {
     const includeDomains = cleanDomains(args.includeDomains);
     const excludeDomains = cleanDomains(args.excludeDomains);
     const effectiveFreshness = normalizedFreshness(mode, args.freshness);
-    const key = cacheKey("search_auto:v2", {
+    const key = cacheKey("search_auto:v3", {
       query: query.trim(),
       mode,
       quality,
@@ -446,11 +459,19 @@ export class SearchToolkit {
       const recheck = this.fromCache(key);
       if (recheck) return recheck;
       const ttl = mode === "current" ? this.cacheTtl.news : this.cacheTtl.search;
-      const candidates = autoCandidates(mode, quality, args);
+      const candidates = autoCandidates(mode, quality, args, this.keylessRoutes("search"));
       const hasDomainFilter = includeDomains.length > 0 || excludeDomains.length > 0;
-      const domainTransform = hasDomainFilter
-        ? (output: unknown) => filterOutputByDomains(output, includeDomains, excludeDomains)
-        : undefined;
+      const phrases = mode === "exact" ? quotedPhrases(query) : [];
+      const transform = (output: unknown, provider: string): unknown => {
+        const filtered = hasDomainFilter ? filterOutputByDomains(output, includeDomains, excludeDomains) : output;
+        if (provider !== "exa" || !phrases.length) return filtered;
+        const items = itemsOf(filtered) as SearchItem[] | undefined;
+        if (!items) return filtered;
+        return replaceStructuredItems(filtered, items.filter(({ title, text }) => {
+          const body = `${title}\n${text}`.toLowerCase().replace(/\s+/g, " ");
+          return phrases.every((phrase) => body.includes(phrase.replace(/\s+/g, " ")));
+        }));
+      };
       const spec: ChainSpec = {
         tool: "search_auto",
         capability: "search",
@@ -458,18 +479,19 @@ export class SearchToolkit {
         meta: { mode, quality },
         emptyError: `No automatic provider is available for mode ${mode}`,
         usable: mode === "context" ? hasContextContent : (output) => itemsOf(output)?.length !== 0,
-        ...(domainTransform ? { transform: domainTransform } : {}),
+        ...(hasDomainFilter || phrases.length ? { transform } : {}),
       };
       let remaining = candidates;
       let history: ChainHistory | undefined;
       if (args.crossCheck === true && mode !== "context") {
-        const checked = await this.crossCheck(candidates, spec, limit, maxCharsPerItem, query, includeDomains, excludeDomains);
+        const checked = await this.crossCheck(candidates, spec, limit, maxCharsPerItem, query);
         if (checked) {
           if (checked.output) return checked.summary.status === "complete" ? this.remember(key, checked.output, ttl) : checked.output;
           if (checked.fatalError) throw checked.fatalError;
           // Both sides were unusable. Spend the remaining attempt on a different provider.
-          const tried = new Set(checked.attempts.map((attempt) => attempt.provider));
-          remaining = candidates.filter((candidate) => !tried.has(this.bindings.get(candidate.name)?.provider ?? ""));
+          const tried = new Set(checked.attempts.map((attempt) => searchIndex(attempt.tool, attempt.provider)));
+          remaining = candidates.filter((candidate) =>
+            !tried.has(searchIndex(candidate.name, this.bindings.get(candidate.name)?.provider ?? "")));
           spec.meta.crossCheck = checked.summary;
           history = checked;
         } else spec.meta.crossCheck = { routes: [], status: "unavailable", corroborated: 0 };
@@ -517,14 +539,15 @@ export class SearchToolkit {
     return this.withSingleflight(key, async () => {
       const recheck = this.fromCache(key);
       if (recheck) return recheck;
-      return this.remember(key, await this.runChain(imageCandidates(args), {
+      const output = await this.runChain(imageCandidates(args, this.keylessRoutes("images")), {
         tool: "search_images",
         capability: "images",
         maxProviders: 2,
         meta: { mode: imageUrl ? "reverse-image" : "images" },
         emptyError: "No automatic image-search provider is available",
         usable: (output) => itemsOf(output)?.length !== 0,
-      }), this.cacheTtl.search);
+      });
+      return this.remember(key, capSearchOutput(output, undefined, Number(args.limit ?? 10), query), this.cacheTtl.search);
     });
   }
 
@@ -577,7 +600,7 @@ export class SearchToolkit {
     }
 
     const runFetch = (async () => {
-      const output = await this.runChain(fetchCandidates(quality, { url, maxChars: requestChars }), {
+      const output = await this.runChain(fetchCandidates(quality, { url, maxChars: requestChars }, this.keylessRoutes("fetch")), {
         tool: "fetch_auto",
         capability: "fetch",
         maxProviders: 3,
@@ -606,6 +629,13 @@ export class SearchToolkit {
     }
   }
 
+  private keylessRoutes(capability: AutoCapability): ReadonlySet<string> {
+    return new Set(["parallel_mcp", "you_mcp", "tavily_keyless", "firecrawl_mcp"].filter((name) => {
+      const provider = this.config.providers[name];
+      return provider?.enabled && provider.auto.includes(capability);
+    }));
+  }
+
   private eligibleBuckets(candidates: AutoCandidate[], capability: AutoCapability): {
     active: RoutedCandidate[];
     cooling: RoutedCandidate[];
@@ -614,6 +644,7 @@ export class SearchToolkit {
       .map((candidate, index) => ({ candidate, candidateRank: index + 1, binding: this.bindings.get(candidate.name) }))
       .filter((entry): entry is RoutedCandidate => {
         if (!entry.binding) return false;
+        if (entry.binding.exposed.name === "vercel_parallel_fast" && !isVercelParallelPromotionActive()) return false;
         return this.config.providers[entry.binding.provider]?.auto.includes(capability) === true;
       });
     // Healthy providers first, then ones failing repeatedly right now, then ones left only with
@@ -631,7 +662,7 @@ export class SearchToolkit {
       // Capability-gated with zero eligible slots (e.g., paid-only tool on a free-only pool): skip outright.
       if (slots && slots.length === 0) continue;
       if (keys.length > 0) {
-        const allowExhausted = ZERO_COST_PROMO_TOOLS.has(entry.binding.exposed.name);
+        const allowExhausted = this.routeCallOptions(entry.binding)?.allowExhausted;
         const summary = this.rotation.slotSummary(provider, keys, slots, allowExhausted);
         if (summary.healthy.length === 0) {
           (summary.sunk.length > 0 ? sunk : cooling).push(entry);
@@ -664,12 +695,12 @@ export class SearchToolkit {
       const provider = entry.binding.provider;
       const toolName = entry.binding.exposed.name;
       if (providerWideFailed.has(provider)) continue;
-      if (providerExhausted.has(provider) && !ZERO_COST_PROMO_TOOLS.has(toolName)) continue;
+      const callOpts = this.routeCallOptions(entry.binding);
+      if (providerExhausted.has(provider) && !callOpts) continue;
 
       const base = { provider, tool: toolName, candidateRank: entry.candidateRank };
       const isZeroCostProbe = toolName === "direct_markdown_fetch";
       try {
-        const callOpts = ZERO_COST_PROMO_TOOLS.has(toolName) ? { allowExhausted: true } : undefined;
         const raw = await entry.binding.call(adaptCandidateArguments(entry.binding.exposed, entry.candidate.nativeArguments ?? {}), callOpts);
         if (isToolErrorResult(raw)) {
           throw new ToolResultError(textOfContent(bodyBlocks(raw)).slice(0, 500), bodyBlocks(raw));
@@ -736,15 +767,13 @@ export class SearchToolkit {
     limit: number,
     maxCharsPerItem: number,
     query: string,
-    includeDomains: string[],
-    excludeDomains: string[],
   ): Promise<(ChainHistory & { output?: unknown; summary: CrossCheckSummary; fatalError?: Error }) | undefined> {
     const seen = new Set<string>();
     const { active } = this.eligibleBuckets(candidates, spec.capability);
     const pair = active.filter((entry) => {
-      const provider = entry.binding.provider;
-      if (seen.has(provider)) return false;
-      seen.add(provider);
+      const index = searchIndex(entry.binding.exposed.name, entry.binding.provider);
+      if (seen.has(index)) return false;
+      seen.add(index);
       return true;
     }).slice(0, 2);
     if (pair.length < 2) return undefined;
@@ -752,7 +781,7 @@ export class SearchToolkit {
     const settled = await Promise.allSettled(
       pair.map((entry) => entry.binding.call(
         adaptCandidateArguments(entry.binding.exposed, entry.candidate.nativeArguments ?? {}),
-        ZERO_COST_PROMO_TOOLS.has(entry.binding.exposed.name) ? { allowExhausted: true } : undefined,
+        this.routeCallOptions(entry.binding),
       )),
     );
     const lists: Array<{ provider: string; items: MergedItem[] }> = [];
@@ -761,7 +790,6 @@ export class SearchToolkit {
     const empty: string[] = [];
     const errors: unknown[] = [];
     const history: ChainHistory = { attempts: [] };
-    const hasDomainFilter = includeDomains.length > 0 || excludeDomains.length > 0;
 
     settled.forEach((outcome, index) => {
       const entry = pair[index] as RoutedCandidate;
@@ -785,8 +813,9 @@ export class SearchToolkit {
         if (shouldPenalizeProvider(toolErr)) this.noteOutcome(provider, true, spec.capability);
         return;
       }
-      const rawItems = itemsOf(outcome.value);
-      if (!rawItems) {
+      const filtered = spec.transform ? spec.transform(outcome.value, provider) : outcome.value;
+      const items = itemsOf(filtered) as SearchItem[] | undefined;
+      if (!items) {
         const shapeErr = new Error(`${exposed.name} returned no structured search results`);
         history.lastError = shapeErr;
         errors.push(shapeErr);
@@ -794,14 +823,10 @@ export class SearchToolkit {
         failed.push(provider);
         return;
       }
-      const items = hasDomainFilter
-        ? filterItemsByDomains(rawItems as SearchItem[], includeDomains, excludeDomains)
-        : rawItems as SearchItem[];
       if (items.length === 0) {
         history.attempts.push({ ...base, outcome: "empty" });
         empty.push(provider);
-        const filteredValue = hasDomainFilter ? filterOutputByDomains(outcome.value, includeDomains, excludeDomains) : outcome.value;
-        history.fallback ??= { entry, output: filteredValue };
+        history.fallback ??= { entry, output: filtered };
         return;
       }
       history.attempts.push({ ...base, outcome: "success" });
@@ -896,7 +921,7 @@ export class SearchToolkit {
     return this.invokeBinding(target, this.validateArguments(target.exposed, inner));
   }
 
-  private async probe(args: Record<string, unknown>, allowTool?: (tool: Tool) => boolean): Promise<unknown> {
+  private async probe(args: Record<string, unknown>, scope?: CallToolOptions): Promise<unknown> {
     const provider = String(args.provider ?? "");
     const config = this.config.providers[provider];
     if (!config?.enabled) throw new Error(`Provider is not enabled: ${provider}`);
@@ -908,7 +933,7 @@ export class SearchToolkit {
       ?? providerTools.find((item) => /search/i.test(item.exposed.name))
       ?? providerTools[0];
     if (!selected || selected.provider !== provider) throw new Error(`No callable tool found for provider: ${provider}`);
-    if (allowTool && !allowTool(selected.exposed)) {
+    if (scope?.allowTool && !scope.allowTool(selected.exposed)) {
       throw new Error(`Tool ${selected.exposed.name} is not available for this token`);
     }
     // Each call is pinned to one slot, walking the pool, so sticky and drain pools are probed key by key.
@@ -931,7 +956,7 @@ export class SearchToolkit {
         attempts.push({ index: index + 1, ...(slot !== undefined ? { slot } : {}), ok: false, error: cleanError(error) });
       }
     }
-    return result({ provider, tool: selected.exposed.name, attempts, status: annotateSlots(config, this.rotation.status(provider, config.keys)) });
+    return result({ provider, tool: selected.exposed.name, attempts, status: this.poolStatus(provider, config, true, scope?.isOwner !== false) });
   }
 }
 
@@ -991,14 +1016,28 @@ function markCached(output: unknown, ageMs: number): unknown {
 
 type SlotStatus = ReturnType<RotationStore["status"]>;
 
+function searchIndex(tool: string, provider: string): string {
+  if (tool === "vercel_parallel_fast" || provider === "parallel_mcp") return "parallel";
+  if (tool === "vercel_deepseek_search") return "deepseek";
+  if (provider === "you_mcp") return "you";
+  if (provider === "tavily_keyless") return "tavily";
+  return provider;
+}
+
 /** Add each slot's plan and label from the config; neither is secret. */
-function annotateSlots(config: ProviderConfig, rotation: SlotStatus): SlotStatus {
+function annotateSlots(config: ProviderConfig, rotation: SlotStatus, isOwner: boolean): SlotStatus {
   return {
     ...rotation,
     keys: rotation.keys.map((key) => {
       const tier = slotTier(config, key.slot);
       const label = config.keyMeta?.[key.slot]?.label;
-      return { ...key, ...(tier ? { tier } : {}), ...(label ? { label } : {}) };
+      const status = { ...key.status };
+      if (!isOwner) delete status.last_error;
+      // Older Brave builds stored a monthly request count in the balance columns.
+      if (config.integration.kind === "rest" && config.integration.adapter === "brave") {
+        for (const field of ["quota_remaining", "quota_checked", "quota_checked_at", "quota_unit", "quota_stale"]) delete status[field];
+      }
+      return { ...key, status, ...(tier ? { tier } : {}), ...(isOwner && label ? { label } : {}) };
     }),
   };
 }
@@ -1015,16 +1054,21 @@ function isLowBalance(remaining: number, unit: string | undefined): boolean {
 function compactRotation(rotation: SlotStatus): unknown {
   const counts = { healthy: 0, cooldown: 0, disabled: 0, exhausted: 0 };
   const unhealthySlots: Array<Record<string, unknown>> = [];
-  let remaining: number | undefined;
-  let quotaUnit: string | undefined;
-  let oldestCheckedAt: number | undefined;
+  const balances: Array<Record<string, unknown>> = [];
+  const requestQuotas: Array<Record<string, unknown>> = [];
   for (const key of rotation.keys) {
     const details = key.status as Record<string, unknown>;
-    if (typeof details.quota_remaining === "number") remaining = (remaining ?? 0) + details.quota_remaining;
-    if (!quotaUnit && typeof details.quota_unit === "string") quotaUnit = details.quota_unit;
-    if (typeof details.quota_checked_at === "number") {
-      oldestCheckedAt = oldestCheckedAt === undefined ? details.quota_checked_at : Math.min(oldestCheckedAt, details.quota_checked_at);
+    if (typeof details.quota_remaining === "number") {
+      const unit = typeof details.quota_unit === "string" ? details.quota_unit : undefined;
+      balances.push({
+        slot: key.slot,
+        remaining: details.quota_remaining,
+        unit,
+        checkedAt: details.quota_checked_at,
+        ...(details.quota_stale === true ? { stale: true } : { lowBalance: isLowBalance(details.quota_remaining, unit) }),
+      });
     }
+    if (details.monthlyRequests) requestQuotas.push({ slot: key.slot, ...objectRecord(details.monthlyRequests) });
     const status = details.status === "cooldown" || details.status === "disabled" || details.status === "exhausted"
       ? details.status
       : "healthy";
@@ -1035,16 +1079,20 @@ function compactRotation(rotation: SlotStatus): unknown {
       unhealthySlots.push({ slot: key.slot, masked: key.masked, ...(tier ? { tier } : {}), ...(label ? { label } : {}), ...health });
     }
   }
-  const lowBalance = remaining !== undefined && isLowBalance(remaining, quotaUnit);
+  const singleBalance = rotation.keyCount === 1 && balances[0]?.stale !== true ? balances[0] : undefined;
   return {
     keyCount: rotation.keyCount,
     nextSlot: rotation.nextSlot,
     ...counts,
-    // Sum of the last `search-toolkit quota` readings, in the provider's unit.
-    ...(remaining !== undefined ? { remaining: Number(remaining.toFixed(2)) } : {}),
-    ...(quotaUnit ? { quotaUnit } : {}),
-    ...(oldestCheckedAt !== undefined ? { quotaChecked: `${formatDuration(Math.max(0, Date.now() - oldestCheckedAt))} ago` } : {}),
-    ...(lowBalance ? { lowBalance: true } : {}),
+    ...(singleBalance ? {
+      remaining: singleBalance.remaining,
+      ...(singleBalance.unit ? { quotaUnit: singleBalance.unit } : {}),
+      ...(typeof singleBalance.checkedAt === "number"
+        ? { quotaChecked: `${formatDuration(Math.max(0, Date.now() - singleBalance.checkedAt))} ago` } : {}),
+      ...(singleBalance.lowBalance === true ? { lowBalance: true } : {}),
+    } : {}),
+    ...(balances.length ? { balances } : {}),
+    ...(requestQuotas.length ? { requestQuotas } : {}),
     unhealthySlots,
   };
 }
@@ -1136,12 +1184,13 @@ function matchesDomainRule(urlString: string, rule: string): boolean {
 }
 
 function filterItemsByDomains<T extends SearchItem>(items: T[], includeDomains: string[], excludeDomains: string[]): T[] {
-  return items.filter((item) => {
-    if (!item?.url) return includeDomains.length === 0;
-    if (includeDomains.length > 0 && !includeDomains.some((rule) => matchesDomainRule(item.url, rule))) return false;
-    if (excludeDomains.length > 0 && excludeDomains.some((rule) => matchesDomainRule(item.url, rule))) return false;
-    return true;
-  });
+  return items.filter((item) => matchesDomainFilters(item?.url, includeDomains, excludeDomains));
+}
+
+function matchesDomainFilters(url: string | undefined, includeDomains: string[], excludeDomains: string[]): boolean {
+  if (!url) return includeDomains.length === 0 && excludeDomains.length === 0;
+  return (includeDomains.length === 0 || includeDomains.some((rule) => matchesDomainRule(url, rule)))
+    && !excludeDomains.some((rule) => matchesDomainRule(url, rule));
 }
 
 function replaceStructuredItems(output: unknown, nextItems: SearchItem[]): unknown {
@@ -1200,9 +1249,47 @@ function payloadRecordOf(output: unknown): Record<string, unknown> | undefined {
 
 function filterOutputByDomains(output: unknown, includeDomains: string[], excludeDomains: string[]): unknown {
   const items = itemsOf(output);
-  if (!items) return output;
-  const filtered = filterItemsByDomains(items as SearchItem[], includeDomains, excludeDomains);
-  return replaceStructuredItems(output, filtered);
+  if (items) return replaceStructuredItems(output, filterItemsByDomains(items as SearchItem[], includeDomains, excludeDomains));
+
+  const record = objectRecord(output);
+  const structured = objectRecord(record.structuredContent);
+  const data = objectRecord(structured.data);
+  const firstBlock = Array.isArray(record.content) ? record.content[0] : undefined;
+  const route = isRouteContentBlock(firstBlock) ? [firstBlock] : [];
+  if (!data.grounding || typeof data.grounding !== "object") {
+    return {
+      ...record,
+      content: [...route, { type: "text", text: "No results with verifiable URLs." }],
+      structuredContent: { data: { items: [] } },
+    };
+  }
+
+  const grounding = objectRecord(data.grounding);
+  const urls = new Set<string>();
+  const allowSource = (source: unknown): boolean => {
+    const url = stringValue(objectRecord(source).url);
+    if (!url || !matchesDomainFilters(url, includeDomains, excludeDomains)) return false;
+    urls.add(url);
+    return true;
+  };
+  const filtered = {
+    ...(Array.isArray(grounding.generic) ? { generic: grounding.generic.filter(allowSource) } : {}),
+    ...(Array.isArray(grounding.map) ? { map: grounding.map.filter(allowSource) } : {}),
+    ...(allowSource(grounding.poi) ? { poi: grounding.poi } : {}),
+  };
+  const filteredData = {
+    ...data,
+    grounding: filtered,
+    sources: Object.fromEntries(Object.entries(objectRecord(data.sources)).filter(([url]) => urls.has(url))),
+  };
+  return {
+    ...record,
+    content: [
+      ...route,
+      { type: "text", text: renderPayload(filteredData) },
+    ],
+    structuredContent: { ...structured, data: filteredData },
+  };
 }
 
 function hasContextContent(output: unknown): boolean {
