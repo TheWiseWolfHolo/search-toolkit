@@ -58,7 +58,9 @@ try {
 
   # Copy ONLY production runtime artifacts (no dist/tests, dist/scripts, or skills/*-workspace).
   Copy-Item -Recurse -Force (Join-Path $RepoRoot "dist\src\*") (Join-Path $stagingDir "dist\src")
-  Get-ChildItem -LiteralPath (Join-Path $stagingDir "dist\src") -Recurse -File -Include "*.map", "*.d.ts" | Remove-Item -Force
+  Get-ChildItem -LiteralPath (Join-Path $stagingDir "dist\src") -Recurse -File |
+    Where-Object { $_.Name -like "*.map" -or $_.Name -like "*.d.ts" } |
+    Remove-Item -Force
   Copy-Item -Recurse -Force (Join-Path $RepoRoot "skills\search-toolkit\*") (Join-Path $stagingDir "skills\search-toolkit")
   foreach ($file in @("package.json", "package-lock.json", "config.example.json")) {
     Copy-Item -Force (Join-Path $RepoRoot $file) (Join-Path $stagingDir $file)
