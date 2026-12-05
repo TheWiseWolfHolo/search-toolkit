@@ -18,14 +18,27 @@ const KNOWN_MCP_TOOLS = new Set([
   "exa_web_search_advanced_exa",
   "exa_web_fetch_exa",
   "exa_agent_run",
+  "exa_agent_run_status",
   // Firecrawl official MCP (focused default allowlist + documented tools)
   "firecrawl_firecrawl_scrape",
+  "firecrawl_firecrawl_parse",
   "firecrawl_firecrawl_map",
   "firecrawl_firecrawl_search",
   "firecrawl_firecrawl_crawl",
   "firecrawl_firecrawl_check_crawl_status",
   "firecrawl_firecrawl_extract",
   "firecrawl_firecrawl_agent",
+  // Firecrawl keyless MCP
+  "firecrawl_mcp_firecrawl_scrape",
+  "firecrawl_mcp_firecrawl_parse",
+  // Parallel keyless MCP
+  "parallel_mcp_web_search",
+  "parallel_mcp_web_fetch",
+  "parallel_mcp_image_search",
+  // You.com keyless MCP
+  "you_mcp_you_search",
+  "you_mcp_you_extract",
+  "you_mcp_you_discover",
   // Tavily official MCP
   "tavily_tavily_search",
   "tavily_tavily_extract",

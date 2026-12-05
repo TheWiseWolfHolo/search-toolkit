@@ -11,6 +11,11 @@ import {
 } from "../normalize.js";
 
 const FRESHNESS = ["day", "week", "month", "year"];
+const TIME_BASIS = new Set(["auto", "published", "crawled"]);
+const RESULT_TYPES = new Set(["standard", "dynamic"]);
+const FORMATS = new Set(["text", "markdown"]);
+const SAFESEARCH = new Set(["strict", "off"]);
+const LINK_SCOPES = new Set(["prefer_internal", "prefer_external"]);
 const FULL_CONTENT_MAX_CHARS = 32_000;
 
 const SENTENCE_STARTERS = new Set([
@@ -37,6 +42,9 @@ const EXTRACT_TOOL: Tool = {
       format: { type: "string", enum: ["markdown", "text"], default: "markdown" },
       maxAgeSeconds: { type: "integer", minimum: 300, maximum: 31_536_000, description: "Re-fetch pages cached longer than this" },
       timeout: { type: "integer", minimum: 1, maximum: 60, description: "Per-URL timeout in seconds" },
+      includeLinks: { type: "boolean", default: false, description: "Return deduplicated page links alongside extracted content" },
+      includeLinksScope: { type: "string", enum: ["prefer_internal", "prefer_external"], description: "Link prioritization when includeLinks is enabled" },
+      includeLinksMax: { type: "integer", minimum: 1, maximum: 1_000, description: "Max links per URL when includeLinks is enabled (default 200)" },
     },
     additionalProperties: false,
   },
@@ -83,20 +91,37 @@ export class OctenAdapter implements RestAdapter {
       {
         includeDomains: { type: "array", items: { type: "string" }, maxItems: 1200 },
         excludeDomains: { type: "array", items: { type: "string" }, maxItems: 1200 },
+        includeText: { type: "array", maxItems: 5, items: { type: "string", maxLength: 30 }, description: "Strings that must appear in result page text" },
+        excludeText: { type: "array", maxItems: 5, items: { type: "string", maxLength: 30 }, description: "Strings that must not appear in result page text" },
         freshness: { type: "string", enum: FRESHNESS },
+        timeBasis: { type: "string", enum: ["auto", "published", "crawled"], description: "Timestamp field used for time filtering" },
+        startTime: { type: "string", description: "Start time filter (ISO 8601; overrides freshness)" },
+        endTime: { type: "string", description: "End time filter (ISO 8601; overrides freshness)" },
         language: { type: "array", items: { type: "string", minLength: 2, maxLength: 2 }, description: "ISO 639-1 codes, such as [\"zh\"]" },
+        resultType: { type: "string", enum: ["standard", "dynamic"], default: "standard", description: "standard returns up to count; dynamic returns only relevant results with adaptive highlights" },
+        highlightMaxTokens: { type: "integer", minimum: 100, maximum: 20_000, description: "Max tokens per highlight snippet" },
+        format: { type: "string", enum: ["text", "markdown"], description: "Highlight formatting mode" },
+        safesearch: { type: "string", enum: ["strict", "off"], description: "Explicit content filter" },
         fullContent: { type: "boolean", default: false, description: "Return each page's full content instead of a highlight" },
-        fullContentMaxTokens: { type: "integer", minimum: 100, description: "Token cap per page when fullContent is on" },
+        fullContentMaxTokens: { type: "integer", minimum: 100, maximum: 100_000, description: "Token cap per page when fullContent is on" },
         premier: { type: "boolean", default: false, description: "Use Octen's /search-premier endpoint for higher-precision ranking" },
       },
     );
     const news = searchTool("octen_news_search", "Octen News Search",
-      "Search live news articles by publication time. Domain rules apply to articles.", {
+      "Search live news articles by publication time with optional subject grouping and full content.", {
         query: { type: "string", minLength: 1, maxLength: 500 },
         includeDomains: { type: "array", items: { type: "string", maxLength: 60 }, maxItems: 1200 },
         excludeDomains: { type: "array", items: { type: "string", maxLength: 60 }, maxItems: 1200 },
         freshness: { type: "string", enum: FRESHNESS },
+        startTime: { type: "string", description: "Start time filter (ISO 8601; overrides freshness)" },
+        endTime: { type: "string", description: "End time filter (ISO 8601; overrides freshness)" },
         language: { type: "array", items: { type: "string", minLength: 2, maxLength: 2 } },
+        highlightMaxTokens: { type: "integer", minimum: 100, maximum: 20_000, description: "Max tokens per highlight snippet" },
+        fullContent: { type: "boolean", default: false, description: "Return each article's full content instead of a highlight" },
+        fullContentMaxTokens: { type: "integer", minimum: 100, maximum: 100_000, description: "Token cap per article when fullContent is on" },
+        subjects: { type: "boolean", default: false, description: "Group related coverage into subjects with summaries and timelines" },
+        subjectsCount: { type: "integer", minimum: 1, maximum: 10, description: "Max subject groups when subjects=true" },
+        subjectsMaxSubNews: { type: "integer", minimum: 1, maximum: 20, description: "Max sub-articles per subject group when subjects=true" },
       });
     return [search, news, EXTRACT_TOOL];
   }
@@ -110,7 +135,7 @@ export class OctenAdapter implements RestAdapter {
   ): Promise<unknown> {
     if (tool === "octen_extract") return this.extract(args, key, config, context);
     const news = tool === "octen_news_search";
-    const limit = Math.max(1, Math.round(numberArg(args, "limit", 6)));
+    const limit = Math.min(100, Math.max(1, Math.round(numberArg(args, "limit", 6))));
     const body: Record<string, unknown> = { query: stringArg(args, "query"), count: limit };
     const includeDomains = cleanHosts(arrayArg(args, "includeDomains"));
     const excludeDomains = cleanHosts(arrayArg(args, "excludeDomains"));
@@ -118,18 +143,59 @@ export class OctenAdapter implements RestAdapter {
     if (includeDomains.length) body.include_domains = includeDomains;
     if (excludeDomains.length) body.exclude_domains = excludeDomains;
     if (language.length) body.language = language;
+    const includeText = arrayArg(args, "includeText").slice(0, 5);
+    const excludeText = arrayArg(args, "excludeText").slice(0, 5);
+    if (!news && includeText.length) body.include_text = includeText;
+    if (!news && excludeText.length) body.exclude_text = excludeText;
+    const startTime = stringArg(args, "startTime").trim();
+    const endTime = stringArg(args, "endTime").trim();
     const freshness = stringArg(args, "freshness");
-    if (FRESHNESS.includes(freshness)) {
+    const explicitBasis = stringArg(args, "timeBasis").trim().toLowerCase();
+    if (startTime) body.start_time = startTime;
+    if (endTime) body.end_time = endTime;
+    if (!startTime && !endTime && FRESHNESS.includes(freshness)) {
       body.time_range = freshness;
-      if (news) body.time_basis = "published";
+    }
+    if (TIME_BASIS.has(explicitBasis)) {
+      body.time_basis = explicitBasis;
+    } else if (news && (startTime || endTime || FRESHNESS.includes(freshness))) {
+      body.time_basis = "published";
+    }
+    const resultType = stringArg(args, "resultType").trim().toLowerCase();
+    if (!news && RESULT_TYPES.has(resultType) && resultType !== "standard") body.result_type = resultType;
+    const format = stringArg(args, "format").trim().toLowerCase();
+    if (!news && FORMATS.has(format)) body.format = format;
+    const safesearch = stringArg(args, "safesearch").trim().toLowerCase();
+    if (!news && SAFESEARCH.has(safesearch)) body.safesearch = safesearch;
+    if (typeof args.highlightMaxTokens === "number" && Number.isFinite(args.highlightMaxTokens)) {
+      body.highlight = {
+        enable: true,
+        max_tokens: Math.min(20_000, Math.max(100, Math.round(args.highlightMaxTokens))),
+      };
     }
     const fullContent = args.fullContent === true;
-    const premier = args.premier === true;
+    const premier = !news && args.premier === true;
     if (fullContent) {
       body.full_content = {
         enable: true,
         ...(typeof args.fullContentMaxTokens === "number" && Number.isFinite(args.fullContentMaxTokens)
-          ? { max_tokens: Math.round(args.fullContentMaxTokens) }
+          ? { max_tokens: Math.min(100_000, Math.max(100, Math.round(args.fullContentMaxTokens))) }
+          : {}),
+      };
+    }
+    const wantsSubjects = news && (
+      args.subjects === true
+      || typeof args.subjectsCount === "number"
+      || typeof args.subjectsMaxSubNews === "number"
+    );
+    if (wantsSubjects) {
+      body.subjects = {
+        enable: true,
+        ...(typeof args.subjectsCount === "number" && Number.isFinite(args.subjectsCount)
+          ? { count: Math.min(10, Math.max(1, Math.round(args.subjectsCount))) }
+          : {}),
+        ...(typeof args.subjectsMaxSubNews === "number" && Number.isFinite(args.subjectsMaxSubNews)
+          ? { max_sub_news: Math.min(20, Math.max(1, Math.round(args.subjectsMaxSubNews))) }
           : {}),
       };
     }
@@ -142,7 +208,9 @@ export class OctenAdapter implements RestAdapter {
       timeoutMs: timeoutOf(config, fullContent || premier ? 35_000 : 15_000),
       ...(context?.signal ? { signal: context.signal } : {}),
     }));
-    const results = (data.data as { results?: unknown } | undefined)?.results;
+    const payload = objectRecord(data.data);
+    const results = payload.results;
+    const subjects = news && Array.isArray(payload.subjects) && payload.subjects.length ? payload.subjects : undefined;
     const maxChars = fullContent ? FULL_CONTENT_MAX_CHARS : DEFAULT_ITEM_TEXT_CHARS;
     return {
       items: Array.isArray(results)
@@ -154,6 +222,7 @@ export class OctenAdapter implements RestAdapter {
             return normalizeItem({ ...record, text }, { dateKeys: ["time_published"], maxChars });
           })
         : [],
+      ...(subjects ? { subjects } : {}),
     };
   }
 
@@ -171,6 +240,16 @@ export class OctenAdapter implements RestAdapter {
     if (typeof args.maxAgeSeconds === "number" && Number.isFinite(args.maxAgeSeconds)) body.max_age_seconds = args.maxAgeSeconds;
     const perUrlTimeout = typeof args.timeout === "number" && Number.isFinite(args.timeout) ? args.timeout : undefined;
     if (perUrlTimeout !== undefined) body.timeout = perUrlTimeout;
+    const linkScope = stringArg(args, "includeLinksScope").trim().toLowerCase();
+    const linkMax = typeof args.includeLinksMax === "number" && Number.isFinite(args.includeLinksMax)
+      ? Math.min(1_000, Math.max(1, Math.round(args.includeLinksMax)))
+      : undefined;
+    if (args.includeLinks === true || LINK_SCOPES.has(linkScope) || linkMax !== undefined) {
+      body.include_links = {
+        ...(LINK_SCOPES.has(linkScope) ? { scope: linkScope } : {}),
+        ...(linkMax !== undefined ? { max_links: linkMax } : {}),
+      };
+    }
     const defaultTimeoutMs = Math.max(70_000, (perUrlTimeout ?? 30) * 1000 + 15_000);
     const data = checked(await requestJson(endpointOf(config, "https://api.octen.ai", "/extract"), {
       method: "POST",
@@ -206,11 +285,21 @@ export class OctenAdapter implements RestAdapter {
       const title = stringValue(page.title);
       const url = stringValue(page.url);
       const date = stringValue(page.time_published);
+      const links = Array.isArray(page.links) ? page.links.map(objectRecord) : [];
+      const linkLines = links
+        .map((link) => {
+          const href = stringValue(link.url);
+          if (!href) return "";
+          const anchor = stringValue(link.anchor_text);
+          return anchor ? `- ${anchor}: ${href}` : `- ${href}`;
+        })
+        .filter(Boolean);
+      const fullBody = linkLines.length ? `${bodyText}\n\nLinks:\n${linkLines.join("\n")}` : bodyText;
       return formatExtractedPage({
         ...(title ? { title } : {}),
         ...(url ? { url } : {}),
         ...(date ? { date } : {}),
-        body: bodyText,
+        body: fullBody,
       });
     }).join("\n\n---\n\n");
     return { text, ...(failed.length ? { failed } : {}) };
@@ -230,6 +319,10 @@ function checked(data: Record<string, unknown>): Record<string, unknown> {
     }
   }
   const safeMsg = redact(String(data.msg ?? "Octen error")).slice(0, 500);
+  // Octen uses code 403 for insufficient account balance; map it to 402 so rotation marks the slot exhausted.
+  if (code === 403 && /balance|credit|quota|insufficient|余额/i.test(safeMsg)) {
+    code = 402;
+  }
   throw new HttpError(`HTTP ${code}: ${safeMsg}`, code);
 }
 

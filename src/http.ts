@@ -1,11 +1,17 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import express, { type NextFunction, type Request, type Response } from "express";
+import { redact } from "./provenance.js";
 import { createProtocolServer } from "./server-factory.js";
 import { SearchToolkit } from "./toolkit.js";
 import type { ToolkitProfile } from "./types.js";
+
+export type TrustProxySetting = boolean | number | string;
+
+const TRUST_PROXY_PRESETS = new Set(["loopback", "linklocal", "uniquelocal"]);
 
 const MAX_HTTP_REQUEST_BYTES = 100 * 1024;
 const MAX_HTTP_TOOL_INPUT_ELEMENTS = 10_000;
@@ -45,14 +51,18 @@ interface HttpOptions {
   initsPerMinute?: number;
   /** Serve each HTTP request with a fresh stateless MCP transport (no session expiry or restart 404s). */
   stateless?: boolean;
+  /** Opt-in Express trust proxy setting for deployments behind a reverse proxy (default disabled). */
+  trustProxy?: TrustProxySetting;
   /** Optional owner-only hook for POST /admin/reload; returns a freshly initialized SearchToolkit. */
   onReload?: () => Promise<SearchToolkit>;
+  /** Optional owner-only hook for POST /admin/reload to reload HTTP token policies atomically. */
+  onReloadTokens?: () => HttpTokenPolicy[] | Promise<HttpTokenPolicy[]>;
   /** Optional owner-only hook for POST /admin/shutdown; runs graceful process exit after replying 200. */
   onShutdown?: () => Promise<void>;
 }
 
 interface Session {
-  tokenId: number;
+  tokenHash: string;
   toolkit: SearchToolkit;
   transport: StreamableHTTPServerTransport;
   server: Server;
@@ -70,6 +80,7 @@ interface ScopedArgumentRule {
 
 interface ParsedTokenPolicy {
   hash: Buffer;
+  hashHex: string;
   role?: "owner" | "client";
   profile?: ToolkitProfile;
   tools?: Set<string>;
@@ -128,8 +139,8 @@ class SlidingWindowLimiter<K> {
 }
 
 export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: HttpOptions) {
-  const tokens = options.tokens.map(parseTokenPolicy);
-  if (!tokens.length) throw new Error("At least one Search Toolkit HTTP token policy is required");
+  let activeTokens = options.tokens.map(parseTokenPolicy);
+  if (!activeTokens.length) throw new Error("At least one Search Toolkit HTTP token policy is required");
   const host = options.host ?? "127.0.0.1";
   const normalizedAllowedHosts = options.allowedHosts
     ? options.allowedHosts.map((item) => item.trim().toLowerCase()).filter(Boolean)
@@ -137,6 +148,9 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
 
   const app = express();
   app.disable("x-powered-by");
+  if (options.trustProxy !== undefined) {
+    app.set("trust proxy", options.trustProxy);
+  }
 
   // Host header DNS-rebinding protection (case-insensitive hostname match).
   if (normalizedAllowedHosts && normalizedAllowedHosts.length > 0) {
@@ -153,15 +167,15 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
   const allowedOrigins = new Set((options.allowedOrigins ?? []).map((item) => item.trim()).filter(Boolean));
   const sessions = new Map<string, Session>();
   const retiredSessions = new Set<Session>();
-  const pendingInits = new Map<number, number>();
+  const pendingInits = new Map<string, number>();
   const sessionTtlMs = boundedInteger(options.sessionTtlMs, 30 * 60_000, 1_000, 24 * 60 * 60_000);
   const maxTotalSessions = boundedInteger(options.maxTotalSessions, DEFAULT_MAX_TOTAL_SESSIONS, 1, 10_000);
   const authFailuresPerMinute = boundedInteger(options.authFailuresPerMinute, DEFAULT_AUTH_FAILURES_PER_MINUTE, 1, 10_000);
   const initsPerMinute = boundedInteger(options.initsPerMinute, DEFAULT_INITS_PER_MINUTE, 1, 10_000);
   const stateless = options.stateless === true;
 
-  const toolRateLimiter = new SlidingWindowLimiter<number>(60_000);
-  const initRateLimiter = new SlidingWindowLimiter<number>(60_000);
+  const toolRateLimiter = new SlidingWindowLimiter<string>(60_000);
+  const initRateLimiter = new SlidingWindowLimiter<string>(60_000);
   const authFailureLimiter = new SlidingWindowLimiter<string>(60_000, MAX_TRACKED_AUTH_IPS);
 
   let currentToolkit = toolkit;
@@ -233,7 +247,6 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
   };
 
   const protocolOptionsFor = (
-    tokenId: number,
     policy: ParsedTokenPolicy,
     extra: { listChanged?: boolean; onCallStart?: () => void; onCallEnd?: () => void } = {},
   ) => ({
@@ -248,7 +261,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       ? {
         beforeCall: (toolName: string, arguments_: Record<string, unknown>) => {
           if (policy.requestsPerMinute) {
-            const retrySec = toolRateLimiter.check(tokenId, policy.requestsPerMinute);
+            const retrySec = toolRateLimiter.check(policy.hashHex, policy.requestsPerMinute);
             if (retrySec !== undefined) {
               throw new Error(`Rate limit exceeded for this token (${policy.requestsPerMinute} tool calls per minute; retry in ${retrySec}s)`);
             }
@@ -299,7 +312,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
     return true;
   };
 
-  const authenticateRequest = (request: Request, response: Response): number | undefined => {
+  const authenticateRequest = (request: Request, response: Response): ParsedTokenPolicy | undefined => {
     const ip = request.ip || request.socket.remoteAddress || "unknown";
     const blockedRetry = authFailureLimiter.check(ip, authFailuresPerMinute, false);
     if (blockedRetry !== undefined) {
@@ -307,14 +320,14 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       response.status(429).json(protocolError(-32_000, `Too many failed authentication attempts; retry in ${blockedRetry}s`));
       return undefined;
     }
-    const tokenId = authenticate(request.get("authorization"), tokens);
-    if (tokenId === undefined) {
+    const policy = authenticate(request.get("authorization"), activeTokens);
+    if (!policy) {
       authFailureLimiter.record(ip);
       response.set("WWW-Authenticate", "Bearer");
       response.status(401).json(protocolError(-32_001, "Unauthorized"));
       return undefined;
     }
-    return tokenId;
+    return policy;
   };
 
   const jsonBodyParser = express.json({ limit: MAX_HTTP_REQUEST_BYTES });
@@ -325,6 +338,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
 
   if (options.onReload) {
     const reloadHandler = options.onReload;
+    const reloadTokensHandler = options.onReloadTokens;
     app.all("/admin/reload", async (request: Request, response: Response) => {
       if (!handleOriginAndCors(request, response, "POST, OPTIONS")) return;
       if (request.method !== "POST") {
@@ -332,21 +346,30 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         response.status(405).json(protocolError(-32_000, "Method Not Allowed"));
         return;
       }
-      const tokenId = authenticateRequest(request, response);
-      if (tokenId === undefined) return;
-      if (!isOwnerPolicy(tokens[tokenId])) {
+      const policy = authenticateRequest(request, response);
+      if (!policy) return;
+      if (!isOwnerPolicy(policy)) {
         response.status(403).json(protocolError(-32_001, "Owner token required"));
         return;
       }
       try {
         if (!reloadInFlight) {
           reloadInFlight = (async () => {
+            let nextTokens: ParsedTokenPolicy[] | undefined;
+            if (reloadTokensHandler) {
+              const reloaded = (await reloadTokensHandler()).map(parseTokenPolicy);
+              if (!reloaded.length) {
+                throw new Error("At least one Search Toolkit HTTP token policy is required");
+              }
+              nextTokens = reloaded;
+            }
             const nextToolkit = await reloadHandler();
             if (appClosed) {
               await nextToolkit.close().catch(() => undefined);
               throw new Error("Server is shutting down");
             }
             const previous = currentToolkit;
+            if (nextTokens) activeTokens = nextTokens;
             currentToolkit = nextToolkit;
             reloadEpoch += 1;
             const oldSessions = Array.from(sessions.values());
@@ -362,7 +385,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         const summary = await reloadInFlight;
         response.json({ ok: true, ...summary });
       } catch (error) {
-        response.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        response.status(500).json({ ok: false, error: redact(error instanceof Error ? error.message : String(error)) });
       }
     });
   }
@@ -376,9 +399,9 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         response.status(405).json(protocolError(-32_000, "Method Not Allowed"));
         return;
       }
-      const tokenId = authenticateRequest(request, response);
-      if (tokenId === undefined) return;
-      if (!isOwnerPolicy(tokens[tokenId])) {
+      const policy = authenticateRequest(request, response);
+      if (!policy) return;
+      if (!isOwnerPolicy(policy)) {
         response.status(403).json(protocolError(-32_001, "Owner token required"));
         return;
       }
@@ -392,18 +415,17 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
   app.all("/mcp", (request: Request, response: Response, next: NextFunction) => {
     const allowedMethods = stateless ? "POST, DELETE, OPTIONS" : "GET, POST, DELETE, OPTIONS";
     if (!handleOriginAndCors(request, response, allowedMethods)) return;
-    const tokenId = authenticateRequest(request, response);
-    if (tokenId === undefined) return;
-    response.locals.tokenId = tokenId;
+    const policy = authenticateRequest(request, response);
+    if (!policy) return;
+    response.locals.tokenPolicy = policy;
     if (request.method === "POST") {
       jsonBodyParser(request, response, next);
       return;
     }
     next();
   }, async (request: Request, response: Response) => {
-    const tokenId = response.locals.tokenId as number | undefined;
-    const policy = tokenId !== undefined ? tokens[tokenId] : undefined;
-    if (tokenId === undefined || !policy) {
+    const policy = response.locals.tokenPolicy as ParsedTokenPolicy | undefined;
+    if (!policy) {
       response.status(401).json(protocolError(-32_001, "Unauthorized"));
       return;
     }
@@ -424,7 +446,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         return;
       }
       const active = acquireToolkit();
-      const server = createProtocolServer(active, protocolOptionsFor(tokenId, policy, {
+      const server = createProtocolServer(active, protocolOptionsFor(policy, {
         listChanged: false,
         onCallStart: () => { acquireToolkitInstance(active); },
         onCallEnd: () => { releaseToolkit(active); },
@@ -456,7 +478,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
     const sessionId = request.get("mcp-session-id");
     const existing = sessionId ? sessions.get(sessionId) : undefined;
     if (existing) {
-      if (existing.tokenId !== tokenId) {
+      if (existing.tokenHash !== policy.hashHex) {
         response.status(403).json(protocolError(-32_001, "Session token mismatch"));
         return;
       }
@@ -489,7 +511,8 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       return;
     }
 
-    const initRetrySec = initRateLimiter.check(tokenId, initsPerMinute);
+    const tokenHash = policy.hashHex;
+    const initRetrySec = initRateLimiter.check(tokenHash, initsPerMinute);
     if (initRetrySec !== undefined) {
       response.set("Retry-After", String(initRetrySec));
       response.status(429).json(protocolError(-32_000, `Too many session initializations; retry in ${initRetrySec}s`));
@@ -505,17 +528,17 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
 
     const activeSessions = policy.maxSessions === undefined
       ? 0
-      : Array.from(sessions.values()).filter((session) => session.tokenId === tokenId).length + (pendingInits.get(tokenId) ?? 0);
+      : Array.from(sessions.values()).filter((session) => session.tokenHash === tokenHash).length + (pendingInits.get(tokenHash) ?? 0);
     if (policy.maxSessions !== undefined && activeSessions >= policy.maxSessions) {
       response.status(429).json(protocolError(-32_000, "Too many active sessions for this token"));
       return;
     }
 
-    pendingInits.set(tokenId, (pendingInits.get(tokenId) ?? 0) + 1);
+    pendingInits.set(tokenHash, (pendingInits.get(tokenHash) ?? 0) + 1);
     const initEpoch = reloadEpoch;
     const active = acquireToolkit();
     let registeredSession: Session | undefined;
-    const server = createProtocolServer(active, protocolOptionsFor(tokenId, policy, {
+    const server = createProtocolServer(active, protocolOptionsFor(policy, {
       onCallStart: () => {
         acquireToolkitInstance(active);
         if (registeredSession) {
@@ -540,7 +563,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
           return;
         }
         registeredSession = {
-          tokenId,
+          tokenHash,
           toolkit: active,
           transport,
           server,
@@ -558,21 +581,29 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       await server.connect(transport);
       await transport.handleRequest(request, response, request.body);
       if (!transport.sessionId || appClosed || initEpoch !== reloadEpoch) {
-        await transport.close().catch(() => undefined);
-        await server.close().catch(() => undefined);
+        if (registeredSession) {
+          await closeSession(registeredSession);
+        } else {
+          await transport.close().catch(() => undefined);
+          await server.close().catch(() => undefined);
+        }
       }
     } catch (error) {
       console.error("Search Toolkit HTTP request failed", error);
-      await transport.close().catch(() => undefined);
-      await server.close().catch(() => undefined);
+      if (registeredSession) {
+        await closeSession(registeredSession);
+      } else {
+        await transport.close().catch(() => undefined);
+        await server.close().catch(() => undefined);
+      }
       if (!response.headersSent) response.status(500).json(protocolError(-32_603, "Internal server error"));
     } finally {
       if (registeredSession) {
         finishSessionActivity(registeredSession);
       }
-      const remaining = (pendingInits.get(tokenId) ?? 1) - 1;
-      if (remaining > 0) pendingInits.set(tokenId, remaining);
-      else pendingInits.delete(tokenId);
+      const remaining = (pendingInits.get(tokenHash) ?? 1) - 1;
+      if (remaining > 0) pendingInits.set(tokenHash, remaining);
+      else pendingInits.delete(tokenHash);
       releaseToolkit(active);
     }
   });
@@ -632,6 +663,41 @@ export function isLoopbackHost(value: string): boolean {
   return normalized === "127.0.0.1" || normalized === "::1" || normalized === "[::1]" || normalized === "localhost";
 }
 
+function isValidTrustProxyToken(token: string): boolean {
+  if (TRUST_PROXY_PRESETS.has(token)) return true;
+  const slash = token.indexOf("/");
+  if (slash < 0) return isIP(token) !== 0;
+  const host = token.slice(0, slash);
+  const prefixRaw = token.slice(slash + 1);
+  const ipVersion = isIP(host);
+  if (ipVersion === 0 || !/^\d+$/.test(prefixRaw)) return false;
+  const prefix = Number(prefixRaw);
+  return ipVersion === 4 ? prefix >= 0 && prefix <= 32 : prefix >= 0 && prefix <= 128;
+}
+
+export function parseTrustProxy(raw: string | undefined): TrustProxySetting | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (lower === "0" || lower === "false" || lower === "off" || lower === "no") return false;
+  if (lower === "true" || lower === "on" || lower === "yes") return true;
+  if (/^\d+$/.test(lower)) {
+    const hops = Number(lower);
+    if (!Number.isSafeInteger(hops) || hops < 1 || hops > 16) {
+      throw new Error(`SEARCH_TOOLKIT_HTTP_TRUST_PROXY hop count must be an integer from 1 to 16, got "${raw}"`);
+    }
+    return hops;
+  }
+  const items = lower.split(",").map((item) => item.trim()).filter(Boolean);
+  if (items.length > 0 && items.every(isValidTrustProxyToken)) {
+    return items.join(", ");
+  }
+  throw new Error(
+    `SEARCH_TOOLKIT_HTTP_TRUST_PROXY must be boolean, hop count (1-16), loopback/linklocal/uniquelocal, or IP/CIDR list, got "${raw}"`,
+  );
+}
+
 function normalizeAllowedHostname(value: string): string {
   const trimmed = value.trim().toLowerCase();
   if (trimmed.includes(":") && !trimmed.startsWith("[")) return `[${trimmed}]`;
@@ -661,18 +727,18 @@ function hostHeaderValidationMiddleware(allowedHostnames: string[]) {
   };
 }
 
-function authenticate(value: string | undefined, policies: ParsedTokenPolicy[]): number | undefined {
+function authenticate(value: string | undefined, policies: ParsedTokenPolicy[]): ParsedTokenPolicy | undefined {
   const match = value?.match(/^Bearer\s+(\S+)\s*$/i);
   if (!match?.[1]) return undefined;
   const digest = createHash("sha256").update(match[1]).digest();
-  let matched = -1;
+  let matched: ParsedTokenPolicy | undefined;
   for (let index = 0; index < policies.length; index += 1) {
     const policy = policies[index]!;
     if (policy.hash.length === digest.length && timingSafeEqual(policy.hash, digest)) {
-      matched = index;
+      matched = policy;
     }
   }
-  return matched >= 0 ? matched : undefined;
+  return matched;
 }
 
 function parseTokenPolicy(policy: HttpTokenPolicy): ParsedTokenPolicy {
@@ -708,8 +774,10 @@ function parseTokenPolicy(policy: HttpTokenPolicy): ParsedTokenPolicy {
       };
     })
     : undefined;
+  const hash = parseTokenHash(policy.hash);
   return {
-    hash: parseTokenHash(policy.hash),
+    hash,
+    hashHex: hash.toString("hex"),
     ...(role ? { role } : {}),
     ...(profile ? { profile } : {}),
     ...(tools ? { tools } : {}),

@@ -112,6 +112,7 @@ test("http-server handles --version, --help, unknown options, and invalid --prof
   assert.equal(help.code, 0);
   assert.match(help.stdout, /search-toolkit-http/);
   assert.match(help.stdout, /SEARCH_TOOLKIT_HTTP_TOKENS_FILE/);
+  assert.match(help.stdout, /SEARCH_TOOLKIT_HTTP_TRUST_PROXY/);
 
   const unknown = await runServerOnce(["--bogus"]);
   assert.equal(unknown.code, 2);
@@ -130,6 +131,8 @@ test("http-server strictly validates numeric environment variables before bindin
     ["SEARCH_TOOLKIT_HTTP_PORT", "0", /SEARCH_TOOLKIT_HTTP_PORT must be an integer/],
     ["SEARCH_TOOLKIT_HTTP_SESSION_TTL_MS", "500", /SEARCH_TOOLKIT_HTTP_SESSION_TTL_MS must be an integer/],
     ["SEARCH_TOOLKIT_HTTP_MAX_SESSIONS", "abc", /SEARCH_TOOLKIT_HTTP_MAX_SESSIONS must be an integer/],
+    ["SEARCH_TOOLKIT_HTTP_TRUST_PROXY", "17", /SEARCH_TOOLKIT_HTTP_TRUST_PROXY hop count must be an integer from 1 to 16/],
+    ["SEARCH_TOOLKIT_HTTP_TRUST_PROXY", "not-valid-proxy", /SEARCH_TOOLKIT_HTTP_TRUST_PROXY must be boolean/],
   ] as const) {
     const result = await runServerOnce([], {
       SEARCH_TOOLKIT_HTTP_TOKENS: validTokens,
@@ -165,6 +168,7 @@ test("http-server loads tokens from file, normalizes allowedHosts, exposes loopb
     SEARCH_TOOLKIT_HTTP_TOKENS_FILE: tokensPath,
     SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS: "127.0.0.1,LOCALHOST",
     SEARCH_TOOLKIT_HTTP_STATELESS: "1",
+    SEARCH_TOOLKIT_HTTP_TRUST_PROXY: "loopback",
   });
 
   try {
@@ -192,6 +196,41 @@ test("http-server loads tokens from file, normalizes allowedHosts, exposes loopb
     const reloadBody = await ownerReload.json() as { ok: boolean; tools: number };
     assert.equal(reloadBody.ok, true);
     assert.ok(reloadBody.tools >= 7);
+
+    // Corrupt tokens file fails reload atomically and preserves existing clientToken.
+    writeFileSync(tokensPath, "{not-valid-json");
+    const badReload = await fetch(`http://127.0.0.1:${port}/admin/reload`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(badReload.status, 500);
+    const clientStillAllowed = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${clientToken}` },
+    });
+    assert.equal(clientStillAllowed.status, 200);
+
+    // Updating tokens file and calling /admin/reload rotates tokens live without restart.
+    const rotatedClientToken = "srv-client-token-rotated-9999";
+    writeFileSync(tokensPath, JSON.stringify([
+      { hash: createHash("sha256").update(ownerToken).digest("hex"), role: "owner" },
+      { hash: createHash("sha256").update(rotatedClientToken).digest("hex"), role: "client" },
+    ]));
+    const rotatedReload = await fetch(`http://127.0.0.1:${port}/admin/reload`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(rotatedReload.status, 200);
+    const oldClientRevoked = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${clientToken}` },
+    });
+    assert.equal(oldClientRevoked.status, 401);
+    const newClientAccepted = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${rotatedClientToken}` },
+    });
+    assert.equal(newClientAccepted.status, 200);
 
     // POST /admin/shutdown replies 200 and shuts the process down with exit code 0.
     const exited = new Promise<number | null>((resolve) => child.once("exit", resolve));

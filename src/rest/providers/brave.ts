@@ -55,10 +55,10 @@ export class BraveAdapter implements RestAdapter {
           count: { type: "integer", minimum: 1, maximum: 50, default: 20, description: "Search results considered before context extraction" },
           maximumNumberOfUrls: { type: "integer", minimum: 1, maximum: 50, default: 20 },
           maximumNumberOfTokens: { type: "integer", minimum: 1024, maximum: 32768, default: 8192 },
-          maximumNumberOfSnippets: { type: "integer", minimum: 1, maximum: 256, default: 50, description: "Legacy snippet count cap; prefer maximumNumberOfTokens and maximumNumberOfUrls" },
+          maximumNumberOfSnippets: { type: "integer", minimum: 1, maximum: 256, description: "Deprecated and ignored by Brave 2026-07-31; use maximumNumberOfTokens and maximumNumberOfUrls" },
           contextThresholdMode: { type: "string", enum: ["disabled", "strict", "balanced", "lenient"] },
           maximumNumberOfTokensPerUrl: { type: "integer", minimum: 512, maximum: 8192, default: 4096 },
-          maximumNumberOfSnippetsPerUrl: { type: "integer", minimum: 1, maximum: 100, default: 50, description: "Legacy per-URL snippet cap; prefer maximumNumberOfTokensPerUrl" },
+          maximumNumberOfSnippetsPerUrl: { type: "integer", minimum: 1, maximum: 100, description: "Deprecated and ignored by Brave 2026-07-31; use maximumNumberOfTokensPerUrl" },
           goggles: {
             oneOf: [
               { type: "string" },
@@ -72,6 +72,7 @@ export class BraveAdapter implements RestAdapter {
           operatorsFallback: { type: "boolean", default: true, description: "Fall back to plain results when operator matching finds nothing" },
           enableLocal: { type: "boolean" },
           enableSourceMetadata: { type: "boolean", default: false },
+          includeFetchMetadata: { type: "boolean", default: false, description: "Add only fetched_content_timestamp to sources without full source metadata" },
           locationLatitude: { type: "number", minimum: -90, maximum: 90 },
           locationLongitude: { type: "number", minimum: -180, maximum: 180 },
           locationCity: { type: "string" },
@@ -199,10 +200,8 @@ export class BraveAdapter implements RestAdapter {
       ["searchLang", "search_lang"],
       ["count", "count"],
       ["maximumNumberOfUrls", "maximum_number_of_urls"],
-      ["maximumNumberOfSnippets", "maximum_number_of_snippets"],
       ["contextThresholdMode", "context_threshold_mode"],
       ["maximumNumberOfTokensPerUrl", "maximum_number_of_tokens_per_url"],
-      ["maximumNumberOfSnippetsPerUrl", "maximum_number_of_snippets_per_url"],
       ["goggles", "goggles"],
       ["freshness", "freshness"],
       ["safesearch", "safesearch"],
@@ -211,6 +210,7 @@ export class BraveAdapter implements RestAdapter {
       ["operatorsFallback", "operators_fallback"],
       ["enableLocal", "enable_local"],
       ["enableSourceMetadata", "enable_source_metadata"],
+      ["includeFetchMetadata", "include_fetch_metadata"],
     ] as const) {
       const value = args[source];
       if (value !== undefined && value !== null && value !== "") body[target] = value;

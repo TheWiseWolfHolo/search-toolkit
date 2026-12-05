@@ -7,8 +7,10 @@ import test from "node:test";
 import { cacheKey, ResultCache } from "../src/cache.js";
 import { TargetPageError } from "../src/errors.js";
 import { cleanExcerpt, focusExcerpt, queryTerms } from "../src/excerpt.js";
+import { FetchCoordinator } from "../src/fetch-cache.js";
 import { isUsableFetchText, readableFetchOutput, truncateBody } from "../src/fetching.js";
 import { dedupeItems, nearDuplicateKey } from "../src/merge.js";
+import { filterExactQuotedPhrases, filterOutputByDomains } from "../src/result-postprocess.js";
 import { extractUpstreamSearchItems } from "../src/rest/normalize.js";
 import { autoCandidates } from "../src/routes.js";
 import { safeSlice } from "../src/shape.js";
@@ -185,7 +187,7 @@ test("Octen sends its native filters, restores spacing, and treats a business er
     assert.equal(result.items[0]?.text, "Reopened in 2016. It hosts a dinner.");
     assert.equal(result.items[0]?.date, "2024-10-15");
     reply = { code: 403, msg: "Insufficient balance in account" };
-    await assert.rejects(adapter.call("octen_search", { query: "pier" }, "k", config), (error: { status?: number }) => error.status === 403);
+    await assert.rejects(adapter.call("octen_search", { query: "pier" }, "k", config), (error: { status?: number }) => error.status === 402);
   } finally {
     globalThis.fetch = original;
   }
@@ -504,4 +506,205 @@ test("coversRequest refetches for capped readers (parallel) on section/offset wh
     assert.match(sectioned.content[1]?.text ?? "", /## Details/);
     assert.match(paged.content[0]?.text ?? "", /"cached":"\d+s"/);
   });
+});
+
+test("ResultCache persists bytes column, backfills legacy null rows, and evicts by stored byte totals", () => {
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-cache-bytes-"));
+  const dbPath = join(dir, "state.db");
+  const db = new DatabaseSync(dbPath);
+  try {
+    // Simulate a legacy database created before the `bytes` column existed.
+    db.exec(`
+      CREATE TABLE result_cache (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+    `);
+    const now = Date.now();
+    const legacyValue = JSON.stringify({ text: "legacy-row-payload" });
+    db.prepare("INSERT INTO result_cache(key, value, created_at, expires_at) VALUES (?, ?, ?, ?)")
+      .run("legacy-key", legacyValue, now - 2_000, now + 60_000);
+
+    const cache = new ResultCache(db, { maxEntries: 10, maxTotalBytes: 200 });
+    const row = db.prepare("SELECT bytes FROM result_cache WHERE key = ?").get("legacy-key") as { bytes: number };
+    assert.equal(row.bytes, Buffer.byteLength(legacyValue, "utf8"));
+
+    // Writing a new entry stores its UTF-8 byte length and evicts oldest rows when over maxTotalBytes.
+    const bigPayload = { text: "x".repeat(170) };
+    cache.set("new-key", bigPayload, 60_000);
+    const newRow = db.prepare("SELECT bytes FROM result_cache WHERE key = ?").get("new-key") as { bytes: number };
+    assert.equal(newRow.bytes, Buffer.byteLength(JSON.stringify(bigPayload), "utf8"));
+    assert.equal(cache.get("legacy-key"), undefined, "oldest row should be evicted when total bytes exceed maxTotalBytes");
+    assert.ok(cache.get("new-key"));
+    cache.close();
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("FetchCoordinator never overwrites wider or uncapped cache entries with narrower capped entries", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-fetch-guard-"));
+  const db = new DatabaseSync(join(dir, "state.db"));
+  const cache = new ResultCache(db);
+  const coordinator = new FetchCoordinator(cache, 60_000);
+  const fullBody = "Full uncapped page body. ".repeat(60);
+  const makeOutput = (provider: string, text: string) => ({
+    content: [
+      { type: "text", text: JSON.stringify({ searchToolkitRoute: { provider, tool: `${provider}_fetch` } }) },
+      { type: "text", text },
+    ],
+    structuredContent: {
+      route: { provider, tool: `${provider}_fetch`, upstreamTool: `${provider}_fetch` },
+      searchAuto: { attempts: [{ provider, tool: `${provider}_fetch`, candidateRank: 1, outcome: "success" }] },
+    },
+  });
+  try {
+    // 1. Store an uncapped entry via you (providerCapped = false).
+    await coordinator.fetchSingleUrl(
+      "https://guard.example/doc",
+      "balanced",
+      800,
+      {},
+      false,
+      async () => makeOutput("you", fullBody),
+    );
+    const key = cacheKey("fetch_auto:v2", { url: "https://guard.example/doc", quality: "balanced" });
+    const uncappedEntry = cache.get(key)?.value as { providerCapped?: boolean };
+    assert.equal(uncappedEntry.providerCapped, false);
+
+    // Subsequent wider request hits the uncapped cache without calling upstream.
+    let called = 0;
+    const hit = await coordinator.fetchSingleUrl(
+      "https://guard.example/doc",
+      "balanced",
+      4_000,
+      {},
+      false,
+      async () => {
+        called += 1;
+        return makeOutput("parallel", fullBody.slice(0, 600));
+      },
+    ) as { content: Array<{ text: string }> };
+    assert.equal(called, 0);
+    assert.match(hit.content[0]?.text ?? "", /"cached":"/);
+
+    // 2. Concurrent capped fetches: narrower request finishes AFTER wider request and must not clobber wider cache entry.
+    let resolveNarrow!: (val: unknown) => void;
+    let resolveWide!: (val: unknown) => void;
+    const narrowPromise = coordinator.fetchSingleUrl(
+      "https://guard.example/race",
+      "balanced",
+      600,
+      {},
+      false,
+      () => new Promise((resolve) => { resolveNarrow = resolve; }),
+    );
+    const widePromise = coordinator.fetchSingleUrl(
+      "https://guard.example/race",
+      "balanced",
+      3_000,
+      {},
+      false,
+      () => new Promise((resolve) => { resolveWide = resolve; }),
+    );
+    resolveWide(makeOutput("parallel", "W".repeat(3_200)));
+    await widePromise;
+    resolveNarrow(makeOutput("parallel", "N".repeat(650)));
+    await narrowPromise;
+
+    const raceKey = cacheKey("fetch_auto:v2", { url: "https://guard.example/race", quality: "balanced" });
+    const stored = cache.get(raceKey)?.value as { requestChars?: number; providerCapped?: boolean };
+    assert.ok((stored.requestChars ?? 0) >= 3_001, "wider capped cache entry must survive a slower narrower finish");
+  } finally {
+    cache.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("filterExactQuotedPhrases ignores missing title/text without matching literal undefined and filterOutputByDomains handles Brave grounding and metadata preservation", () => {
+  const exactOutput = {
+    content: [
+      { type: "text", text: JSON.stringify({ searchToolkitRoute: { provider: "exa", tool: "exa_web_search_advanced_exa" } }) },
+      { type: "text", text: "1. Missing fields" },
+    ],
+    structuredContent: {
+      provider: "exa",
+      data: {
+        items: [
+          { url: "https://a.example/no-title-text" },
+          { url: "https://b.example/real", title: "Real undefined reference", text: "Explains JS undefined behavior" },
+        ],
+      },
+    },
+  };
+  const filteredExact = filterExactQuotedPhrases(exactOutput, ["undefined"]) as {
+    structuredContent: { data: { items: Array<{ url: string }> } };
+  };
+  assert.deepEqual(filteredExact.structuredContent.data.items.map((item) => item.url), ["https://b.example/real"]);
+
+  // Brave LLM Context grounding filtering keeps matching generic/map/poi sources and filters sources map.
+  const braveContext = {
+    content: [
+      { type: "text", text: JSON.stringify({ searchToolkitRoute: { provider: "brave", tool: "brave_llm_context" } }) },
+      { type: "text", text: "raw context" },
+    ],
+    structuredContent: {
+      provider: "brave",
+      tool: "brave_llm_context",
+      data: {
+        grounding: {
+          generic: [
+            { url: "https://docs.python.org/3/", title: "Python Docs", snippets: ["keep"] },
+            { url: "https://spam.example/x", title: "Spam", snippets: ["drop"] },
+          ],
+          map: [{ url: "https://docs.python.org/map", title: "Map" }],
+          poi: { url: "https://spam.example/poi", title: "Drop POI" },
+        },
+        sources: {
+          "https://docs.python.org/3/": { title: "Python Docs" },
+          "https://docs.python.org/map": { title: "Map" },
+          "https://spam.example/x": { title: "Spam" },
+          "https://spam.example/poi": { title: "Drop POI" },
+        },
+      },
+    },
+  };
+  const filteredBrave = filterOutputByDomains(braveContext, ["docs.python.org"], []) as {
+    structuredContent: {
+      provider: string;
+      data: {
+        grounding: { generic: Array<{ url: string }>; map: Array<{ url: string }>; poi?: unknown };
+        sources: Record<string, unknown>;
+      };
+    };
+  };
+  assert.equal(filteredBrave.structuredContent.provider, "brave");
+  assert.deepEqual(filteredBrave.structuredContent.data.grounding.generic.map((g) => g.url), ["https://docs.python.org/3/"]);
+  assert.deepEqual(filteredBrave.structuredContent.data.grounding.map.map((m) => m.url), ["https://docs.python.org/map"]);
+  assert.equal(filteredBrave.structuredContent.data.grounding.poi, undefined);
+  assert.deepEqual(Object.keys(filteredBrave.structuredContent.data.sources).sort(), [
+    "https://docs.python.org/3/",
+    "https://docs.python.org/map",
+  ]);
+
+  // No-grounding fallback preserves structured metadata (provider/tool/keySlot) while clearing data.items.
+  const noGrounding = {
+    content: [
+      { type: "text", text: JSON.stringify({ searchToolkitRoute: { provider: "brave", tool: "brave_llm_context" } }) },
+      { type: "text", text: "unstructured text" },
+    ],
+    structuredContent: { provider: "brave", tool: "brave_llm_context", keySlot: "BSA1••••9999", data: { answer: "no urls" } },
+  };
+  const fallback = filterOutputByDomains(noGrounding, ["docs.python.org"], []) as {
+    content: Array<{ text: string }>;
+    structuredContent: { provider: string; keySlot: string; data: { items: unknown[] } };
+  };
+  assert.equal(fallback.structuredContent.provider, "brave");
+  assert.equal(fallback.structuredContent.keySlot, "BSA1••••9999");
+  assert.deepEqual(fallback.structuredContent.data.items, []);
+  assert.equal(fallback.content[1]?.text, "No results with verifiable URLs.");
 });

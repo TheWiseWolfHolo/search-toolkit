@@ -7,7 +7,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { boundedInteger, createSearchToolkitHttpApp, isLoopbackHost, parseHttpTokenPolicies } from "../src/http.js";
+import {
+  boundedInteger, createSearchToolkitHttpApp, isLoopbackHost, parseHttpTokenPolicies, parseTrustProxy,
+} from "../src/http.js";
+import { clearKnownSecretsForTest, registerKnownSecrets } from "../src/provenance.js";
 import { SearchToolkit } from "../src/toolkit.js";
 
 function sha256(value: string): string {
@@ -876,6 +879,415 @@ test("Session TTL reaper skips sessions with in-flight calls and evicts idle ses
     await new Promise<void>((resolve) => listener.close(() => resolve()));
     await runtime.close();
     await toolkit.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("parseTrustProxy validates booleans, hop counts, presets, and IP/CIDR lists", () => {
+  assert.equal(parseTrustProxy(undefined), undefined);
+  assert.equal(parseTrustProxy("   "), undefined);
+  assert.equal(parseTrustProxy("0"), false);
+  assert.equal(parseTrustProxy("FALSE"), false);
+  assert.equal(parseTrustProxy("off"), false);
+  assert.equal(parseTrustProxy("no"), false);
+  assert.equal(parseTrustProxy("true"), true);
+  assert.equal(parseTrustProxy("ON"), true);
+  assert.equal(parseTrustProxy("yes"), true);
+  assert.equal(parseTrustProxy("1"), 1);
+  assert.equal(parseTrustProxy("16"), 16);
+  assert.equal(parseTrustProxy("loopback"), "loopback");
+  assert.equal(parseTrustProxy("loopback, 10.0.0.0/8, 2001:db8::/32, 192.0.2.1"), "loopback, 10.0.0.0/8, 2001:db8::/32, 192.0.2.1");
+
+  assert.throws(() => parseTrustProxy("17"), /hop count must be an integer from 1 to 16/);
+  assert.throws(() => parseTrustProxy("127.0.0.1/33"), /SEARCH_TOOLKIT_HTTP_TRUST_PROXY/);
+  assert.throws(() => parseTrustProxy("::1/129"), /SEARCH_TOOLKIT_HTTP_TRUST_PROXY/);
+  assert.throws(() => parseTrustProxy("bogus-proxy"), /SEARCH_TOOLKIT_HTTP_TRUST_PROXY/);
+  assert.throws(() => parseTrustProxy(","), /SEARCH_TOOLKIT_HTTP_TRUST_PROXY/);
+});
+
+test("trustProxy isolates auth-failure IP rate limits behind X-Forwarded-For while default ignores it", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-http-proxy-"));
+  const configPath = join(directory, "providers.json");
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    providers: {
+      brave: { enabled: true, auto: ["search"], keys: ["k1"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+  const token = "proxy-owner-token";
+  const toolkit = new SearchToolkit(configPath);
+  await toolkit.initialize();
+
+  const trustedRuntime = createSearchToolkitHttpApp(toolkit, {
+    stateless: true,
+    trustProxy: "loopback",
+    authFailuresPerMinute: 2,
+    tokens: [{ hash: sha256(token), role: "owner" }],
+  });
+  const untrustedRuntime = createSearchToolkitHttpApp(toolkit, {
+    stateless: true,
+    authFailuresPerMinute: 2,
+    tokens: [{ hash: sha256(token), role: "owner" }],
+  });
+  const trustedListener = trustedRuntime.app.listen(0, "127.0.0.1");
+  const untrustedListener = untrustedRuntime.app.listen(0, "127.0.0.1");
+  await Promise.all([
+    new Promise<void>((resolve) => trustedListener.once("listening", resolve)),
+    new Promise<void>((resolve) => untrustedListener.once("listening", resolve)),
+  ]);
+  const trustedUrl = `http://127.0.0.1:${(trustedListener.address() as AddressInfo).port}/mcp`;
+  const untrustedUrl = `http://127.0.0.1:${(untrustedListener.address() as AddressInfo).port}/mcp`;
+  try {
+    // With trustProxy="loopback", two failed attempts from 203.0.113.10 rate-limit only 203.0.113.10.
+    for (let i = 0; i < 2; i += 1) {
+      const res = await fetch(trustedUrl, {
+        method: "POST",
+        headers: { Authorization: "Bearer wrong", "X-Forwarded-For": "203.0.113.10", "Content-Type": "application/json" },
+        body: initPayload(i + 1),
+      });
+      assert.equal(res.status, 401);
+    }
+    const blockedA = await fetch(trustedUrl, {
+      method: "POST",
+      headers: { Authorization: "Bearer wrong", "X-Forwarded-For": "203.0.113.10", "Content-Type": "application/json" },
+      body: initPayload(3),
+    });
+    assert.equal(blockedA.status, 429);
+
+    const distinctIp = await fetch(trustedUrl, {
+      method: "POST",
+      headers: { Authorization: "Bearer wrong", "X-Forwarded-For": "203.0.113.20", "Content-Type": "application/json" },
+      body: initPayload(4),
+    });
+    assert.equal(distinctIp.status, 401, "distinct forwarded client IP must not be blocked by another IP's failures");
+
+    // Without trustProxy, X-Forwarded-For is ignored so both IPs share 127.0.0.1's limiter bucket.
+    for (let i = 0; i < 2; i += 1) {
+      const res = await fetch(untrustedUrl, {
+        method: "POST",
+        headers: { Authorization: "Bearer wrong", "X-Forwarded-For": "203.0.113.10", "Content-Type": "application/json" },
+        body: initPayload(10 + i),
+      });
+      assert.equal(res.status, 401);
+    }
+    const sharedBlocked = await fetch(untrustedUrl, {
+      method: "POST",
+      headers: { Authorization: "Bearer wrong", "X-Forwarded-For": "203.0.113.20", "Content-Type": "application/json" },
+      body: initPayload(12),
+    });
+    assert.equal(sharedBlocked.status, 429);
+  } finally {
+    await Promise.all([
+      new Promise<void>((resolve) => trustedListener.close(() => resolve())),
+      new Promise<void>((resolve) => untrustedListener.close(() => resolve())),
+    ]);
+    await Promise.all([trustedRuntime.close(), untrustedRuntime.close()]);
+    await toolkit.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("onReloadTokens performs atomic swap, rolls back on errors with redacted 500, and keeps hash-keyed limiters across token reorder", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-http-tokreload-"));
+  const configPath = join(directory, "providers.json");
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    providers: {
+      brave: { enabled: true, auto: ["search"], keys: ["k1"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+  const ownerToken = "reload-owner-token";
+  const limitedToken = "reload-limited-token";
+  const newToken = "reload-added-token";
+  const secretLeak = "sk-super-secret-reload-leak-99999";
+  registerKnownSecrets([secretLeak]);
+
+  const toolkit = new SearchToolkit(configPath);
+  await toolkit.initialize();
+
+  let tokenReloadMode: "ok_reorder" | "throw_secret" | "empty" | "ok_revoke_then_tk_fail" = "ok_reorder";
+  let toolkitReloadCalls = 0;
+
+  const runtime = createSearchToolkitHttpApp(toolkit, {
+    stateless: true,
+    tokens: [
+      { hash: sha256(ownerToken), role: "owner" },
+      { hash: sha256(limitedToken), role: "client", tools: ["search_pool_status"], requestsPerMinute: 1 },
+    ],
+    onReloadTokens: async () => {
+      if (tokenReloadMode === "throw_secret") {
+        throw new Error(`bad tokens file containing ${secretLeak}`);
+      }
+      if (tokenReloadMode === "empty") {
+        return [];
+      }
+      if (tokenReloadMode === "ok_revoke_then_tk_fail") {
+        return [{ hash: sha256(ownerToken), role: "owner" }];
+      }
+      // Reorder limitedToken from index 1 -> index 0 and add newToken.
+      return [
+        { hash: sha256(limitedToken), role: "client", tools: ["search_pool_status"], requestsPerMinute: 1 },
+        { hash: sha256(ownerToken), role: "owner" },
+        { hash: sha256(newToken), role: "client", tools: ["search_pool_status"] },
+      ];
+    },
+    onReload: async () => {
+      toolkitReloadCalls += 1;
+      if (tokenReloadMode === "ok_revoke_then_tk_fail") {
+        throw new Error(`providers reload failed with ${secretLeak}`);
+      }
+      const next = new SearchToolkit(configPath);
+      await next.initialize();
+      return next;
+    },
+  });
+
+  const listener = runtime.app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => listener.once("listening", resolve));
+  const baseUrl = `http://127.0.0.1:${(listener.address() as AddressInfo).port}`;
+  try {
+    // 1. limitedToken consumes its 1 call/min budget before reload.
+    const limitedBefore = new Client({ name: "limited-before", version: "1.0.0" });
+    await limitedBefore.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${limitedToken}` } },
+    }) as unknown as Parameters<typeof limitedBefore.connect>[0]);
+    assert.equal((await limitedBefore.callTool({ name: "search_pool_status", arguments: {} })).isError, undefined);
+    await limitedBefore.close();
+
+    // 2. Failing onReloadTokens returns 500 with redacted secret, skips onReload, and preserves old tokens.
+    tokenReloadMode = "throw_secret";
+    const errReload = await fetch(`${baseUrl}/admin/reload`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(errReload.status, 500);
+    const errJson = await errReload.json() as { ok: boolean; error: string };
+    assert.equal(errJson.ok, false);
+    assert.ok(!errJson.error.includes(secretLeak), "500 reload error must redact registered secrets");
+    assert.match(errJson.error, /<redacted>/);
+    assert.equal(toolkitReloadCalls, 0);
+
+    // 3. Empty token array is rejected and preserves old tokens.
+    tokenReloadMode = "empty";
+    const emptyReload = await fetch(`${baseUrl}/admin/reload`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(emptyReload.status, 500);
+    assert.match(await emptyReload.text(), /At least one Search Toolkit HTTP token policy is required/);
+    assert.equal(toolkitReloadCalls, 0);
+
+    // 4. Successful atomic reload reorders tokens and adds newToken.
+    tokenReloadMode = "ok_reorder";
+    const okReload = await fetch(`${baseUrl}/admin/reload`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(okReload.status, 200);
+    assert.equal(toolkitReloadCalls, 1);
+
+    // limitedToken's rate limit stayed bound to its hashHex despite moving from index 1 -> 0.
+    const limitedAfter = new Client({ name: "limited-after", version: "1.0.0" });
+    await limitedAfter.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${limitedToken}` } },
+    }) as unknown as Parameters<typeof limitedAfter.connect>[0]);
+    const stillLimited = await limitedAfter.callTool({ name: "search_pool_status", arguments: {} });
+    assert.equal(stillLimited.isError, true);
+    assert.match(String((stillLimited.content as Array<{ text?: string }>)[0]?.text), /Rate limit exceeded/);
+    await limitedAfter.close();
+
+    // ownerToken is unaffected and newToken works immediately.
+    const addedClient = new Client({ name: "added-client", version: "1.0.0" });
+    await addedClient.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${newToken}` } },
+    }) as unknown as Parameters<typeof addedClient.connect>[0]);
+    assert.equal((await addedClient.callTool({ name: "search_pool_status", arguments: {} })).isError, undefined);
+
+    // 5. If onReloadTokens succeeds but onReload throws, activeTokens is NOT swapped (atomic rollback).
+    tokenReloadMode = "ok_revoke_then_tk_fail";
+    const rollbackReload = await fetch(`${baseUrl}/admin/reload`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(rollbackReload.status, 500);
+    const rbBody = await rollbackReload.json() as { error: string };
+    assert.ok(!rbBody.error.includes(secretLeak));
+    // newToken still works because rollback preserved previous activeTokens.
+    assert.equal((await addedClient.callTool({ name: "search_pool_status", arguments: {} })).isError, undefined);
+    await addedClient.close();
+  } finally {
+    clearKnownSecretsForTest();
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await runtime.close();
+    await runtime.currentToolkit().close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("non-owner search_pool_status redacts last_error, key labels, warnings, and billingAccounts", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-http-redact-status-"));
+  const configPath = join(directory, "providers.json");
+  const envBilling = "SEARCH_TOOLKIT_HTTP_STATUS_BILLING";
+  const prevBilling = process.env[envBilling];
+  process.env[envBilling] = "par-billing-key-secret";
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    extraUnknownFieldForWarning: true,
+    providers: {
+      parallel: {
+        enabled: true,
+        auto: ["search"],
+        keys: [{ key: "par-k1-123456", tier: "paid", label: "private-ops-slot" }],
+        billingAccounts: { corp: `env:${envBilling}` },
+        integration: { kind: "rest", adapter: "parallel" },
+      },
+    },
+  }));
+  const ownerToken = "status-owner-token";
+  const clientToken = "status-client-token";
+  const toolkit = new SearchToolkit(configPath);
+  await toolkit.initialize();
+  // Seed a recorded error on slot 0 and a billing_account reading in SQLite.
+  const sel = toolkit.rotation.select("parallel", ["par-k1-123456"], true);
+  toolkit.rotation.record(sel, { ok: false, latencyMs: 12, httpStatus: 500, error: "internal upstream trace" });
+  toolkit.rotation.saveBillingAccount(
+    "parallel",
+    "corp",
+    JSON.stringify({ provider: "parallel", slot: null, account: "corp", masked: "<account>", ok: true, remaining: 500 }),
+    Date.now(),
+  );
+
+  const runtime = createSearchToolkitHttpApp(toolkit, {
+    stateless: true,
+    tokens: [
+      { hash: sha256(ownerToken), role: "owner" },
+      { hash: sha256(clientToken), role: "client", tools: ["search_pool_status"] },
+    ],
+  });
+  const listener = runtime.app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => listener.once("listening", resolve));
+  const url = new URL(`http://127.0.0.1:${(listener.address() as AddressInfo).port}/mcp`);
+
+  const owner = new Client({ name: "owner-status", version: "1.0.0" });
+  const guest = new Client({ name: "client-status", version: "1.0.0" });
+  try {
+    await owner.connect(new StreamableHTTPClientTransport(url, {
+      requestInit: { headers: { Authorization: `Bearer ${ownerToken}` } },
+    }) as unknown as Parameters<typeof owner.connect>[0]);
+    await guest.connect(new StreamableHTTPClientTransport(url, {
+      requestInit: { headers: { Authorization: `Bearer ${clientToken}` } },
+    }) as unknown as Parameters<typeof guest.connect>[0]);
+
+    const ownerRaw = await owner.callTool({ name: "search_pool_status", arguments: { verbose: true } });
+    const ownerJson = JSON.parse(String((ownerRaw.content as Array<{ text?: string }>)[0]?.text ?? "{}")) as {
+      warnings: string[];
+      providers: Array<{
+        billingAccounts?: Array<{ account?: string }>;
+        rotation: { keys: Array<{ label?: string; status: { last_error?: string } }> };
+      }>;
+    };
+    assert.ok(ownerJson.warnings.length > 0, "owner sees startup warnings");
+    assert.equal(ownerJson.providers[0]?.rotation.keys[0]?.label, "private-ops-slot");
+    assert.equal(ownerJson.providers[0]?.rotation.keys[0]?.status.last_error, "internal upstream trace");
+    assert.equal(ownerJson.providers[0]?.billingAccounts?.[0]?.account, "corp");
+
+    const clientRaw = await guest.callTool({ name: "search_pool_status", arguments: { verbose: true } });
+    const clientJson = JSON.parse(String((clientRaw.content as Array<{ text?: string }>)[0]?.text ?? "{}")) as {
+      warnings: string[];
+      providers: Array<{
+        billingAccounts?: unknown;
+        rotation: { keys: Array<{ label?: string; status: { last_error?: string } }> };
+      }>;
+    };
+    assert.deepEqual(clientJson.warnings, [], "non-owner warnings must be empty");
+    assert.equal(clientJson.providers[0]?.rotation.keys[0]?.label, undefined);
+    assert.equal(clientJson.providers[0]?.rotation.keys[0]?.status.last_error, undefined);
+    assert.equal(clientJson.providers[0]?.billingAccounts, undefined);
+  } finally {
+    await Promise.all([owner.close(), guest.close()]);
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await runtime.close();
+    await toolkit.close();
+    if (prevBilling === undefined) delete process.env[envBilling];
+    else process.env[envBilling] = prevBilling;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("Stateful reload + shutdown closes retired sessions and toolkits idempotently, and stateless aborts clean up without throwing", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-http-drain-"));
+  const configPath = join(directory, "providers.json");
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    providers: {
+      brave: { enabled: true, auto: ["search"], keys: ["k1"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+  const token = "drain-owner-token";
+  const toolkit = new SearchToolkit(configPath, { cache: false });
+  await toolkit.initialize();
+  let closeCalls = 0;
+  const origClose = toolkit.close.bind(toolkit);
+  toolkit.close = async () => {
+    closeCalls += 1;
+    return origClose();
+  };
+
+  const runtime = createSearchToolkitHttpApp(toolkit, {
+    tokens: [{ hash: sha256(token), role: "owner" }],
+    onReload: async () => {
+      const next = new SearchToolkit(configPath, { cache: false });
+      await next.initialize();
+      return next;
+    },
+  });
+  const listener = runtime.app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => listener.once("listening", resolve));
+  const baseUrl = `http://127.0.0.1:${(listener.address() as AddressInfo).port}`;
+  const originalFetch = globalThis.fetch;
+  const entered = deferred();
+  const release = deferred();
+  const client = new Client({ name: "drain-shutdown-client", version: "1.0.0" });
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    }) as unknown as Parameters<typeof client.connect>[0]);
+
+    globalThis.fetch = async (input, init) => {
+      if (String(input).startsWith(baseUrl)) return originalFetch(input, init);
+      entered.resolve();
+      await release.promise;
+      return Response.json({ web: { results: [{ url: "https://ex.com", title: "Ex", description: "ok" }] } });
+    };
+
+    const inflight = client.callTool({ name: "search_auto", arguments: { query: "shutdown drain" } });
+    inflight.catch(() => undefined);
+    await entered.promise;
+
+    // Reload retires old toolkit & session while call is in-flight; runtime.close() then force-closes both cleanly.
+    const reloadResp = await originalFetch(`${baseUrl}/admin/reload`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(reloadResp.status, 200);
+    await runtime.close();
+    assert.equal(closeCalls, 1, "retired toolkit closed on shutdown");
+
+    release.resolve();
+    await Promise.allSettled([inflight]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(closeCalls, 1, "completing in-flight call after shutdown must not double-close retired toolkit");
+  } finally {
+    release.resolve();
+    globalThis.fetch = originalFetch;
+    await client.close().catch(() => undefined);
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await runtime.close();
+    await runtime.currentToolkit().close();
     rmSync(directory, { recursive: true, force: true });
   }
 });

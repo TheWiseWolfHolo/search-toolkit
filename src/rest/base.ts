@@ -1,5 +1,7 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { HttpError, InvalidRequestError, parseRetryAfter, statusFromError, TargetPageError } from "../errors.js";
+import {
+  abortError, HttpError, InvalidRequestError, isAbortError, parseRetryAfter, statusFromError, TargetPageError,
+} from "../errors.js";
 import { callWithRotation, failureFlags } from "../keys.js";
 import { dedupeItems } from "../merge.js";
 import { cleanError, redact, routeBlock } from "../provenance.js";
@@ -62,6 +64,9 @@ export class RestProvider {
     args: Record<string, unknown>,
     options: CallOptions & { signal?: AbortSignal } = {},
   ): Promise<unknown> {
+    if (options.signal?.aborted) {
+      return Promise.reject(abortError(options.signal.reason));
+    }
     if (this.config.keys.length === 0 && this.config.integration.kind === "rest" && isKeylessRestAdapter(this.config.integration.adapter)) {
       return this.callWith({ provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" }, tool, args, false, options.signal, false);
     }
@@ -74,6 +79,7 @@ export class RestProvider {
         tools: [tool],
         ...(options.slot !== undefined ? { pin: options.slot } : {}),
         ...(allowExhausted ? { allowExhausted: true } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
       },
       (selection) => this.callWith(selection, tool, args, true, options.signal, allowExhausted),
     );
@@ -112,12 +118,20 @@ export class RestProvider {
     const context: RestAdapterContext = {
       ...(signal ? { signal } : {}),
       recordMonthlyRequestQuota: (quota) => {
-        if (trackRotation) this.rotation.recordMonthlyRequestQuota(selection, quota);
+        if (!trackRotation) return;
+        try {
+          this.rotation.recordMonthlyRequestQuota(selection, quota);
+        } catch {
+          // Advisory header quota; a busy or read-only DB must never abort a live HTTP 200 response.
+        }
       },
       recordFailure: (error) => {
         if (partialFatalError === undefined) partialFatalError = error;
       },
     };
+    if (signal?.aborted) {
+      throw abortError(signal.reason);
+    }
     try {
       const rawPayload = await this.adapter.call(tool, args, selection.key, this.config, context);
       const payload = rawPayload && typeof rawPayload === "object" && Array.isArray((rawPayload as { items?: unknown }).items)
@@ -158,8 +172,8 @@ export class RestProvider {
     } catch (error) {
       const latencyMs = Math.round(performance.now() - started);
       if (trackRotation) {
-        if (error instanceof InvalidRequestError) {
-          // Local pre-request validation error: do not increment key failures or pollute key state.
+        if (isAbortError(error, signal) || error instanceof InvalidRequestError) {
+          // Caller cancellation or local pre-request validation error: do not increment key failures or pollute key state.
         } else if (error instanceof TargetPageError) {
           // The upstream API worked, while the target page failed; record the call and last_error without counting a key failure.
           this.safeRecord(selection, {
@@ -257,18 +271,22 @@ export function collectValidatedUrls(args: Record<string, unknown>, toolName: st
   return valid;
 }
 
-/** Strip scheme, query, fragment, and trailing slashes from domain/path rules while keeping path prefixes. */
+/** Strip scheme, query, fragment, and trailing slashes from domain/path rules; lowercase host only, preserving path case. */
 export function cleanDomains(values: readonly string[]): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const raw of values) {
-    const cleaned = raw
+    const stripped = raw
       .trim()
       .replace(/^https?:\/\//i, "")
       .replace(/[?#].*$/, "")
       .replace(/\/+$/, "")
-      .replace(/\s+/g, "")
-      .toLowerCase();
+      .replace(/\s+/g, "");
+    if (!stripped) continue;
+    const slash = stripped.indexOf("/");
+    const cleaned = slash >= 0
+      ? `${stripped.slice(0, slash).toLowerCase()}${stripped.slice(slash)}`
+      : stripped.toLowerCase();
     if (cleaned && !seen.has(cleaned)) {
       seen.add(cleaned);
       out.push(cleaned);
@@ -411,8 +429,9 @@ export function parseRateLimitResetMs(headers: Headers, now = Date.now()): numbe
     const remaining = rateLimitWindows(rawRem);
     const limits = rateLimitWindows(rawLimit);
     // Brave orders windows by subscription second, subscription month and optional organization second.
+    // Exclude only explicit 0 (unlimited) windows; a missing X-RateLimit-Limit header must not hide an exhausted window.
     const exhausted = resets.filter((reset, index): reset is number =>
-      reset !== undefined && remaining[index] === 0 && (limits[index] ?? 0) > 0);
+      reset !== undefined && remaining[index] === 0 && limits[index] !== 0);
     const seconds = exhausted.length ? Math.max(...exhausted) : resets[0];
     return seconds === undefined ? undefined : Math.round(seconds * 1000);
   }
@@ -468,7 +487,13 @@ export async function requestJson(
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
 
   const response = await fetch(url, { ...init, redirect: "error", signal });
-  opts.onHeaders?.(response.headers);
+  if (opts.onHeaders) {
+    try {
+      opts.onHeaders(response.headers);
+    } catch {
+      // Advisory header hook must never abort a live response.
+    }
+  }
   const text = await readLimitedText(response, maxBytes, { throwOnLimit: response.ok });
   if (!response.ok) {
     const safe = redact(text).slice(0, 500);

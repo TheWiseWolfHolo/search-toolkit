@@ -450,8 +450,8 @@ function validateProvider(name: string, provider: ProviderConfig): void {
   if (!Array.isArray(provider.keys)) throw new Error(`${name}.keys must be an array`);
   const keylessAllowed = (provider.integration.kind === "remote_mcp" && provider.integration.auth.kind === "none")
     || (provider.integration.kind === "rest" && isKeylessRestAdapter(provider.integration.adapter));
-  if (provider.integration.kind === "rest" && provider.integration.adapter === "tavily_keyless" && provider.keys.length) {
-    throw new Error(`${name}.keys must be empty for Tavily keyless access`);
+  if (provider.integration.kind === "rest" && isKeylessRestAdapter(provider.integration.adapter) && provider.keys.length) {
+    throw new Error(`${name}.keys must be empty for keyless REST adapter ${provider.integration.adapter}`);
   }
   if (provider.enabled && provider.keys.length === 0 && !keylessAllowed) {
     throw new Error(`${name} is enabled but has no keys`);

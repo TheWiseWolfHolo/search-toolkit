@@ -6,13 +6,13 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const cliScript = fileURLToPath(new URL("../src/cli.js", import.meta.url));
 
 function runCli(
   args: string[],
-  options: { stdin?: string; env?: Record<string, string | undefined> } = {},
+  options: { stdin?: string; env?: Record<string, string | undefined>; nodeArgs?: string[] } = {},
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const env: NodeJS.ProcessEnv = { ...process.env };
@@ -24,7 +24,7 @@ function runCli(
       else env[key] = value;
     }
 
-    const child = spawn(process.execPath, [cliScript, ...args], {
+    const child = spawn(process.execPath, [...(options.nodeArgs ?? []), cliScript, ...args], {
       env,
       stdio: [options.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
     });
@@ -355,6 +355,81 @@ test("CLI search, images, call (inline/@file/--input/stdin), tools, config, rese
     assert.match(probeFail.stderr, /serper .*slot 1: error:/);
   } finally {
     await mock.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI quota formats account-level rows (row.account, slot === null, and billingMode === invoice)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-cli-acct-quota-"));
+  const configPath = join(dir, "providers.json");
+  const preloadPath = join(dir, "mock-fetch.mjs");
+  writeFileSync(preloadPath, `
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("admin-api.exa.ai/team-management/credits")) {
+        return new Response(JSON.stringify({ credits_usd: 18.75 }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("api.parallel.ai/account/service/v1/balance")) {
+        return new Response(JSON.stringify({ will_invoice: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("unexpected url", { status: 404 });
+    };
+  `);
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(dir, "state.db"),
+    providers: {
+      exa: {
+        enabled: true,
+        auto: ["search"],
+        keys: ["exa-search-key"],
+        billingAccounts: { team_a: "env:CLI_TEST_EXA_ADMIN" },
+        integration: { kind: "remote_mcp", url: "https://mcp.exa.ai/mcp", auth: { kind: "bearer" } },
+      },
+      parallel: {
+        enabled: true,
+        auto: ["search"],
+        keys: ["par-search-key"],
+        billingAccounts: { corp: "env:CLI_TEST_PAR_ADMIN" },
+        integration: { kind: "rest", adapter: "parallel" },
+      },
+    },
+  }));
+  const noBillingPath = join(dir, "no-billing.json");
+  writeFileSync(noBillingPath, JSON.stringify({
+    version: 2,
+    statePath: join(dir, "state-none.db"),
+    providers: {
+      exa: {
+        enabled: true,
+        auto: ["search"],
+        keys: ["exa-search-key"],
+        integration: { kind: "remote_mcp", url: "https://mcp.exa.ai/mcp", auth: { kind: "bearer" } },
+      },
+    },
+  }));
+  try {
+    const preloadUrl = pathToFileURL(preloadPath).href;
+    const okOut = await runCli(["quota", "--config", configPath], {
+      nodeArgs: ["--import", preloadUrl],
+      env: { CLI_TEST_EXA_ADMIN: "exa-admin-tok", CLI_TEST_PAR_ADMIN: "par-admin-tok" },
+    });
+    assert.equal(okOut.code, 0, okOut.stderr);
+    assert.match(okOut.stdout, /exa account team_a\s+remaining=18\.75 USD/);
+    assert.match(okOut.stdout, /parallel account corp\s+billing=invoice/);
+
+    // Missing billingAccounts produces slot === null -> "billing account" label on stderr.
+    const missingOut = await runCli(["quota", "--config", noBillingPath, "exa"]);
+    assert.equal(missingOut.code, 1);
+    assert.match(missingOut.stderr, /exa billing account\s+error: no separate billingAccounts credential configured/);
+
+    // Unset account credential produces row.account error line without network calls.
+    const unsetOut = await runCli(["quota", "--config", configPath, "exa"], {
+      env: { CLI_TEST_EXA_ADMIN: undefined },
+    });
+    assert.equal(unsetOut.code, 1);
+    assert.match(unsetOut.stderr, /exa account team_a\s+error:/);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

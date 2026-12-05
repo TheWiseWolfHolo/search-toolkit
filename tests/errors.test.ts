@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  HttpError, InvalidRequestError, isConnectionFailure, isPageFailure, isPlanLimit, isQuotaExhausted,
-  keyFaultStatusFromToolText, parseRetryAfter, shouldFailoverProvider, shouldRetryWithNextKey,
-  statusFromError, ToolResultError,
+  abortError, HttpError, InvalidRequestError, isAbortError, isConnectionFailure, isPageFailure, isPlanLimit,
+  isQuotaExhausted, keyFaultStatusFromToolText, parseRetryAfter, shouldFailoverProvider, shouldRetryWithNextKey,
+  statusFromError, TargetPageError, ToolResultError,
 } from "../src/errors.js";
 
 test("request-shape errors do not rotate through good keys", () => {
@@ -129,9 +129,31 @@ test("fetch-intent tool errors require provider or key qualifiers for 401/429 wh
   assert.equal(keyFaultStatusFromToolText("index_daily_limit reached", "fetch"), 402);
 });
 
-test("isPageFailure recognises 401 unauthorized target-page blocks without failing over 404/410/451", () => {
+test("isPageFailure recognises 401/451 target-page blocks for failover without failing over 404/410", () => {
   assert.equal(isPageFailure(new ToolResultError("Failed to scrape URL. Status code: 401 Unauthorized", [])), true);
   assert.equal(isPageFailure(new ToolResultError("Unauthorized access to target URL", [])), true);
   assert.equal(isPageFailure(new ToolResultError("Status code: 410 Gone", [])), false);
-  assert.equal(isPageFailure(new ToolResultError("Status code: 451 Unavailable For Legal Reasons", [])), false);
+  assert.equal(isPageFailure(new ToolResultError("Status code: 404 Not Found", [])), false);
+  assert.equal(isPageFailure(new ToolResultError("Status code: 451 Unavailable For Legal Reasons", [])), true);
+  assert.equal(isPageFailure(new TargetPageError("Geo-blocked", 451)), true);
+  assert.equal(isPageFailure(new TargetPageError("Gone", 410)), false);
+  assert.equal(shouldFailoverProvider(new TargetPageError("Geo-blocked", 451)), true);
+  assert.equal(shouldFailoverProvider(new HttpError("HTTP 451: Unavailable For Legal Reasons", 451)), true);
+  assert.equal(shouldFailoverProvider(new TargetPageError("Not found", 404)), false);
+});
+
+test("abortError and isAbortError normalize caller cancellation consistently", () => {
+  const plain = abortError("client disconnected");
+  assert.equal(plain.name, "AbortError");
+  assert.equal(plain.message, "client disconnected");
+  assert.equal(isAbortError(plain), true);
+
+  const wrapped = abortError(new Error("custom stop"));
+  assert.equal(wrapped.name, "AbortError");
+  assert.equal(wrapped.message, "custom stop");
+
+  const controller = new AbortController();
+  assert.equal(isAbortError(new Error("ordinary"), controller.signal), false);
+  controller.abort("cancelled");
+  assert.equal(isAbortError(new Error("ordinary"), controller.signal), true);
 });

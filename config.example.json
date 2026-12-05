@@ -10,7 +10,7 @@
       "keys": ["replace-me"],
       "integration": {
         "kind": "remote_mcp",
-        "url": "https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa,web_search_advanced_exa,agent_run",
+        "url": "https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa,web_search_advanced_exa,agent_tools",
         "auth": { "kind": "header", "name": "x-api-key" }
       }
     },
@@ -26,7 +26,7 @@
       "auto": ["search", "fetch"],
       "keys": [],
       "integration": { "kind": "remote_mcp", "url": "https://api.you.com/mcp/free", "auth": { "kind": "none" } },
-      "toolPolicy": { "allow": ["you-search", "you-extract"] }
+      "toolPolicy": { "allow": ["you-search", "you-extract", "you-discover"] }
     },
     "tavily_keyless": {
       "enabled": false,
@@ -39,7 +39,7 @@
       "auto": ["fetch"],
       "keys": [],
       "integration": { "kind": "remote_mcp", "url": "https://mcp.firecrawl.dev/v2/mcp", "auth": { "kind": "none" } },
-      "toolPolicy": { "allow": ["firecrawl_scrape"] }
+      "toolPolicy": { "allow": ["firecrawl_scrape", "firecrawl_parse"] }
     },
     "tavily": {
       "enabled": true,
@@ -87,12 +87,13 @@
       "integration": {
         "kind": "stdio_mcp",
         "command": "npx",
-        "args": ["-y", "firecrawl-mcp@3.41.0"],
+        "args": ["-y", "firecrawl-mcp@3.42.0"],
         "envKey": "FIRECRAWL_API_KEY"
       },
       "toolPolicy": {
         "allow": [
           "firecrawl_scrape",
+          "firecrawl_parse",
           "firecrawl_map",
           "firecrawl_search",
           "firecrawl_crawl",

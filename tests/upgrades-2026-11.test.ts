@@ -435,13 +435,13 @@ test("upgraded provider adapters send current contracts (Parallel, Octen, TinyFi
     await new GrokAdapter().call("grok_web_search", { query: "q" }, "k", REST("grok", { model: "grok-4.20-0309-non-reasoning", reasoningEffort: "low" }));
     assert.equal(calls.at(-1)?.body.reasoning, undefined);
 
-    // Doubao sends NeedSummary, surfaces 10406 as 402, maps InvalidParameter to 422 rather than 429/502, and converts Unix PublishTime.
+    // Doubao drops removed NeedSummary, nests Filter.NeedContent, sends plural ContentFormats, maps 10406 -> 402 and InvalidParameter -> 422, and converts Unix PublishTime.
     reply = { ResponseMetadata: { Error: { CodeN: 10406, Code: "InsufficientBalance", Message: "no credit" } } };
     await assert.rejects(
       new DoubaoAdapter().call("doubao_search", { query: "测试" }, "k", REST("doubao")),
       (err: unknown) => err instanceof HttpError && err.status === 402,
     );
-    assert.equal(calls.at(-1)?.body.NeedSummary, true);
+    assert.equal(calls.at(-1)?.body.NeedSummary, undefined);
 
     reply = { ResponseMetadata: { Error: { Code: "InvalidParameter", Message: "Count exceeds limit" } } };
     await assert.rejects(
@@ -450,7 +450,9 @@ test("upgraded provider adapters send current contracts (Parallel, Octen, TinyFi
     );
 
     reply = { Result: { WebResults: [{ Title: "T", Url: "https://d.example", Summary: "S", Content: "Full Content", PublishTime: 1761004800 }] } };
-    const doubaoFull = await new DoubaoAdapter().call("doubao_search", { query: "测试", needContent: true }, "k", REST("doubao")) as { items: Array<{ text: string; date?: string }> };
+    const doubaoFull = await new DoubaoAdapter().call("doubao_search", { query: "测试", needContent: true, contentFormat: "markdown" }, "k", REST("doubao")) as { items: Array<{ text: string; date?: string }> };
+    assert.equal((calls.at(-1)?.body.Filter as Record<string, unknown> | undefined)?.NeedContent, true);
+    assert.equal(calls.at(-1)?.body.ContentFormats, "markdown");
     assert.equal(doubaoFull.items[0]?.text, "Full Content");
     assert.equal(doubaoFull.items[0]?.date, "2025-10-21");
 

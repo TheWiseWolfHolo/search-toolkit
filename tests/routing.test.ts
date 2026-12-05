@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { parseFetchUrls } from "../src/fetching.js";
-import { chineseScript } from "../src/routes.js";
+import { chineseScript, cleanDomains } from "../src/routes.js";
 import { autoCandidates, fetchCandidates, imageCandidates, SearchToolkit } from "../src/toolkit.js";
 
 const fakeServer = fileURLToPath(new URL("./fixtures/fake-mcp.js", import.meta.url));
@@ -470,15 +470,16 @@ test("path-scoped excludeDomains never widens to whole-host exclusions and is po
   assert.ok(names.indexOf("brave_web_search") < names.indexOf("you_search"));
   assert.ok(names.indexOf("exa_web_search_advanced_exa") < names.indexOf("tavily_tavily_search"));
 
-  // Mixed includeDomains + path-scoped excludeDomains prioritizes providers supporting both simultaneously ahead of parallel_search.
+  // Mixed includeDomains + path-scoped excludeDomains prioritizes providers supporting both simultaneously (including parallel_search) ahead of you_search.
   const mixed = autoCandidates("general", "balanced", {
     query: "mcp sdk",
     includeDomains: ["github.com/org"],
     excludeDomains: ["github.com/org/legacy"],
   });
   const mixedNames = mixed.map((item) => item.name);
-  assert.ok(mixedNames.indexOf("serper_search") < mixedNames.indexOf("parallel_search"));
-  assert.ok(mixedNames.indexOf("exa_web_search_advanced_exa") < mixedNames.indexOf("parallel_search"));
+  assert.ok(mixedNames.indexOf("parallel_search") < mixedNames.indexOf("you_search"));
+  assert.ok(mixedNames.indexOf("serper_search") < mixedNames.indexOf("you_search"));
+  assert.ok(mixedNames.indexOf("exa_web_search_advanced_exa") < mixedNames.indexOf("you_search"));
 
   // End-to-end search_auto and crossCheck post-filter leaked URLs from providers that ignore path exclusions.
   const restore = stubSearchFetch({
@@ -596,5 +597,57 @@ test("parseFetchUrls strips non-SPA fragments for dedupe while preserving SPA ha
       "https://example.com/app#!home",
     ],
   );
+});
+
+test("cleanDomains preserves path case, Tavily gets Chinese language, LinkUp max gets mode=pro, and keyless routes honor eligibility gates", () => {
+  assert.deepEqual(
+    cleanDomains(["https://Reddit.COM/r/LocalLLaMA/?sort=top", "GitHub.com/ModelContextProtocol/"]),
+    ["reddit.com/r/LocalLLaMA", "github.com/ModelContextProtocol"],
+  );
+
+  // Tavily receives zh-cn / zh-tw on Chinese general and current routes.
+  const cnGeneral = new Map(autoCandidates("general", "balanced", { query: "深圳地铁16号线", limit: 6 }).map((c) => [c.name, c.nativeArguments]));
+  assert.equal(cnGeneral.get("tavily_tavily_search")?.language, "zh-cn");
+  const twCurrent = new Map(autoCandidates("current", "balanced", { query: "台北捷運最新公告", limit: 6 }).map((c) => [c.name, c.nativeArguments]));
+  assert.equal(twCurrent.get("tavily_tavily_search")?.language, "zh-tw");
+
+  // LinkUp max fetch sends renderJs: true and mode: "pro".
+  const maxFetch = new Map(fetchCandidates("max", { url: "https://example.com/app" }).map((c) => [c.name, c.nativeArguments]));
+  assert.deepEqual(maxFetch.get("linkup_linkup_fetch"), { url: "https://example.com/app", renderJs: true, mode: "pro" });
+  const balFetch = new Map(fetchCandidates("balanced", { url: "https://example.com/app" }).map((c) => [c.name, c.nativeArguments]));
+  assert.deepEqual(balFetch.get("linkup_linkup_fetch"), { url: "https://example.com/app" });
+
+  // Keyless search injection & dedupe buffer (+2 capped at 10) + eligibility gate.
+  const keylessSet = new Set(["parallel_mcp", "you_mcp", "tavily_keyless", "firecrawl_mcp"]);
+  const eligible = autoCandidates("general", "balanced", { query: "rust async runtime comparison", limit: 6 }, keylessSet);
+  assert.equal(eligible[0]?.name, "parallel_mcp_web_search");
+  const eligibleMap = new Map(eligible.map((c) => [c.name, c.nativeArguments]));
+  assert.equal(eligibleMap.get("you_mcp_you_search")?.count, 8);
+  assert.equal(eligibleMap.get("tavily_keyless_search")?.limit, 8);
+
+  const capped = new Map(autoCandidates("general", "balanced", { query: "rust async runtime comparison", limit: 10 }, keylessSet).map((c) => [c.name, c.nativeArguments]));
+  assert.equal(capped.get("tavily_keyless_search")?.limit, 10);
+
+  // Eligibility gate blocks keyless injection on Chinese queries, freshness, domain filters, too-short queries, or max quality.
+  for (const blocked of [
+    autoCandidates("general", "max", { query: "rust async runtime comparison" }, keylessSet),
+    autoCandidates("general", "balanced", { query: "rust async runtime comparison", freshness: "week" }, keylessSet),
+    autoCandidates("general", "balanced", { query: "rust async runtime comparison", includeDomains: ["rust-lang.org"] }, keylessSet),
+    autoCandidates("general", "balanced", { query: "short query" }, keylessSet),
+    autoCandidates("general", "balanced", { query: "深圳地铁16号线 线路图 站点" }, keylessSet),
+  ]) {
+    assert.equal(blocked.some((c) => c.name === "tavily_keyless_search" || c.name === "parallel_mcp_web_search"), false);
+  }
+
+  // Keyless image & fetch candidates.
+  const imgs = imageCandidates({ query: "golden retriever puppy" }, keylessSet).map((c) => c.name);
+  assert.ok(imgs.includes("parallel_mcp_image_search"));
+  assert.equal(imageCandidates({ query: "golden retriever", language: "en" }, keylessSet).some((c) => c.name === "parallel_mcp_image_search"), false);
+
+  const keylessFetch = fetchCandidates("balanced", { url: "https://example.com/doc" }, keylessSet).map((c) => c.name);
+  assert.ok(keylessFetch.includes("parallel_mcp_web_fetch"));
+  assert.ok(keylessFetch.includes("firecrawl_mcp_firecrawl_scrape"));
+  assert.ok(keylessFetch.includes("tavily_keyless_fetch"));
+  assert.ok(keylessFetch.includes("you_mcp_you_extract"));
 });
 

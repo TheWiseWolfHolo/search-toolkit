@@ -11,22 +11,24 @@ Three tools cover almost every lookup. Each picks a provider, falls back when on
 | Tool | Does | How it routes |
 | --- | --- | --- |
 | `search_auto` | Web search | Seven modes, each with a provider order grounded in real-query evals (see below), trying up to 3 providers on availability failures or empty results. Simplified and Traditional Chinese queries switch to Chinese-market settings automatically. |
-| `search_images` | Images by text, or by image | Text: Brave Images -> Serper Images -> Parallel Images (up to 2 runtime provider attempts; Parallel is reached automatically when Brave or Serper is disabled or benched). Image URL: Google Lens reverse search, to identify a picture or trace where it appears. |
-| `fetch_auto` | Read 1 to 5 known URLs | Balanced: Direct Markdown (opt-in zero-cost probe, does not consume the 3-provider budget on skip) -> Exa -> DeepSeek -> Vercel DeepSeek -> Tavily -> Parallel Extract -> TinyFish -> You.com Extract -> Octen -> Firecrawl -> LinkUp -> AnySearch; `quality: max` leads with Firecrawl -> TinyFish -> Tavily -> Parallel. Skips challenge shells, fragments, and site blocks. |
+| `search_images` | Images by text, or by image | Text: Brave Images -> Serper Images -> (Parallel MCP Images when enabled without a language filter) -> Parallel Images (up to 2 runtime provider attempts; Parallel is reached automatically when Brave or Serper is disabled or benched). Image URL: Google Lens reverse search, to identify a picture or trace where it appears. |
+| `fetch_auto` | Read 1 to 5 known URLs | Balanced: Direct Markdown (opt-in zero-cost probe) -> (Parallel MCP, Firecrawl MCP when enabled) -> Exa -> DeepSeek -> Vercel DeepSeek -> (Tavily Keyless when enabled) -> Tavily -> Parallel Extract -> TinyFish -> You.com Extract -> (You.com MCP when enabled) -> Octen -> Firecrawl -> LinkUp -> AnySearch; `quality: max` leads with Firecrawl -> TinyFish -> Tavily -> Parallel (and uses LinkUp `mode: "pro"` + `renderJs: true`). Zero-cost/keyless skips do not starve the 3-provider billed budget; fails over on challenge shells, fragments, 451 geo-blocks, and site blocks. |
 
 `search_auto` modes, in balanced quality:
 
 | Mode | For | English order | Chinese order |
 | --- | --- | --- | --- |
-| `general` | Everyday lookup | Parallel -> Serper -> Exa Lite -> You.com -> Octen -> Brave -> Tavily -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel -> Vercel Parallel Fast -> Tavily |
-| `exact` | Quoted strings, error messages | Parallel -> Brave -> Serper -> You.com -> Tavily -> DeepSeek -> Vercel DeepSeek | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel |
+| `general` | Everyday lookup | (Parallel MCP*) -> Parallel -> Serper -> Exa Lite -> You.com -> (You.com MCP*) -> Octen -> Brave -> (Tavily Keyless*) -> Tavily -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel -> Vercel Parallel Fast -> Tavily |
+| `exact` | Quoted strings, error messages | Parallel -> Brave -> Exa Auto (quoted phrases only, verified) -> Serper -> You.com -> Tavily -> DeepSeek -> Vercel DeepSeek | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel |
 | `official` | Vendor, product, or government sites | Exa Lite -> Brave -> Serper -> You.com -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Exa Lite -> Serper -> DeepSeek -> Vercel DeepSeek -> Parallel -> Brave |
-| `current` | News | You.com (`preferNews`) -> Exa news -> Octen -> Serper News -> Brave News -> Tavily news -> DeepSeek -> Vercel DeepSeek | Exa news -> You.com (`preferNews`) -> Octen -> Serper News -> Brave News -> Tavily news -> DeepSeek -> Vercel DeepSeek |
+| `current` | News | You.com (`preferNews`) -> Exa news -> Octen News (`octen_news_search`) -> Serper News -> Brave News -> Tavily news -> DeepSeek -> Vercel DeepSeek | Exa news -> You.com (`preferNews`) -> Octen News (`octen_news_search`) -> Serper News -> Brave News -> Tavily news -> DeepSeek -> Vercel DeepSeek |
 | `scholar` | Papers, preprints, reviews | Exa Lite (`category: publication`) -> Parallel -> You.com -> Serper Scholar -> Vercel Parallel Fast | same |
 | `code` | Repositories, examples, API usage | Exa Lite (`includeDomains: github.com`) -> Parallel -> Serper -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | same |
 | `context` | Grounding chunks within a token budget | Brave LLM Context -> Parallel -> You.com -> Tavily -> DeepSeek -> Vercel DeepSeek | same |
 
-`quality: max` is for broad or multi-hop questions: English general starts with Exa Auto with highlights, `context` puts Parallel Advanced ahead of Brave LLM Context, Exa Lite becomes Exa Auto elsewhere, DeepSeek enables `needContent: true`, and Parallel, You.com, Brave, and Tavily switch to their deeper settings. Every mode accepts `includeDomains`, `excludeDomains`, `freshness`, and `maxCharsPerResult`, translated into each provider's own parameters (preserving path prefixes like `github.com/org` on Exa, Parallel, and `site:` providers without widening path-scoped exclusions into whole-host exclusions, while automatically skipping providers whose query-length limit would be exceeded: DeepSeek 128 chars, Serper 32 words, Brave 600/400 chars). `crossCheck: true` asks two independent indexes at once, merges them via Reciprocal Rank Fusion (RRF), and marks which providers found each result.
+\* Opt-in keyless routes (`parallel_mcp`, `you_mcp`, `tavily_keyless`) join balanced English `general` only when enabled for short (3-6 word, <= 200 char) clean queries with `limit <= 10` and no domain or freshness filters.
+
+`quality: max` is for broad or multi-hop questions: English general starts with Exa Auto with highlights, `context` puts Parallel Advanced ahead of Brave LLM Context, Exa Lite becomes Exa Auto elsewhere, DeepSeek enables `needContent: true`, and Parallel, You.com, Brave, and Tavily switch to their deeper settings. Every mode accepts `includeDomains`, `excludeDomains`, `freshness`, and `maxCharsPerResult`, translated into each provider's own parameters (preserving case-sensitive path prefixes like `github.com/org` or `reddit.com/r/LocalLLaMA` on Exa, Parallel, and `site:` providers; Parallel natively combines include+exclude up to 200 entries outside `turbo` mode, Tavily Chinese fallbacks pass `language`, and providers whose query-length limit would be exceeded are skipped automatically: DeepSeek 128 chars, Serper 32 words, Brave 600/400 chars). `crossCheck: true` asks two independent indexes at once (deduping paid/keyless/gateway aliases of the same index), merges them via Reciprocal Rank Fusion (RRF), and marks which providers found each result.
 
 ### Where the orders come from
 
@@ -36,25 +38,25 @@ Three tools cover almost every lookup. Each picks a provider, falls back when on
 
 | Intent | Provider or tool family |
 | --- | --- |
-| Semantic discovery, official sites, papers, code repositories, page content | Exa official MCP |
+| Semantic discovery, official sites, papers, code repositories, page content, async agent jobs (`agent_tools` / `exa_agent_run_status`) | Exa official MCP |
 | Concise Google results, news, images, Scholar papers, and Google Lens | Serper (`serper_search`, `serper_news`, `serper_images`, `serper_scholar`, `serper_lens`) |
-| Independent web and news index (`extraSnippets`, `goggles`) and LLM-ready grounding chunks | Brave Web, News, Images, and LLM Context |
-| Web + News in one call (`preferNews`), live `knowledge` cards, `full_page` Markdown, `/v1/extract` URL extraction | You.com Search and Extract (`you_contents`) |
-| Natural-language objectives with ranked excerpts (`max_chars_total`), batch URL extraction (`links`), semantic image search | Parallel Search, Extract, and Images |
-| Fast search with long query-relevant highlights (`/search-premier`, 1,200 domains); URL extraction | Octen Search and Extract |
+| Independent web and news index (`extraSnippets`, `goggles`) and LLM-ready grounding chunks (`includeFetchMetadata`) | Brave Web, News, Images, and LLM Context |
+| Web + News in one call (`preferNews`), live `knowledge` cards (`standard`/`pro`), `full_page` Markdown, `/v1/extract` URL extraction (`parseEffort: lite\|standard`) | You.com Search and Extract (`you_contents`) + optional keyless `you_mcp` |
+| Natural-language objectives with ranked excerpts (`max_chars_total`), Lookback `asOf`, combined include+exclude domains, batch URL extraction (`links`), semantic image search | Parallel Search, Extract, and Images + optional keyless `parallel_mcp` |
+| Fast search with query-relevant highlights (`/search-premier`, 1,200 domains, `resultType`), dedicated news search (`octen_news_search`), URL extraction | Octen Search, News Search, and Extract |
 | Chinese and bilingual search with summaries, rerank scores, native operators (max 128 chars), and Markdown fetch | DeepSeek (`deepseek_search`, `deepseek_fetch`) |
-| Hosted DeepSeek Search/Fetch ($0.75/1k via gateway credits) and Parallel Fast (promo-priced on $0 default host model) | Vercel AI Gateway (`vercel_deepseek_search`, `vercel_deepseek_fetch`, `vercel_parallel_fast`) |
+| Hosted DeepSeek Search/Fetch ($0.75/1k via gateway credits) and Parallel Fast (promo-priced on $0 default host model through 2027-01-31) | Vercel AI Gateway (`vercel_deepseek_search`, `vercel_deepseek_fetch`, `vercel_parallel_fast`) |
 | Zero-cost host-side `Accept: text/markdown` negotiation (Cloudflare, Vercel Docs, Mintlify) with socket-pinned SSRF guardrails; opt-in, keyless | Direct Markdown (`direct_markdown_fetch`) |
-| Managed extraction, mapping, crawling, and research | Tavily official MCP (Bearer auth) |
-| Search, scrape, crawl, map, and structured extraction (local `firecrawl-mcp@3.41.0` STDIO or hosted remote MCP `https://mcp.firecrawl.dev/v2/mcp`; note Ultrasearch surcharges on narrow single-entity queries) | Firecrawl official MCP |
-| Sourced answers and research jobs | LinkUp official MCP |
+| Managed extraction, mapping, crawling, research, Chinese `language` filters, plus opt-in keyless REST search/extract (`tavily_keyless_search`, `tavily_keyless_fetch`) | Tavily official MCP (Bearer auth) + `tavily_keyless` |
+| Search, scrape, parse, crawl, map, and structured extraction (local `firecrawl-mcp@3.42.0` STDIO or hosted remote MCP `https://mcp.firecrawl.dev/v2/mcp`; note Ultrasearch surcharges on narrow single-entity queries) | Firecrawl official MCP + optional keyless `firecrawl_mcp` |
+| Sourced answers, `mode: "pro"` fetching, and research jobs | LinkUp official MCP |
 | Manual general or vertical search, parallel batches, URL extraction | AnySearch official MCP |
 | Native Web + X search with model synthesis and image or video understanding; `depth` up to 16 research agents | Grok / xAI Responses |
-| Chromium-rendered page reading (free up to 1,000 URLs/day) plus web/news/research paper search | TinyFish Fetch and Search |
-| Filtered search (`code`/`finance` verticals), URL extraction (`querit_contents`), low-latency snippet search (`X-Respond-With: no-content`) | Querit, Jina Search |
-| Chinese local search with summaries and domain/time filters, manual only | Doubao |
+| Chromium-rendered page reading (free up to 1,000 URLs/day, cache validators `includeValidators`/`ifNoneMatch`/`ifModifiedSince`, `imageLinks`/`iframeLinks`) plus vertical search (`page`, publication year bounds) | TinyFish Fetch and Search |
+| Filtered search (`code`/`finance` verticals, `highlights`, `resourceTags`, `rank`), URL extraction (`querit_contents` with `extrasMeta`), low-latency snippet search (`num <= 20`, `X-Respond-With: no-content`) | Querit, Jina Search |
+| Chinese local search (Custom edition: `sites <= 20`, `blockHosts <= 5`, `timeRange`, `industry`, `icpHostOnly`), manual only | Doubao |
 
-Remote MCP servers (Exa, Tavily, LinkUp, AnySearch, and optionally Firecrawl `https://mcp.firecrawl.dev/v2/mcp`) and the STDIO Firecrawl server are proxied with their official tool names and schemas. Keyless `remote_mcp` (`auth.kind: "none"`) and `direct_markdown` require no keys. Everything else is a thin adapter over the provider's official REST or Gateway API.
+Remote MCP servers (Exa, Tavily, LinkUp, AnySearch, and optionally Firecrawl `https://mcp.firecrawl.dev/v2/mcp`) and the STDIO Firecrawl server are proxied with their official tool names and schemas. Keyless `remote_mcp` (`auth.kind: "none"`, e.g. `parallel_mcp`, `you_mcp`, `firecrawl_mcp`) and keyless REST adapters (`direct_markdown`, `tavily_keyless`) require no keys. Everything else is a thin adapter over the provider's official REST or Gateway API.
 
 ## Install
 
@@ -90,8 +92,8 @@ Optional top-level settings:
 - `cache`: `enabled` (default `true`), `searchTtlSeconds` (900), `newsTtlSeconds` (300, for `mode: current`), `fetchTtlSeconds` (1800); see [Cache](#cache).
 - `shaping`: `maxDescriptionChars` (default 700) and `maxParamDescriptionChars` (default 220); `0` keeps upstream text untouched.
 - Per provider, `strategy`, `defaultTier`, `paidTools`, and annotated keys; keys may be plain strings or `"env:VAR_NAME"` / `"file:/path/to/secret"` (with `~/` expansion), preserved by `migrate-config`; see [Key rotation](#key-rotation) and [docs/operator-guide.md](docs/operator-guide.md).
-- Per provider, `options` for adapters that read them: `grok` (`model`, `multiAgentModel`, `reasoningEffort`, `systemPrompt`, `customUrl`), `deepseek` (`localization`), `vercel_gateway` (`model`, `reasoning`, `enableParallelFast`, `localization`, `fallbackModels`, `authMethod`), `direct_markdown` (`timeoutMs`).
-- Per provider, `toolPolicy.allow`, `toolPolicy.deny`, and `toolPolicy.descriptions` (replacement descriptions keyed by upstream tool name). Firecrawl defaults to nine retrieval tools; AnySearch hides `score` (feedback tool). `toolPolicy.allow: ["*"]` exposes the full catalog.
+- Per provider, `options` for adapters that read them: `grok` (`model`, `multiAgentModel`, `reasoningEffort`, `systemPrompt`, `customUrl`), `deepseek` (`localization`), `vercel_gateway` (`model`, `reasoning`, `enableParallelFast`, `localization`, `fallbackModels`, `authMethod`), `direct_markdown` (`timeoutMs`, `allowedPorts`), `tinyfish` (`searchBaseUrl`, `fetchBaseUrl`).
+- Per provider, `toolPolicy.allow`, `toolPolicy.deny`, and `toolPolicy.descriptions` (replacement descriptions keyed by upstream tool name). Firecrawl defaults to ten retrieval tools (including `firecrawl_parse`); AnySearch hides `score` (feedback tool). `toolPolicy.allow: ["*"]` exposes the full catalog.
 
 Version 1 configs (`automatic` / `manualOnly`) still load. To upgrade one:
 
@@ -143,7 +145,7 @@ tool_timeout_sec = 120
 default_tools_approval_mode = "writes"
 ```
 
-Besides the three unified tools, the server exposes `search_pool_status` (masked key diagnostics, plus owner-only `refreshQuota: true` for live balance reads), `search_rotation_probe` (a live, quota-consuming rotation proof), and, depending on the profile, the provider tools directly or through the `provider_tools` / `provider_call` gateway. See [docs/security.md](docs/security.md) for annotation precedence (`delete`/`remove` destructive, `create`/`update`/`run` writes, `search`/`fetch`/`scrape`/`extract`/`map`/`status`/`check` read-only, `crawl`/`agent`/`research` jobs).
+Besides the three unified tools, the server exposes `search_pool_status` (masked key diagnostics, plus owner-only `refreshQuota: true` for live balance reads), `search_rotation_probe` (a live, quota-consuming rotation proof), and, depending on the profile, the provider tools directly or through the `provider_tools` / `provider_call` gateway. In-flight MCP request cancellations (`extra.signal`) propagate end to end to abort upstream REST and MCP calls without penalizing healthy keys. See [docs/security.md](docs/security.md) for annotation precedence (`delete`/`remove` destructive, `create`/`update`/`run` writes, `search`/`fetch`/`scrape`/`extract`/`map`/`status`/`check` read-only, `crawl`/`agent`/`research` jobs).
 
 ### What the model reads
 
@@ -201,7 +203,7 @@ node dist/src/http-server.js --config C:/Users/you/.config/search-toolkit/provid
 
 Clients connect to `/mcp` with `Authorization: Bearer <client-token>`. Token policies support explicit `role: "owner" | "client"` (legacy tokens omitting `role` count as owner only when `tools`, `allowedArgumentValues`, `allowedToolArguments`, `requestsPerMinute`, and `maxSessions` are all unset). Shared client tokens should set `role: "client"`, a `tools` allowlist, per-tool argument rules via `allowedToolArguments` (exact tool name or `"prefix_*"` glob; legacy global `allowedArgumentValues` also remains supported), `requestsPerMinute`, and `maxSessions` or per-token `profile`. Tool allowlists and argument restrictions are enforced on direct calls, inside `provider_call`, and on `search_rotation_probe`; `provider_tools` hides disallowed tools.
 
-For local multi-client daemons, set `SEARCH_TOOLKIT_HTTP_STATELESS=1` (`GET /mcp` returns `405` immediately, no session expiry across restarts) and `SEARCH_TOOLKIT_HTTP_TOKENS_FILE`. Loopback listeners (`127.0.0.1`, `::1`, `localhost`) also expose owner-only `POST /admin/reload` and `POST /admin/shutdown` whenever `SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS` is unset or contains only loopback hosts. Put public deployments behind HTTPS; provider keys stay on the server.
+For local multi-client daemons, set `SEARCH_TOOLKIT_HTTP_STATELESS=1` (`GET /mcp` returns `405` immediately, no session expiry across restarts) and `SEARCH_TOOLKIT_HTTP_TOKENS_FILE`. Loopback listeners (`127.0.0.1`, `::1`, `localhost`) also expose owner-only `POST /admin/reload` (which atomically reloads `providers.json` and, when `SEARCH_TOOLKIT_HTTP_TOKENS_FILE` is active, token policies while keeping previous policies if invalid) and `POST /admin/shutdown` whenever `SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS` is unset or contains only loopback hosts. Behind a reverse proxy such as Caddy or nginx, set `SEARCH_TOOLKIT_HTTP_TRUST_PROXY` (for example `loopback` or `1`) so auth failure rate limits key on the real client IP instead of the proxy address. Put public deployments behind HTTPS; provider keys stay on the server.
 
 The HTTP endpoint uses MCP SDK 1.32.2, limits JSON requests to 100 KiB and tool arguments to 10,000 total array elements and object keys before schema validation. These HTTP limits do not apply to STDIO.
 

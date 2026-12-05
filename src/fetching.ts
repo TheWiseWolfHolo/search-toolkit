@@ -90,14 +90,32 @@ export function isUsableFetchText(text: string): boolean {
 
 export function isUsableFetchResult(output: unknown): boolean {
   const structured = (output as {
-    structuredContent?: { provider?: string; data?: { results?: Array<{ full_content?: unknown }> }; extract_id?: string; results?: Array<{ full_content?: unknown }> };
+    structuredContent?: {
+      provider?: string;
+      data?: {
+        results?: Array<{ full_content?: unknown }>;
+        pages?: Array<{ contents?: { full_page?: { markdown?: unknown; html?: unknown } } }>;
+      };
+      extract_id?: string;
+      results?: Array<{ full_content?: unknown }>;
+      contents?: { full_page?: { markdown?: unknown; html?: unknown } };
+    };
   } | undefined)?.structuredContent;
   if (structured?.provider === "parallel" || typeof structured?.extract_id === "string") {
     // Extract returns excerpts separately; their length does not make them the page body.
     const body = (structured.data?.results ?? structured.results)?.[0]?.full_content;
     return typeof body === "string" && isUsableFetchText(body);
   }
-  return isUsableFetchText(bodyText(output));
+  const directYouFullPage = structured?.contents?.full_page;
+  const directYouBody = [directYouFullPage?.markdown, directYouFullPage?.html]
+    .find((item): item is string => typeof item === "string" && Boolean(item.trim()));
+  if (directYouBody !== undefined) return isUsableFetchText(directYouBody);
+  const body = bodyText(output);
+  if (isUsableFetchText(body)) return true;
+  const youPageFull = structured?.data?.pages?.[0]?.contents?.full_page;
+  const youPageBody = [youPageFull?.markdown, youPageFull?.html]
+    .find((item): item is string => typeof item === "string" && Boolean(item.trim()));
+  return youPageBody !== undefined && isUsableFetchText(youPageBody);
 }
 
 /**
@@ -136,7 +154,7 @@ function validErrorStatus(value: unknown): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599 ? value : undefined;
 }
 
-function extractPageStatus(source: unknown, message: string): number | undefined {
+export function extractPageStatus(source: unknown, message: string): number | undefined {
   if (source && typeof source === "object") {
     const obj = source as Record<string, unknown>;
     const direct = validErrorStatus(obj.status)
@@ -186,9 +204,21 @@ function envelopeText(value: unknown): string | undefined {
 function pageText(value: unknown): string | undefined {
   if (!value || typeof value !== "object") return undefined;
   const page = value as Record<string, unknown>;
-  const fullPage = (page.contents as { full_page?: { markdown?: unknown } } | undefined)?.full_page;
-  const body = [page.markdown, page.full_content, fullPage?.markdown, page.raw_content, page.content, page.text]
-    .find((item) => typeof item === "string" && item.trim()) as string | undefined;
+  const contents = page.contents && typeof page.contents === "object" ? page.contents as Record<string, unknown> : undefined;
+  const fullPage = contents?.full_page && typeof contents.full_page === "object"
+    ? contents.full_page as { markdown?: unknown; html?: unknown }
+    : undefined;
+  const body = [
+    page.markdown,
+    page.full_content,
+    fullPage?.markdown,
+    fullPage?.html,
+    contents?.markdown,
+    contents?.html,
+    page.raw_content,
+    page.content,
+    page.text,
+  ].find((item) => typeof item === "string" && item.trim()) as string | undefined;
   if (!body) return undefined;
   const metadata = page.metadata && typeof page.metadata === "object" ? page.metadata as Record<string, unknown> : {};
   const title = typeof page.title === "string" ? page.title : typeof metadata.title === "string" ? metadata.title : undefined;

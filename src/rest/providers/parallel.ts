@@ -46,7 +46,7 @@ export class ParallelAdapter implements RestAdapter {
           type: "string",
           enum: ["turbo", "fast", "basic", "advanced"],
           default: "fast",
-          description: "Fast is the recommended default for most agents and shares turbo's price tier; turbo minimizes latency and is limited to English and Japanese, basic returns extended excerpts at the same price tier as advanced, and advanced targets highest-quality multi-hop retrieval",
+          description: "Fast is the recommended default for most agents and shares turbo's price tier; turbo minimizes latency (English/Japanese, no path-prefix domain filters), basic returns extended excerpts at the same price tier as advanced, and advanced targets highest-quality multi-hop retrieval",
         },
         maxCharsTotal: { type: "integer", minimum: 1 },
         maxResults: { type: "integer", minimum: 1, maximum: 20 },
@@ -169,14 +169,15 @@ export class ParallelAdapter implements RestAdapter {
     const include = cleanDomains(arrayArg(args, "includeDomains"));
     const exclude = cleanDomains(arrayArg(args, "excludeDomains"));
     const afterDate = stringArg(args, "afterDate").trim();
-    // Parallel ignores exclude_domains next to include_domains; an include list already decides.
-    if (include.length) {
-      sourcePolicy.include_domains = include;
-      if (exclude.length) {
-        localWarnings.push("excludeDomains was ignored because Parallel does not combine exclude_domains with include_domains");
-      }
-    } else if (exclude.length) {
-      sourcePolicy.exclude_domains = exclude;
+    if (include.length + exclude.length > 200) {
+      throw new InvalidRequestError("Parallel source_policy allows at most 200 combined includeDomains and excludeDomains");
+    }
+    if (include.length) sourcePolicy.include_domains = include;
+    if (exclude.length) sourcePolicy.exclude_domains = exclude;
+    const hasPathPrefix = [...include, ...exclude].some((entry) => entry.includes("/"));
+    if (body.mode === "turbo" && hasPathPrefix) {
+      body.mode = "fast";
+      localWarnings.push("Parallel turbo mode does not support domain/path prefixes; promoted mode to fast");
     }
     if (afterDate) sourcePolicy.after_date = afterDate;
     if (Object.keys(sourcePolicy).length) advanced.source_policy = sourcePolicy;

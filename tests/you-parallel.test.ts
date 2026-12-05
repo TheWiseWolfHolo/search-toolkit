@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { ParallelAdapter, YouAdapter } from "../src/rest/adapters.js";
 import { RestProvider } from "../src/rest/base.js";
-import { TargetPageError } from "../src/errors.js";
+import { InvalidRequestError, TargetPageError } from "../src/errors.js";
 import { RotationStore } from "../src/rotation.js";
 import { SearchToolkit } from "../src/toolkit.js";
 
@@ -602,28 +602,55 @@ test("parallel_extract renders links when requested and throws TargetPageError w
   }
 });
 
-test("parallel_search warns when excludeDomains is dropped alongside includeDomains", async () => {
+test("parallel_search sends combined includeDomains + excludeDomains, preserves path case, promotes turbo with path prefix to fast, and validates asOf/maxAgeSeconds", async () => {
   const originalFetch = globalThis.fetch;
-  let capturedBody: Record<string, unknown> = {};
+  const capturedBodies: Array<Record<string, unknown>> = [];
   globalThis.fetch = async (_input, init) => {
-    capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    capturedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
     return Response.json({ search_id: "s1", results: [{ url: "https://a.example/", title: "A", excerpts: ["x"] }] });
   };
+  const config = {
+    enabled: true,
+    auto: ["search", "fetch"] as Array<"search" | "fetch">,
+    keys: ["test-key"],
+    integration: { kind: "rest" as const, adapter: "parallel" as const },
+  };
   try {
-    const out = await new ParallelAdapter().call("parallel_search", {
-      query: "q",
-      includeDomains: ["a.example"],
-      excludeDomains: ["b.example"],
-    }, "test-key", {
-      enabled: true,
-      auto: ["search"],
-      keys: ["test-key"],
-      integration: { kind: "rest", adapter: "parallel" },
-    }) as { warnings?: string[] };
-    const sourcePolicy = (capturedBody.advanced_settings as { source_policy?: Record<string, unknown> }).source_policy;
-    assert.deepEqual(sourcePolicy?.include_domains, ["a.example"]);
-    assert.equal(sourcePolicy?.exclude_domains, undefined);
-    assert.ok(out.warnings?.some((w) => /excludeDomains was ignored/.test(w)));
+    const adapter = new ParallelAdapter();
+    // 1. Native combined include_domains + exclude_domains, case-preserved path, and turbo -> fast promotion.
+    const out = await adapter.call("parallel_search", {
+      query: "llama quant",
+      mode: "turbo",
+      includeDomains: ["https://Reddit.com/r/LocalLLaMA/"],
+      excludeDomains: ["Reddit.com/r/LocalLLaMA/wiki"],
+      asOf: "2026-10-01",
+    }, "test-key", config) as { warnings?: string[] };
+    assert.equal(capturedBodies[0]?.mode, "fast");
+    const advanced = capturedBodies[0]?.advanced_settings as {
+      source_policy?: Record<string, unknown>;
+      fetch_policy?: Record<string, unknown>;
+    };
+    assert.deepEqual(advanced?.source_policy?.include_domains, ["reddit.com/r/LocalLLaMA"]);
+    assert.deepEqual(advanced?.source_policy?.exclude_domains, ["reddit.com/r/LocalLLaMA/wiki"]);
+    assert.deepEqual(advanced?.fetch_policy, { as_of: "2026-10-01" });
+    assert.ok(out.warnings?.some((w) => /promoted mode to fast/i.test(w)));
+
+    // 2. Rejects combining asOf + maxAgeSeconds on search and extract.
+    await assert.rejects(
+      adapter.call("parallel_search", { query: "q", asOf: "2026-10-01", maxAgeSeconds: 3600 }, "test-key", config),
+      (err: unknown) => err instanceof InvalidRequestError && /asOf and maxAgeSeconds/.test(err.message),
+    );
+    await assert.rejects(
+      adapter.call("parallel_extract", { url: "https://example.com/p", asOf: "2026-10-01", maxAgeSeconds: 3600 }, "test-key", config),
+      (err: unknown) => err instanceof InvalidRequestError && /asOf and maxAgeSeconds/.test(err.message),
+    );
+
+    // 3. Rejects > 200 combined domain rules.
+    const many = Array.from({ length: 101 }, (_, i) => `d${i}.example.com`);
+    await assert.rejects(
+      adapter.call("parallel_search", { query: "q", includeDomains: many, excludeDomains: many }, "test-key", config),
+      (err: unknown) => err instanceof InvalidRequestError && /200/.test(err.message),
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -722,6 +749,86 @@ test("you_contents caps concurrency at 3, maps positive maxAgeSeconds to blend/c
       rotation.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("You.com /v1/extract reads contents.full_page.{markdown,html}, validates parseEffort, omits metadata field, clamps crawlTimeout, and you_search supports knowledgeMode=pro + knowledgeCount", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let extractPayload: Record<string, unknown> = {
+    url: "https://example.com/v1-doc",
+    title: "V1 Extract Doc",
+    contents: { full_page: { markdown: "# Full Page Markdown\n\nExtracted via nested full_page." } },
+    metadata: { author: "You" },
+  };
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    requests.push({ url, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+    if (url.endsWith("/v1/extract")) return Response.json(extractPayload);
+    return Response.json({
+      results: {
+        knowledge: [{ type: "company", title: "Acme", description: "Widget maker" }],
+        web: [],
+        news: [],
+      },
+    });
+  };
+  const config = {
+    enabled: true,
+    auto: ["search", "fetch"] as Array<"search" | "fetch">,
+    keys: ["you-key-123456"],
+    integration: { kind: "rest" as const, adapter: "you" as const },
+  };
+  try {
+    const adapter = new YouAdapter();
+
+    // 1. /v1/extract nested contents.full_page.markdown, parseEffort=lite, crawlTimeout clamped to 100, and no `metadata` body field.
+    const mdOut = await adapter.call("you_contents", {
+      url: "https://example.com/v1-doc",
+      formats: ["markdown", "metadata"],
+      parseEffort: "lite",
+      crawlTimeout: 250,
+    }, "you-key-123456", config) as { text: string };
+    assert.deepEqual(requests[0]?.body, {
+      url: "https://example.com/v1-doc",
+      full_page: { extraction_formats: ["markdown"] },
+      parse_effort: "lite",
+      timeout: 100,
+    });
+    assert.equal("metadata" in (requests[0]?.body ?? {}), false);
+    assert.match(mdOut.text, /# Full Page Markdown/);
+
+    // 2. /v1/extract nested contents.full_page.html and lower crawlTimeout clamp to 2.
+    extractPayload = {
+      url: "https://example.com/html-doc",
+      title: "HTML Doc",
+      contents: { full_page: { html: "<article>Full Page HTML</article>" } },
+    };
+    const htmlOut = await adapter.call("you_contents", {
+      url: "https://example.com/html-doc",
+      formats: ["html"],
+      parseEffort: "standard",
+      crawlTimeout: 1,
+    }, "you-key-123456", config) as { text: string };
+    assert.equal(requests[1]?.body.parse_effort, "standard");
+    assert.equal(requests[1]?.body.timeout, 2);
+    assert.match(htmlOut.text, /<article>Full Page HTML<\/article>/);
+
+    // 3. Invalid parseEffort throws InvalidRequestError.
+    await assert.rejects(
+      adapter.call("you_contents", { url: "https://example.com/bad", parseEffort: "thorough" }, "you-key-123456", config),
+      (err: unknown) => err instanceof InvalidRequestError && /parseEffort/.test(err.message),
+    );
+
+    // 4. you_search supports knowledgeMode="pro" + knowledgeCount (clamped 1..25).
+    await adapter.call("you_search", {
+      query: "Acme leadership",
+      knowledgeMode: "pro",
+      knowledgeCount: 40,
+    }, "you-key-123456", config);
+    assert.deepEqual(requests[2]?.body.knowledge, { mode: "pro", count: 25 });
   } finally {
     globalThis.fetch = originalFetch;
   }

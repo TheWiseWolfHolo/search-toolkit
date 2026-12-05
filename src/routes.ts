@@ -30,7 +30,15 @@ function explicitFreshness(value: unknown): AutoFreshness | undefined {
 export function cleanDomains(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value
-    .map((item) => String(item ?? "").trim().replace(/^https?:\/\//i, "").replace(/[?#].*$/, "").replace(/\/+$/, "").toLowerCase())
+    .map((item) => {
+      const stripped = String(item ?? "").trim().replace(/^https?:\/\//i, "").replace(/[?#].*$/, "").replace(/\/+$/, "");
+      if (!stripped) return "";
+      const slash = stripped.indexOf("/");
+      // Preserve path case (e.g. reddit.com/r/LocalLLaMA); only hostnames are case-insensitive.
+      return slash >= 0
+        ? `${stripped.slice(0, slash).toLowerCase()}${stripped.slice(slash)}`
+        : stripped.toLowerCase();
+    })
     .filter(Boolean);
 }
 
@@ -101,10 +109,12 @@ function supportsPathDomainRules(name: string): boolean {
     || name === "vercel_deepseek_search";
 }
 
-/** Providers that natively honor includeDomains AND excludeDomains simultaneously (Parallel and You drop exclude when include is set). */
+/** Providers that natively honor includeDomains AND excludeDomains simultaneously (You.com drops exclude when include is set). */
 function supportsMixedIncludeExclude(name: string): boolean {
   return name === "exa_web_search_advanced_exa"
     || name === "exa_web_search_exa"
+    || name === "parallel_search"
+    || name === "vercel_parallel_fast"
     || name.startsWith("brave_")
     || name.startsWith("serper_")
     || name === "deepseek_search"
@@ -135,7 +145,7 @@ export function autoCandidates(
     });
     const tavilyIndex = filtered.findIndex(({ name }) => name === "tavily_tavily_search");
     if (tavilyIndex >= 0 && keyless?.has("tavily_keyless")) filtered.splice(tavilyIndex, 0, {
-      name: "tavily_keyless_search", nativeArguments: { query, limit: Number(args.limit ?? 6) },
+      name: "tavily_keyless_search", nativeArguments: { query, limit: Math.min(Number(args.limit ?? 6) + 2, 10) },
     });
   }
   const hasPathExclude = excludeDomains.some((domain) => domain.includes("/"));
@@ -264,6 +274,14 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
     };
     // Lite rejects contextMaxCharacters; excerpts are capped after the call instead.
     if (built.nativeArguments?.type === "lite") delete built.nativeArguments.contextMaxCharacters;
+    // Parallel turbo mode does not support path-prefixed domain rules; promote to fast.
+    if (
+      (name === "parallel_search" || name === "vercel_parallel_fast")
+      && built.nativeArguments?.mode === "turbo"
+      && (includeDomains.some((domain) => domain.includes("/")) || excludeDomains.some((domain) => domain.includes("/")))
+    ) {
+      built.nativeArguments.mode = "fast";
+    }
     return built;
   };
 
@@ -287,6 +305,11 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
     ? { language: "zh-hant", country: zhRegion }
     : script === "zh-hans"
       ? { language: "zh-hans", country: "CN" }
+      : {};
+  const tavilyLang = script === "zh-hant"
+    ? { language: "zh-tw" }
+    : script === "zh-hans"
+      ? { language: "zh-cn" }
       : {};
   const deepseekArgs: Record<string, unknown> = {
     ...(quality === "max" ? { needContent: true } : {}),
@@ -354,7 +377,7 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
         candidate("octen_news_search", "limit", { freshness, ...(zh ? { language: ["zh"] } : {}) }),
         candidate("serper_news", "limit", { tbs: serperFreshness, ...serperLang }),
         candidate("brave_news_search", "limit", { freshness: braveFreshness, ...braveLang, ...braveMax }),
-        candidate("tavily_tavily_search", "max_results", { search_depth: tavilyDepth, topic: "news", time_range: freshness }),
+        candidate("tavily_tavily_search", "max_results", { search_depth: tavilyDepth, topic: "news", time_range: freshness, ...tavilyLang }),
         ...deepseekPair(),
       ];
     }
@@ -413,7 +436,7 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
             candidate("you_search", "limit", { ...youLang, contentLevel: youLevel }),
             candidate("parallel_search", "maxResults", { mode: parallelMode }),
             vercelParallel(),
-            candidate("tavily_tavily_search", "max_results", { search_depth: tavilyDepth }),
+            candidate("tavily_tavily_search", "max_results", { search_depth: tavilyDepth, ...tavilyLang }),
           ]
         : [
             // Max serves multi-hop questions, where Exa with highlights led the Artificial Analysis Search Index (2026-10).
@@ -424,7 +447,7 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
             candidate("you_search", "limit", { ...youLang, contentLevel: youLevel }),
             candidate("octen_search", "limit"),
             candidate("brave_web_search", "limit", braveMax),
-            candidate("tavily_tavily_search", "max_results", { search_depth: tavilyDepth }),
+            candidate("tavily_tavily_search", "max_results", { search_depth: tavilyDepth, ...tavilyLang }),
             ...deepseekPair(),
             vercelParallel(),
           ];
@@ -542,7 +565,7 @@ export function fetchCandidates(
   };
   const firecrawlMcp: AutoCandidate = { name: "firecrawl_mcp_firecrawl_scrape", nativeArguments: firecrawlArgs };
   const tavilyKeyless: AutoCandidate = { name: "tavily_keyless_fetch", nativeArguments: { url } };
-  const linkup: AutoCandidate = { name: "linkup_linkup_fetch", nativeArguments: { url, ...(quality === "max" ? { renderJs: true } : {}) } };
+  const linkup: AutoCandidate = { name: "linkup_linkup_fetch", nativeArguments: { url, ...(quality === "max" ? { renderJs: true, mode: "pro" } : {}) } };
   const anysearch: AutoCandidate = { name: "anysearch_extract", nativeArguments: { url } };
   // TinyFish renders in Chromium; Octen's advanced mode targets hard pages. Both are opt-in through auto: ["fetch"].
   const tinyfish: AutoCandidate = { name: "tinyfish_fetch", nativeArguments: { urls: [url], format: "markdown" } };

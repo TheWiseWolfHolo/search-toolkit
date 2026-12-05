@@ -13,6 +13,7 @@ export function result(value: unknown): unknown {
 }
 
 const KNOWN_SECRETS = new Set<string>();
+let sortedKnownSecrets: string[] | undefined;
 const KNOWN_KEY_PREFIX = /\b(?:sk-[A-Za-z0-9_-]{12,}|tvly-[A-Za-z0-9_-]{12,}|fc-[A-Za-z0-9_-]{12,}|vck_[A-Za-z0-9_-]{12,}|BSA[A-Za-z0-9_-]{16,}|pplx-[A-Za-z0-9_-]{12,}|xai-[A-Za-z0-9_-]{12,}|exa-[A-Za-z0-9_-]{12,})/g;
 const BEARER_HEADER = /\b(Bearer\s+)[^\s"'`<>]+/gi;
 const SECRET_QUERY_PARAM = /([?&][a-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|key)=)[^&\s"'`<>]+/gi;
@@ -36,19 +37,28 @@ function isSafeNonSecretToken(token: string): boolean {
 
 /** Register configured key literals (and URL-encoded forms) so `redact()` always masks them regardless of shape. */
 export function registerKnownSecrets(keys: Iterable<string>): void {
+  let changed = false;
   for (const raw of keys) {
     const value = raw.trim();
     if (value.length >= 6 && !value.startsWith("env:") && !value.startsWith("file:")) {
-      KNOWN_SECRETS.add(value);
+      if (!KNOWN_SECRETS.has(value)) {
+        KNOWN_SECRETS.add(value);
+        changed = true;
+      }
       const encoded = encodeURIComponent(value);
-      if (encoded !== value) KNOWN_SECRETS.add(encoded);
+      if (encoded !== value && !KNOWN_SECRETS.has(encoded)) {
+        KNOWN_SECRETS.add(encoded);
+        changed = true;
+      }
     }
   }
+  if (changed) sortedKnownSecrets = undefined;
 }
 
 /** Reset process-global known secrets (for isolated tests). */
 export function clearKnownSecretsForTest(): void {
   KNOWN_SECRETS.clear();
+  sortedKnownSecrets = undefined;
 }
 
 /**
@@ -59,7 +69,8 @@ export function clearKnownSecretsForTest(): void {
 export function redact(text: string): string {
   let out = text;
   if (KNOWN_SECRETS.size > 0) {
-    for (const secret of Array.from(KNOWN_SECRETS).sort((a, b) => b.length - a.length)) {
+    sortedKnownSecrets ??= Array.from(KNOWN_SECRETS).sort((a, b) => b.length - a.length);
+    for (const secret of sortedKnownSecrets) {
       if (out.includes(secret)) out = out.split(secret).join("<redacted>");
     }
   }

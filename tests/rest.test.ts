@@ -13,7 +13,7 @@ import {
 } from "../src/rest/adapters.js";
 import { cleanAnswer } from "../src/rest/providers/grok.js";
 import { spaced } from "../src/rest/providers/octen.js";
-import { parseGatewaySseStream } from "../src/rest/providers/vercel-gateway.js";
+import { isVercelParallelFree, parseGatewaySseStream } from "../src/rest/providers/vercel-gateway.js";
 import { RotationStore } from "../src/rotation.js";
 import type { ProviderConfig } from "../src/types.js";
 
@@ -421,7 +421,7 @@ test("Octen spaced preserves dotted identifiers, domains, URLs, and inline code 
   );
 });
 
-test("TinyFish sends limit on search and separates search vs fetch base URLs", async () => {
+test("TinyFish uses page (not limit) on search, slices client-side, and separates search vs fetch base URLs", async () => {
   const originalFetch = globalThis.fetch;
   const seenUrls: string[] = [];
   globalThis.fetch = async (input) => {
@@ -433,7 +433,13 @@ test("TinyFish sends limit on search and separates search vs fetch base URLs", a
         errors: [],
       });
     }
-    return Response.json({ results: [{ title: "R1", url: "https://r.example/1", snippet: "s" }] });
+    return Response.json({
+      results: Array.from({ length: 10 }, (_, i) => ({
+        title: `R${i + 1}`,
+        url: `https://r.example/${i + 1}`,
+        snippet: `s${i + 1}`,
+      })),
+    });
   };
   try {
     const adapter = new TinyfishAdapter();
@@ -443,8 +449,9 @@ test("TinyFish sends limit on search and separates search vs fetch base URLs", a
       keys: ["k"],
       integration: { kind: "rest", adapter: "tinyfish", baseUrl: "https://proxy.example/search" },
     };
-    await adapter.call("tinyfish_search", { query: "agents", limit: 7 }, "k", searchOnlyBase);
-    assert.match(seenUrls[0] ?? "", /^https:\/\/proxy\.example\/search\?query=agents&limit=7$/);
+    const res = await adapter.call("tinyfish_search", { query: "agents", limit: 7, page: 2 }, "k", searchOnlyBase) as { items: unknown[] };
+    assert.equal(seenUrls[0], "https://proxy.example/search?query=agents&page=2");
+    assert.equal(res.items.length, 7);
 
     // Search-only baseUrl must NOT hijack POST tinyfish_fetch; it falls back to FETCH_ENDPOINT.
     const fetched = await adapter.call("tinyfish_fetch", { url: "https://doc.example/", links: true }, "k", searchOnlyBase) as { text: string };
@@ -548,6 +555,597 @@ test("Grok web+x search grounded in web is not stamped unsourced and cleanAnswer
     const out = await new GrokAdapter().call("grok_web_x_search", { query: "q" }, "k", cfg) as { text: string };
     assert.doesNotMatch(out.text, /^\[Grok no /);
     assert.match(out.text, /^\(Note: no X search was run; answer is grounded in the remaining search tool\.\)/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("TinyFish covers Cache validators gating, conditional headers, HTTP 304, academic metadata, links, and unmatched selectors", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; body?: Record<string, unknown> }> = [];
+  let nextHandler: (url: string, body?: Record<string, unknown>) => Response = () => Response.json({ results: [] });
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+    requests.push({ url, ...(body ? { body } : {}) });
+    return nextHandler(url, body);
+  };
+  const cfg: ProviderConfig = {
+    enabled: true,
+    auto: [],
+    keys: ["tf-key"],
+    integration: { kind: "rest", adapter: "tinyfish" },
+  };
+  try {
+    const adapter = new TinyfishAdapter();
+
+    // 1. Search: pubYearMin/pubYearMax + academic metadata (publisher, venue, year, authors, cited_by_count, pdf_url).
+    nextHandler = () => Response.json({
+      results: [{
+        title: "Agent Retrieval",
+        url: "https://arxiv.org/abs/2601.00001",
+        snippet: "Abstract text.",
+        publisher: "ACM",
+        authors: ["Alice", "Bob"],
+        venue: "NeurIPS",
+        year: 2026,
+        cited_by_count: 42,
+        pdf_url: "https://arxiv.org/pdf/2601.00001.pdf",
+      }],
+    });
+    const paper = await adapter.call("tinyfish_search", {
+      query: "agent retrieval",
+      domainType: "research_paper",
+      pubYearMin: 2024,
+      pubYearMax: 2026,
+      page: 1,
+    }, "tf-key", cfg) as { items: Array<{ text: string }> };
+    const searchUrl = new URL(requests[0]!.url);
+    assert.equal(searchUrl.searchParams.get("domain_type"), "research_paper");
+    assert.equal(searchUrl.searchParams.get("pub_year_min"), "2024");
+    assert.equal(searchUrl.searchParams.get("pub_year_max"), "2026");
+    assert.equal(searchUrl.searchParams.get("page"), "1");
+    assert.equal(searchUrl.searchParams.get("limit"), null);
+    assert.match(paper.items[0]?.text ?? "", /ACM · Authors: Alice, Bob · NeurIPS · 2026 · Cited by 42 · PDF: https:\/\/arxiv\.org\/pdf\/2601\.00001\.pdf/);
+
+    // Validation conflicts on search.
+    await assert.rejects(
+      adapter.call("tinyfish_search", { query: "q", recencyMinutes: 60, afterDate: "2026-01-01" }, "tf-key", cfg),
+      (err: unknown) => err instanceof InvalidRequestError,
+    );
+    await assert.rejects(
+      adapter.call("tinyfish_search", { query: "q", domainType: "research_paper", afterDate: "2026-01-01" }, "tf-key", cfg),
+      (err: unknown) => err instanceof InvalidRequestError,
+    );
+    await assert.rejects(
+      adapter.call("tinyfish_search", { query: "q", domainType: "web", pubYearMin: 2024 }, "tf-key", cfg),
+      (err: unknown) => err instanceof InvalidRequestError,
+    );
+    await assert.rejects(
+      adapter.call("tinyfish_search", { query: "q", domainType: "research_paper", pubYearMin: 2026, pubYearMax: 2024 }, "tf-key", cfg),
+      (err: unknown) => err instanceof InvalidRequestError,
+    );
+
+    // 2. Fetch: default call (no includeValidators/conditional) does NOT append Cache validators text even when server returns etag.
+    nextHandler = () => Response.json({
+      results: [{
+        url: "https://doc.example/a",
+        title: "Doc A",
+        text: "Body A",
+        etag: '"v1"',
+        image_links: [{ text: "Hero", url: "https://doc.example/hero.png" }],
+        iframe_links: [{ url: "https://embed.example/frame" }],
+        unmatched_selectors: [".missing-box"],
+      }],
+      errors: [],
+    });
+    const defaultFetch = await adapter.call("tinyfish_fetch", {
+      url: "https://doc.example/a",
+      imageLinks: true,
+      iframeLinks: true,
+    }, "tf-key", cfg) as { text: string; validators?: unknown[]; warnings?: string[] };
+    assert.doesNotMatch(defaultFetch.text, /Cache validators/);
+    assert.match(defaultFetch.text, /Image links:\n- Hero: https:\/\/doc\.example\/hero\.png/);
+    assert.match(defaultFetch.text, /Iframe links:\n- https:\/\/embed\.example\/frame/);
+    assert.ok(defaultFetch.warnings?.some((w) => /unmatched selectors on https:\/\/doc\.example\/a: \.missing-box/.test(w)));
+
+    // 3. Fetch: includeValidators=true appends Cache validators for markdown, NOT for json or html.
+    const mdValidators = await adapter.call("tinyfish_fetch", {
+      url: "https://doc.example/a",
+      includeValidators: true,
+    }, "tf-key", cfg) as { text: string };
+    assert.match(mdValidators.text, /Cache validators\n\[\{"url":"https:\/\/doc\.example\/a","etag":"\\"v1\\""\}\]/);
+
+    const jsonValidators = await adapter.call("tinyfish_fetch", {
+      url: "https://doc.example/a",
+      format: "json",
+      includeValidators: true,
+      imageLinks: true,
+    }, "tf-key", cfg) as { text: string; validators?: Array<{ etag?: string }> };
+    assert.doesNotMatch(jsonValidators.text, /Cache validators/);
+    assert.doesNotMatch(jsonValidators.text, /Image links:/);
+    assert.equal(jsonValidators.validators?.[0]?.etag, '"v1"');
+
+    const htmlValidators = await adapter.call("tinyfish_fetch", {
+      url: "https://doc.example/a",
+      format: "html",
+      includeValidators: true,
+    }, "tf-key", cfg) as { text: string };
+    assert.doesNotMatch(htmlValidators.text, /Cache validators/);
+
+    // 4. Conditional validation errors: multi-URL conditional & blank trimmed headers.
+    await assert.rejects(
+      adapter.call("tinyfish_fetch", {
+        urls: ["https://doc.example/a", "https://doc.example/b"],
+        ifModifiedSince: "Wed, 21 Oct 2026 07:28:00 GMT",
+      }, "tf-key", cfg),
+      (err: unknown) => err instanceof InvalidRequestError && /one URL/.test(err.message),
+    );
+    await assert.rejects(
+      adapter.call("tinyfish_fetch", { url: "https://doc.example/a", ifNoneMatch: "   " }, "tf-key", cfg),
+      (err: unknown) => err instanceof InvalidRequestError && /must not be blank/.test(err.message),
+    );
+    await assert.rejects(
+      adapter.call("tinyfish_fetch", { url: "https://doc.example/a", ifModifiedSince: "  " }, "tf-key", cfg),
+      (err: unknown) => err instanceof InvalidRequestError && /must not be blank/.test(err.message),
+    );
+
+    // 5. Single-URL not_modified: true with missing url/final_url falls back to urls[0].
+    nextHandler = () => Response.json({
+      results: [{ not_modified: true, last_modified: "Wed, 21 Oct 2026 07:28:00 GMT" }],
+      errors: [],
+    });
+    const notModJson = await adapter.call("tinyfish_fetch", {
+      url: "https://doc.example/conditional",
+      ifModifiedSince: "Wed, 21 Oct 2026 07:28:00 GMT",
+    }, "tf-key", cfg) as { text: string; validators?: Array<{ url: string; notModified?: boolean; lastModified?: string }> };
+    assert.equal(requests.at(-1)?.body?.if_modified_since, "Wed, 21 Oct 2026 07:28:00 GMT");
+    assert.deepEqual(notModJson.validators, [{
+      url: "https://doc.example/conditional",
+      lastModified: "Wed, 21 Oct 2026 07:28:00 GMT",
+      notModified: true,
+    }]);
+    assert.match(notModJson.text, /^Not modified\n\nCache validators/);
+
+    // 6. HTTP 304 response on conditional fetch returns Not modified with response validators.
+    nextHandler = () => new Response(null, {
+      status: 304,
+      headers: { ETag: '"etag-304"', "Last-Modified": "Thu, 22 Oct 2026 00:00:00 GMT" },
+    });
+    const notMod304 = await adapter.call("tinyfish_fetch", {
+      url: "https://doc.example/304",
+      ifNoneMatch: '"etag-304"',
+    }, "tf-key", cfg) as { text: string; validators?: Array<{ url: string; etag?: string; lastModified?: string; notModified?: boolean }> };
+    assert.deepEqual(notMod304.validators, [{
+      url: "https://doc.example/304",
+      etag: '"etag-304"',
+      lastModified: "Thu, 22 Oct 2026 00:00:00 GMT",
+      notModified: true,
+    }]);
+    assert.match(notMod304.text, /^Not modified\n\nCache validators/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Querit covers camelCase needContent, nested filters.vertical, resourceTags, rankPreference conflicts, sentence/highlights, and /v1/contents options", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let reply: Record<string, unknown> = {};
+  globalThis.fetch = async (input, init) => {
+    requests.push({ url: String(input), body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+    return Response.json(reply);
+  };
+  const cfg: ProviderConfig = {
+    enabled: true, auto: [], keys: ["q-key"], integration: { kind: "rest", adapter: "querit" },
+  };
+  try {
+    const adapter = new QueritAdapter();
+
+    // 1. /v1/search with needContent, filters.vertical, filters.resourceTags, sentence[] & cost.
+    reply = {
+      error_code: 200,
+      cost: { currency: "USD", total: 0.002 },
+      results: {
+        result: [{
+          title: "Rust Async",
+          url: "https://github.com/tokio-rs/tokio",
+          sentence: ["Sentence one.", "Sentence two."],
+          highlights: ["Highlighted fragment"],
+        }],
+      },
+    };
+    const searchOut = await adapter.call("querit_search", {
+      query: "tokio runtime",
+      vertical: "code",
+      resourceTags: ["github", "qa"],
+      needContent: true,
+      contentMaxChars: 5000,
+    }, "q-key", cfg) as { items: Array<{ text: string }>; cost?: { currency: string; total: number } };
+    assert.equal(requests[0]?.body.needContent, true);
+    assert.equal(requests[0]?.body.need_content, undefined);
+    assert.equal(requests[0]?.body.contentMaxChars, 5000);
+    assert.deepEqual(requests[0]?.body.filters, {
+      vertical: "code",
+      resourceTags: { include: ["github", "qa"] },
+    });
+    assert.equal(searchOut.items[0]?.text, "Sentence one. Sentence two.");
+    assert.deepEqual(searchOut.cost, { currency: "USD", total: 0.002 });
+
+    // 2. /v1/search with highlights + rankPreference="freshness".
+    reply = {
+      error_code: 200,
+      results: {
+        result: [{
+          title: "Fresh Doc",
+          url: "https://example.com/fresh",
+          highlights: ["Frag A", "Frag B"],
+        }],
+      },
+    };
+    const hlOut = await adapter.call("querit_search", {
+      query: "release notes",
+      rankPreference: "freshness",
+      highlightsQuery: "breaking changes",
+      highlightsMaxCharacters: 400,
+    }, "q-key", cfg) as { items: Array<{ text: string }> };
+    assert.deepEqual(requests[1]?.body.rank, { preference: "freshness" });
+    assert.deepEqual(requests[1]?.body.highlights, { query: "breaking changes", maxCharacters: 400 });
+    assert.equal(hlOut.items[0]?.text, "Frag A\n\nFrag B");
+
+    // 3. Rejects rankPreference + vertical="code" and resourceTags without vertical="code".
+    await assert.rejects(
+      adapter.call("querit_search", { query: "q", vertical: "code", rankPreference: "freshness" }, "q-key", cfg),
+      (err: unknown) => err instanceof InvalidRequestError && /rankPreference/.test(err.message),
+    );
+    await assert.rejects(
+      adapter.call("querit_search", { query: "q", vertical: "finance", resourceTags: ["github"] }, "q-key", cfg),
+      (err: unknown) => err instanceof InvalidRequestError && /resourceTags/.test(err.message),
+    );
+
+    // 4. /v1/contents with format, crawlTimeout, extrasMeta, highlights, statuses & cost.
+    reply = {
+      error_code: 200,
+      cost: { currency: "USD", total: 0.004 },
+      statuses: [{ url: "https://example.com/doc", status: "ok" }],
+      results: [{
+        url: "https://example.com/doc",
+        extrasMeta: { title: "Meta Title", publishTime: "2026-10-10" },
+        content: "",
+        highlights: ["Key paragraph from page"],
+      }],
+    };
+    const contentOut = await adapter.call("querit_contents", {
+      url: "https://example.com/doc",
+      format: "text",
+      crawlTimeout: 25,
+      extrasMeta: true,
+      highlights: true,
+      contentMaxChars: 8000,
+    }, "q-key", cfg) as { text: string; statuses?: unknown[]; cost?: { currency: string; total: number } };
+    assert.deepEqual(requests[2]?.body, {
+      urls: ["https://example.com/doc"],
+      format: "text",
+      extrasMeta: true,
+      crawlTimeout: 25,
+      contentMaxChars: 8000,
+      highlights: {},
+    });
+    assert.match(contentOut.text, /# Meta Title/);
+    assert.match(contentOut.text, /URL: https:\/\/example\.com\/doc \(2026-10-10\)/);
+    assert.match(contentOut.text, /Key paragraph from page/);
+    assert.deepEqual(contentOut.statuses, [{ url: "https://example.com/doc", status: "ok" }]);
+    assert.deepEqual(contentOut.cost, { currency: "USD", total: 0.004 });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Doubao sends Filter.NeedContent, plural ContentFormats, omits NeedSummary, supports 20 sites, and maps CodeN statuses", async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedBody: Record<string, unknown> = {};
+  let reply: Record<string, unknown> = { Result: { WebResults: [{ Title: "Hit", Url: "https://a.cn", Content: "Full body" }] } };
+  globalThis.fetch = async (_input, init) => {
+    capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return Response.json(reply);
+  };
+  const cfg: ProviderConfig = {
+    enabled: true, auto: [], keys: ["db-key"], integration: { kind: "rest", adapter: "doubao" },
+  };
+  try {
+    const adapter = new DoubaoAdapter();
+    const twentyTwoSites = Array.from({ length: 22 }, (_, i) => `site${i}.cn`);
+    await adapter.call("doubao_search", {
+      query: "大模型",
+      limit: 80,
+      sites: twentyTwoSites,
+      needContent: true,
+      contentFormat: "markdown",
+      authInfoLevel: 1,
+      icpHostOnly: true,
+      industry: "finance",
+      queryRewrite: true,
+      enableWaiting: true,
+      maxWaitTime: 8000,
+    }, "db-key", cfg);
+
+    assert.equal(capturedBody.Count, 50);
+    assert.equal("NeedSummary" in capturedBody, false);
+    assert.equal(capturedBody.ContentFormats, "markdown");
+    assert.equal("ContentFormat" in capturedBody, false);
+    assert.equal(capturedBody.Industry, "finance");
+    assert.deepEqual(capturedBody.QueryControl, { QueryRewrite: true });
+    assert.equal(capturedBody.EnableWaiting, true);
+    assert.equal(capturedBody.MaxWaitTime, 8000);
+    const filter = capturedBody.Filter as Record<string, unknown>;
+    assert.equal(filter.NeedContent, true);
+    assert.equal(filter.AuthInfoLevel, 1);
+    assert.equal(filter.IcpHostOnly, true);
+    assert.equal(String(filter.Sites).split("|").length, 20);
+
+    for (const [codeN, expectedStatus] of [
+      [10408, 402],
+      [10412, 402],
+      [700901, 401],
+      [10400, 422],
+      [10403, 403],
+      [10500, 502],
+    ] as const) {
+      reply = { ResponseMetadata: { Error: { CodeN: codeN, Code: `E_${codeN}`, Message: "upstream error" } } };
+      await assert.rejects(
+        adapter.call("doubao_search", { query: "err" }, "db-key", cfg),
+        (err: unknown) => err instanceof HttpError && err.status === expectedStatus,
+        `CodeN ${codeN} should map to HTTP ${expectedStatus}`,
+      );
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Grok sends user_location.type=approximate, official api.x.ai filters + store:false, and custom gateway flat fields + warning", async () => {
+  const originalFetch = globalThis.fetch;
+  const bodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (_input, init) => {
+    bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    return Response.json({
+      id: "resp_grok",
+      usage: { server_side_tool_usage_details: { web_search_calls: 1 } },
+      output: [{
+        type: "message",
+        content: [{ type: "output_text", text: "Grounded.", annotations: [{ type: "url_citation", url: "https://docs.example.com/" }] }],
+      }],
+    });
+  };
+  const officialCfg: ProviderConfig = {
+    enabled: true, auto: [], keys: ["xai-k"], integration: { kind: "rest", adapter: "grok" },
+  };
+  const customCfg: ProviderConfig = {
+    enabled: true, auto: [], keys: ["gw-k"], integration: { kind: "rest", adapter: "grok", baseUrl: "https://proxy.example/v1/responses" },
+  };
+  try {
+    const adapter = new GrokAdapter();
+
+    // Official api.x.ai: nested filters, store: false by default, approximate user_location.
+    const officialOut = await adapter.call("grok_web_search", {
+      query: "chicago weather",
+      allowedDomains: ["weather.gov"],
+      userLocationCountry: "us",
+      userLocationCity: "Chicago",
+      userLocationRegion: "IL",
+      userLocationTimezone: "America/Chicago",
+    }, "xai-k", officialCfg) as { warnings?: string[] };
+    assert.equal(bodies[0]?.store, false);
+    assert.equal(officialOut.warnings, undefined);
+    const officialWeb = (bodies[0]?.tools as Array<Record<string, unknown>>)[0];
+    assert.deepEqual(officialWeb?.filters, { allowed_domains: ["weather.gov"] });
+    assert.equal(officialWeb?.allowed_domains, undefined);
+    assert.deepEqual(officialWeb?.user_location, {
+      type: "approximate",
+      country: "US",
+      city: "Chicago",
+      region: "IL",
+      timezone: "America/Chicago",
+    });
+
+    // Custom gateway: flat allowed_domains, store omitted by default, and filter warning emitted.
+    const customOut = await adapter.call("grok_web_search", {
+      query: "docs",
+      allowedDomains: ["docs.example.com"],
+    }, "gw-k", customCfg) as { warnings?: string[] };
+    assert.equal("store" in (bodies[1] ?? {}), false);
+    const customWeb = (bodies[1]?.tools as Array<Record<string, unknown>>)[0];
+    assert.deepEqual(customWeb?.allowed_domains, ["docs.example.com"]);
+    assert.equal(customWeb?.filters, undefined);
+    assert.ok(customOut.warnings?.some((w) => /Grok gateway may treat/i.test(w)));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("VercelGatewayAdapter reads gatewayToolCalls, forwards fetchPolicy/excerpts/mixed sourcePolicy, and checks isVercelParallelFree", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-01T00:00:00Z") });
+  const baseCfg: ProviderConfig = {
+    enabled: true, auto: ["search"], keys: ["v-key"], integration: { kind: "rest", adapter: "vercel_gateway" },
+  };
+  assert.equal(isVercelParallelFree(baseCfg), true);
+  assert.equal(isVercelParallelFree({ ...baseCfg, options: { model: "openai/gpt-5-mini" } }), false);
+  assert.equal(isVercelParallelFree({ ...baseCfg, options: { fallbackModels: ["anthropic/claude-haiku-4.5"] } }), false);
+
+  const originalFetch = globalThis.fetch;
+  let sentTools: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as { tools?: Array<Record<string, unknown>> };
+    sentTools = body.tools ?? [];
+    return Response.json({
+      providerMetadata: {
+        gateway: {
+          cost: "0",
+          generationId: "gen_1",
+          gatewayToolCalls: { parallel_search: 1 },
+        },
+      },
+      content: [{
+        type: "tool-result",
+        toolName: "parallel_search",
+        result: {
+          results: [{ title: "V", url: "https://a.example/", excerpts: ["ok"] }],
+          warnings: ["upstream notice"],
+        },
+      }],
+    });
+  };
+  try {
+    const adapter = new VercelGatewayAdapter();
+    const out = await adapter.call("vercel_parallel_fast", {
+      query: "vercel gateway",
+      maxCharsPerResult: 800,
+      maxAgeSeconds: 1200,
+      timeoutSeconds: 20,
+      disableCacheFallback: true,
+      includeDomains: ["a.example"],
+      excludeDomains: ["b.example"],
+    }, "v-key", baseCfg) as { gatewayToolCalls?: unknown; warnings?: string[] };
+
+    const args = sentTools[0]?.args as Record<string, unknown>;
+    assert.deepEqual(args.excerpts, { maxCharsPerResult: 800 });
+    assert.deepEqual(args.fetchPolicy, { maxAgeSeconds: 1200, timeoutSeconds: 20, disableCacheFallback: true });
+    assert.deepEqual(args.sourcePolicy, { includeDomains: ["a.example"], excludeDomains: ["b.example"] });
+    assert.deepEqual(out.gatewayToolCalls, { parallel_search: 1 });
+    assert.deepEqual(out.warnings, ["upstream notice"]);
+
+    // Post-2027-02-01 promo expiry makes isVercelParallelFree return false even on default host model.
+    t.mock.timers.setTime(Date.parse("2027-02-01T00:00:00Z"));
+    assert.equal(isVercelParallelFree(baseCfg), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Octen covers octen_news_search, new search/news/extract params, and non-balance 403 preservation", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let reply: Record<string, unknown> = {};
+  globalThis.fetch = async (input, init) => {
+    requests.push({ url: String(input), body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+    return Response.json(reply);
+  };
+  const cfg: ProviderConfig = {
+    enabled: true, auto: [], keys: ["o-key"], integration: { kind: "rest", adapter: "octen" },
+  };
+  try {
+    const adapter = new OctenAdapter();
+
+    // 1. octen_news_search -> /news-search, time_basis="published", subjects & fullContent.
+    reply = {
+      code: 0,
+      data: {
+        results: [{ title: "News 1", url: "https://news.example/1", full_content: "Article body", time_published: "2026-10-20T00:00:00Z" }],
+        subjects: [{ title: "Cluster A", summary: "Grouped news" }],
+      },
+    };
+    const newsOut = await adapter.call("octen_news_search", {
+      query: "ai chips",
+      freshness: "day",
+      fullContent: true,
+      fullContentMaxTokens: 2000,
+      highlightMaxTokens: 500,
+      subjects: true,
+      subjectsCount: 3,
+      subjectsMaxSubNews: 5,
+    }, "o-key", cfg) as { items: unknown[]; subjects?: unknown[] };
+    assert.equal(requests[0]?.url, "https://api.octen.ai/news-search");
+    assert.deepEqual(requests[0]?.body, {
+      query: "ai chips",
+      count: 6,
+      time_range: "day",
+      time_basis: "published",
+      highlight: { enable: true, max_tokens: 500 },
+      full_content: { enable: true, max_tokens: 2000 },
+      subjects: { enable: true, count: 3, max_sub_news: 5 },
+    });
+    assert.equal(newsOut.items.length, 1);
+    assert.deepEqual(newsOut.subjects, [{ title: "Cluster A", summary: "Grouped news" }]);
+
+    // 2. octen_search new filters + count clamp to 100.
+    reply = { code: 0, data: { results: [] } };
+    await adapter.call("octen_search", {
+      query: "rust",
+      limit: 150,
+      resultType: "dynamic",
+      includeText: ["tokio"],
+      excludeText: ["deprecated"],
+      timeBasis: "crawled",
+      startTime: "2026-10-01T00:00:00Z",
+      endTime: "2026-10-15T00:00:00Z",
+      format: "markdown",
+      safesearch: "strict",
+    }, "o-key", cfg);
+    assert.deepEqual(requests[1]?.body, {
+      query: "rust",
+      count: 100,
+      include_text: ["tokio"],
+      exclude_text: ["deprecated"],
+      start_time: "2026-10-01T00:00:00Z",
+      end_time: "2026-10-15T00:00:00Z",
+      time_basis: "crawled",
+      result_type: "dynamic",
+      format: "markdown",
+      safesearch: "strict",
+    });
+
+    // 3. octen_extract includeLinks & formatted links.
+    reply = {
+      code: 0,
+      data: {
+        results: [{
+          url: "https://example.com/guide",
+          status: "success",
+          title: "Guide",
+          full_content: "Body content",
+          links: [{ url: "https://example.com/ref", anchor_text: "Reference" }],
+        }],
+      },
+    };
+    const extOut = await adapter.call("octen_extract", {
+      url: "https://example.com/guide",
+      includeLinks: true,
+      includeLinksScope: "prefer_internal",
+      includeLinksMax: 25,
+    }, "o-key", cfg) as { text: string };
+    assert.deepEqual(requests[2]?.body.include_links, { scope: "prefer_internal", max_links: 25 });
+    assert.match(extOut.text, /Links:\n- Reference: https:\/\/example\.com\/ref/);
+
+    // 4. Non-balance 403 remains HTTP 403 (unlike insufficient-balance 403 -> 402).
+    reply = { code: 403, msg: "API key lacks permission for this endpoint" };
+    await assert.rejects(
+      adapter.call("octen_search", { query: "q" }, "o-key", cfg),
+      (err: unknown) => err instanceof HttpError && err.status === 403,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Jina clamps num to 20 and forwards gl, hl, and page", async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedBody: Record<string, unknown> = {};
+  globalThis.fetch = async (_input, init) => {
+    capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return Response.json({ data: [{ title: "J", url: "https://j.example/", description: "desc" }] });
+  };
+  const cfg: ProviderConfig = {
+    enabled: true, auto: [], keys: ["j-key"], integration: { kind: "rest", adapter: "jina" },
+  };
+  try {
+    await new JinaAdapter().call("jina_search", {
+      query: "jina search",
+      limit: 50,
+      gl: "GB",
+      hl: "en",
+      page: 3,
+    }, "j-key", cfg);
+    assert.deepEqual(capturedBody, { q: "jina search", num: 20, gl: "gb", hl: "en", page: 3 });
   } finally {
     globalThis.fetch = originalFetch;
   }

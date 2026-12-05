@@ -178,6 +178,21 @@ export function isKeyFaultStatus(status: number | undefined): boolean {
   return status === 401 || status === 402 || status === 403 || status === 429;
 }
 
+/** Return a standard AbortError for caller-initiated cancellation. */
+export function abortError(reason?: unknown): Error {
+  if (reason instanceof Error && reason.name === "AbortError") return reason;
+  const message = reason instanceof Error ? reason.message : typeof reason === "string" && reason.trim() ? reason.trim() : "Request aborted";
+  const error = new Error(message);
+  error.name = "AbortError";
+  return error;
+}
+
+/** True when an error represents an explicit caller abort (or the provided AbortSignal is aborted). */
+export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  return error instanceof Error && error.name === "AbortError";
+}
+
 /** The request ran out of time. Another key would wait just as long. */
 export function isTimeout(error: unknown): boolean {
   if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) return true;
@@ -187,36 +202,36 @@ export function isTimeout(error: unknown): boolean {
 }
 
 export function shouldFailoverProvider(error: unknown): boolean {
-  // Another reader may get past a block or render the page; a page that is gone stays gone.
-  if (error instanceof TargetPageError) return ![404, 410, 451].includes(error.pageStatus ?? 0);
+  // Another reader may get past a block, geo-fence (451), or render the page; a page that is gone stays gone.
+  if (error instanceof TargetPageError) return ![404, 410].includes(error.pageStatus ?? 0);
   // This provider cannot serve the request with the keys it has; the next one may.
   if (error instanceof PlanLimitError || error instanceof CapabilityGateError || isQuotaExhausted(error)) return true;
   const status = statusFromError(error);
   const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
   if (status !== undefined) {
-    if ([400, 404, 405, 409, 415, 422, 451].includes(status)) return false;
+    if ([400, 404, 405, 409, 415, 422].includes(status)) return false;
     if (status === 403) {
       if (/policy|safety|legal|robots|content block|blocked by|restricted content/i.test(text)) return false;
       return true;
     }
-    return status === 401 || status === 402 || status === 408 || status === 425 || status === 429 || status === 434 || status >= 500;
+    return status === 401 || status === 402 || status === 408 || status === 425 || status === 429 || status === 432 || status === 433 || status === 434 || status === 451 || status >= 500;
   }
   if (REQUEST_SHAPE_PATTERN.test(text)) return false;
   return /abort|timeout|timed out|fetch failed|econnreset|econnrefused|enotfound|connection reset|connection closed|rate limit|too many requests|temporar(?:y|ily) unavailable|service unavailable|overloaded|please retry|try again|no healthy key slots|crawl_not_found|crawl_failed|extract_failed|scrape_failed/i.test(text);
 }
 
 /**
- * A reader could not get the page: blocked, challenged, rate limited, or the
+ * A reader could not get the page: blocked, geo-fenced (451), challenged, rate limited, or the
  * site errored. A different reader often can, so fetch chains move on. A page
  * that does not exist (404/410) does not count.
  */
 export function isPageFailure(error: unknown): boolean {
-  if (error instanceof TargetPageError) return ![404, 410, 451].includes(error.pageStatus ?? 0);
+  if (error instanceof TargetPageError) return ![404, 410].includes(error.pageStatus ?? 0);
   if (!(error instanceof ToolResultError)) return false;
   const text = error.message;
   // Reader error codes join words with underscores (Exa CRAWL_HTTP_403), so no \b around the digits.
-  if (/status(?:\s+code)?:?\s*(?:404|410|451)(?!\d)|crawl_http_(?:404|410|451)(?!\d)|page_not_found|not found/i.test(text)) return false;
-  return /status(?:\s+code)?:?\s*(?:401|403|429|5\d\d)(?!\d)|unauthori[sz]ed|forbidden|access denied|blocked|captcha|cloudflare|timed?\s?out/i.test(text)
+  if (/status(?:\s+code)?:?\s*(?:404|410)(?!\d)|crawl_http_(?:404|410)(?!\d)|page_not_found|not found/i.test(text)) return false;
+  return /status(?:\s+code)?:?\s*(?:401|403|429|451|5\d\d)(?!\d)|crawl_http_451(?!\d)|unauthori[sz]ed|forbidden|access denied|blocked|captcha|cloudflare|unavailable for legal reasons|timed?\s?out/i.test(text)
     // Exa CRAWL_*, Firecrawl SCRAPE_* and unsupported_site, TinyFish per-URL codes.
     || /(?:crawl|scrape)_[a-z0-9_]+|unsupported[\s_]site|empty[\s_]content|login_required|target_unreachable|target_http_error/i.test(text);
 }

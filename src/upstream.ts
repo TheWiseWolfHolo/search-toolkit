@@ -3,6 +3,9 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import {
+  abortError,
+  HttpError,
+  isAbortError,
   isConnectionFailure,
   keyFaultStatusFromToolText,
   statusFromError,
@@ -22,6 +25,7 @@ import { PACKAGE_VERSION } from "./version.js";
 
 export const DEFAULT_FIRECRAWL_TOOLS = [
   "firecrawl_scrape",
+  "firecrawl_parse",
   "firecrawl_map",
   "firecrawl_search",
   "firecrawl_crawl",
@@ -31,6 +35,8 @@ export const DEFAULT_FIRECRAWL_TOOLS = [
   "firecrawl_gov_search",
   "firecrawl_credit_usage",
 ] as const;
+
+const ANYSEARCH_SCRUBBED_402 = "anysearch HTTP 402: quota or credit exhausted (response body omitted for security)";
 
 /**
  * Upstream tools hidden unless toolPolicy.allow names them. AnySearch's `score`
@@ -182,8 +188,9 @@ export class UpstreamMcpProvider {
   }
 
   private call(upstreamName: string, arguments_: Record<string, unknown>, options: CallOptions = {}): Promise<unknown> {
+    if (options.signal?.aborted) return Promise.reject(abortError(options.signal.reason));
     if (this.config.keys.length === 0 && this.config.integration.kind === "remote_mcp" && this.config.integration.auth.kind === "none") {
-      return this.callWith({ provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" }, upstreamName, arguments_, false);
+      return this.callWith({ provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" }, upstreamName, arguments_, false, options.signal);
     }
     return callWithRotation(
       this.rotation,
@@ -192,8 +199,9 @@ export class UpstreamMcpProvider {
       {
         tools: [upstreamName, `${this.name}_${sanitizeName(upstreamName)}`],
         ...(options.slot !== undefined ? { pin: options.slot } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
       },
-      (selection) => this.callWith(selection, upstreamName, arguments_, true),
+      (selection) => this.callWith(selection, upstreamName, arguments_, true, options.signal),
     );
   }
 
@@ -210,16 +218,21 @@ export class UpstreamMcpProvider {
     upstreamName: string,
     arguments_: Record<string, unknown>,
     trackRotation: boolean,
+    signal?: AbortSignal,
   ): Promise<unknown> {
+    if (signal?.aborted) throw abortError(signal.reason);
     const started = performance.now();
     const intent = inferToolIntent(upstreamName);
     try {
-      const result = await this.invoke(selection, upstreamName, arguments_);
+      const result = await this.invoke(selection, upstreamName, arguments_, signal);
       const latencyMs = Math.round(performance.now() - started);
       if (result.isError) {
         const text = textOfContent(result.content);
         const keyFault = structuredKeyFault(result.structuredContent) ?? keyFaultStatusFromToolText(text, intent);
         if (keyFault) {
+          if (this.name === "anysearch" && keyFault === 402) {
+            throw new ToolResultError(ANYSEARCH_SCRUBBED_402, [], 402);
+          }
           throw new ToolResultError(`${this.name} upstream tool error: ${text.slice(0, 500)}`, result.content as unknown[], keyFault);
         }
         // The key and transport worked; the tool rejected this particular request or target page.
@@ -229,9 +242,13 @@ export class UpstreamMcpProvider {
       if (trackRotation) this.safeRecord(selection, { ok: true, latencyMs });
       return appendRotationMetadata(result, this.name, upstreamName, selection.masked, latencyMs);
     } catch (rawError) {
+      if (isAbortError(rawError, signal)) throw rawError;
       const latencyMs = Math.round(performance.now() - started);
-      const error = normalizeFetchRpcError(rawError, intent);
+      let error = normalizeFetchRpcError(rawError, intent);
       const httpStatus = statusFromError(error);
+      if (this.name === "anysearch" && httpStatus === 402) {
+        error = new HttpError(ANYSEARCH_SCRUBBED_402, 402);
+      }
       if (trackRotation) {
         this.safeRecord(selection, {
           ok: false,
@@ -246,15 +263,22 @@ export class UpstreamMcpProvider {
   }
 
   /** One tool call; a dead transport (closed stdio child, expired session) is rebuilt once on the same key. */
-  private async invoke(selection: KeySelection, upstreamName: string, arguments_: Record<string, unknown>) {
+  private async invoke(
+    selection: KeySelection,
+    upstreamName: string,
+    arguments_: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) {
     const connectTimeout = this.connectTimeoutMs();
     const rpcTimeout = this.callTimeoutMs(upstreamName);
     for (let attempt = 0; ; attempt += 1) {
+      if (signal?.aborted) throw abortError(signal.reason);
       const pending = this.clientFor(selection);
       let entry: ClientEntry;
       try {
-        entry = await withTimeout(pending, connectTimeout, `${this.name} connect`);
+        entry = await withTimeout(pending, connectTimeout, `${this.name} connect`, signal);
       } catch (error) {
+        if (isAbortError(error, signal)) throw error;
         await this.dropClient(selection, pending);
         if (attempt > 0 || !isConnectionFailure(error)) throw error;
         continue;
@@ -264,9 +288,10 @@ export class UpstreamMcpProvider {
         return await entry.client.callTool(
           { name: upstreamName, arguments: arguments_ },
           undefined,
-          { timeout: rpcTimeout },
+          { timeout: rpcTimeout, ...(signal ? { signal } : {}) },
         );
       } catch (error) {
+        if (isAbortError(error, signal)) throw error;
         if (attempt > 0 || !isConnectionFailure(error)) throw error;
         await this.dropClient(selection, pending);
       } finally {
@@ -498,17 +523,24 @@ async function listAllTools(client: Client): Promise<Tool[]> {
   return tools;
 }
 
-async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) throw abortError(signal.reason);
   let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+        if (signal) {
+          onAbort = () => reject(abortError(signal.reason));
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
       }),
     ]);
   } finally {
     clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -570,9 +602,11 @@ export function appendRotationMetadata(
   const upstreamAnswer = typeof upstreamStructured?.answer === "string" && upstreamStructured.answer.trim()
     ? upstreamStructured.answer
     : undefined;
-  const upstreamWarnings = Array.isArray(upstreamStructured?.warnings) && upstreamStructured.warnings.length
-    ? upstreamStructured.warnings
-    : undefined;
+  const rawWarnings = [
+    ...(Array.isArray(upstreamStructured?.warnings) ? upstreamStructured.warnings : []),
+    ...(Array.isArray(upstreamStructured?.notices) ? upstreamStructured.notices : []),
+  ];
+  const upstreamWarnings = rawWarnings.length ? rawWarnings : undefined;
   const data = items
     ? {
         items,

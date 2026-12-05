@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { HttpError } from "../src/errors.js";
+import { HttpError, isAbortError } from "../src/errors.js";
 import { callWithRotation } from "../src/keys.js";
 import { keyFingerprint, penaltyFor, RotationStore } from "../src/rotation.js";
 import type { ProviderConfig } from "../src/types.js";
@@ -325,5 +325,78 @@ test("allowExhausted and preserveExhausted let $0 promo calls reuse 402-exhauste
     store.record(store.select("p401", single, true), { ok: false, latencyMs: 5, httpStatus: 401 });
     assert.throws(() => store.select("p401", single, { allowExhausted: true }), /no healthy key slots/);
   });
+});
+
+test("provider_health cooldown_until clamps 5s..6h, isolates by capability, clears on success, and billing_account CRUD persists safely", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-01T00:00:00Z") });
+  withStore((store) => {
+    // Cooldown lower clamp to 5s and capability scoping.
+    store.recordProviderOutcome("tavily_keyless", true, "search", 1_000);
+    const searchCooldown = store.providerCooldownUntil("tavily_keyless", "search");
+    assert.equal(searchCooldown, Date.now() + 5_000);
+    assert.equal(store.providerCooldownUntil("tavily_keyless", "fetch"), undefined);
+
+    // Upper clamp to 6h and preserving longer existing cooldown on shorter follow-up.
+    store.recordProviderOutcome("tavily_keyless", true, "search", 24 * 3_600_000);
+    const capped = store.providerCooldownUntil("tavily_keyless", "search");
+    assert.equal(capped, Date.now() + 6 * 3_600_000);
+    store.recordProviderOutcome("tavily_keyless", true, "search", 30_000);
+    assert.equal(store.providerCooldownUntil("tavily_keyless", "search"), capped);
+
+    // Success clears cooldown_until.
+    store.recordProviderOutcome("tavily_keyless", false, "search");
+    assert.equal(store.providerCooldownUntil("tavily_keyless", "search"), undefined);
+
+    // billing_account save & read helpers.
+    store.saveBillingAccount("exa", "main", JSON.stringify({ remaining: 42.5, unit: "usd" }), Date.now());
+    store.saveBillingAccount("parallel", "team", JSON.stringify({ remaining: 100, unit: "usd" }), Date.now());
+    assert.equal(store.readBillingAccounts().length, 2);
+    const exaRows = store.readBillingAccounts("exa");
+    assert.equal(exaRows.length, 1);
+    assert.equal(exaRows[0]?.account, "main");
+    assert.equal(exaRows[0]?.checked_at, Date.now());
+
+    // Closed store returns [] safely without throwing.
+    store.close();
+    assert.deepEqual(store.readBillingAccounts("exa"), []);
+  });
+});
+
+test("callWithRotation stops immediately on signal abort without rotating to next key", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "search-toolkit-rot-abort-"));
+  const store = new RotationStore(resolve(dir, "state.db"));
+  const cfg: ProviderConfig = {
+    enabled: true,
+    auto: ["search"],
+    keys: ["k1-123456", "k2-123456"],
+    integration: { kind: "rest", adapter: "brave" },
+  };
+  try {
+    const controller = new AbortController();
+    let attempts = 0;
+    await assert.rejects(
+      callWithRotation(store, "brave", cfg, { tools: ["brave_web_search"], signal: controller.signal }, async () => {
+        attempts += 1;
+        controller.abort("caller cancelled");
+        throw new HttpError("HTTP 429: rate limit", 429);
+      }),
+      (err: unknown) => isAbortError(err, controller.signal),
+    );
+    assert.equal(attempts, 1, "aborted signal must not rotate to second key");
+
+    // Pre-aborted signal never invokes attempt.
+    let preCalled = false;
+    await assert.rejects(
+      callWithRotation(store, "brave", cfg, { tools: ["brave_web_search"], signal: controller.signal }, async () => {
+        preCalled = true;
+        return "ok";
+      }),
+      (err: unknown) => isAbortError(err, controller.signal),
+    );
+    assert.equal(preCalled, false);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 

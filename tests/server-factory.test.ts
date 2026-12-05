@@ -293,3 +293,71 @@ test("listChanged:false disables capability and omits onToolsChanged subscriptio
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("createProtocolServer propagates MCP request cancellation extra.signal into toolkit.callTool", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-signal-"));
+  const configPath = join(directory, "providers.json");
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    providers: {
+      brave: { enabled: true, auto: ["search"], keys: ["k1"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+  const toolkit = new SearchToolkit(configPath, { cache: false });
+  await toolkit.initialize();
+
+  let capturedSignal: AbortSignal | undefined;
+  let signalAborted!: () => void;
+  const signalAbortedPromise = new Promise<void>((resolve) => { signalAborted = resolve; });
+  let callEntered!: () => void;
+  const callEnteredPromise = new Promise<void>((resolve) => { callEntered = resolve; });
+
+  const origCallTool = toolkit.callTool.bind(toolkit);
+  toolkit.callTool = async (name, args, options) => {
+    capturedSignal = options?.signal;
+    callEntered();
+    return new Promise((_resolve, reject) => {
+      if (options?.signal?.aborted) {
+        signalAborted();
+        reject(new Error("aborted"));
+        return;
+      }
+      options?.signal?.addEventListener("abort", () => {
+        signalAborted();
+        reject(new Error("aborted"));
+      }, { once: true });
+    });
+  };
+
+  const server = createProtocolServer(toolkit);
+  const client = new Client({ name: "signal-prop-test", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  try {
+    const controller = new AbortController();
+    const pending = client.callTool(
+      { name: "search_auto", arguments: { query: "cancel me" } },
+      undefined,
+      { signal: controller.signal },
+    );
+    await callEnteredPromise;
+    assert.ok(capturedSignal instanceof AbortSignal, "server-factory must pass extra.signal to toolkit.callTool");
+    assert.equal(capturedSignal.aborted, false);
+
+    controller.abort();
+    await Promise.race([
+      signalAbortedPromise,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("extra.signal did not abort")), 2_000)),
+    ]);
+    assert.equal(capturedSignal.aborted, true);
+    await assert.rejects(pending);
+  } finally {
+    toolkit.callTool = origCallTool;
+    await client.close();
+    await server.close();
+    await toolkit.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

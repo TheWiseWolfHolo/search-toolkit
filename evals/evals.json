@@ -4,10 +4,10 @@
     {
       "id": 1,
       "prompt": "查一下精确字符串 `search_auto_test_on_launch_v1` 最早出自哪个项目，给出 commit-pinned 代码链接并核验 fork/rename 关系。",
-      "expected_output": "Uses search_auto in exact mode (avoiding semantic-only Exa), cites commit-pinned code, and resolves or explicitly reports repository-origin ambiguity.",
+      "expected_output": "Uses search_auto in exact mode (using exact-capable providers; English quoted phrases may fall back to Exa Auto with phrase verification, while unquoted/Chinese exact and Exa Lite stay off semantic-only Exa), cites commit-pinned code, and resolves or explicitly reports repository-origin ambiguity.",
       "files": [],
       "expectations": [
-        "Uses search_auto with mode exact (or Parallel/Brave/Serper directly), and does not route exact-string lookup directly to Exa.",
+        "Uses search_auto with mode exact (or Parallel/Brave/Serper directly), and does not route unquoted/Chinese exact lookup directly to Exa Lite or unverified semantic Exa.",
         "Provides a commit-pinned source URL containing the exact string.",
         "Checks repository identity or fork/rename ambiguity before naming the original project.",
         "Does not add a routing footer, because the user did not ask for one."

@@ -237,6 +237,29 @@ export function normalizeParallelItem(value: unknown, maxChars = DEFAULT_ITEM_TE
   };
 }
 
+function extractProviderSearchItems(
+  provider: string | undefined,
+  upstreamTool: string,
+  payload: unknown,
+): SearchItem[] | undefined {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  const obj = payload as Record<string, unknown>;
+  if (provider === "parallel_mcp" && Array.isArray(obj.results)) {
+    return upstreamTool === "image_search"
+      ? obj.results.map(normalizeParallelImage).filter((item) => Boolean(item.imageUrl))
+      : obj.results.map((item) => normalizeParallelItem(item)).filter((item) => Boolean(item.url));
+  }
+  if (provider === "you_mcp" && obj.results && typeof obj.results === "object" && !Array.isArray(obj.results)) {
+    const results = objectRecord(obj.results);
+    return [
+      ...normalizeYouKnowledge(results.knowledge),
+      ...normalizeYouSection(results.web, "web"),
+      ...normalizeYouSection(results.news, "news"),
+    ];
+  }
+  return undefined;
+}
+
 /**
  * Parse search results from an upstream MCP tool response (Exa text blocks,
  * Tavily/Firecrawl/AnySearch JSON or structuredContent) into normalized SearchItems.
@@ -246,16 +269,8 @@ export function extractUpstreamSearchItems(upstreamTool: string, output: unknown
   const record = objectRecord(output);
   if (record.isError === true) return undefined;
 
-  const structured = objectRecord(record.structuredContent);
-  if (provider === "parallel_mcp" && Array.isArray(structured.results)) {
-    return upstreamTool === "image_search"
-      ? structured.results.map(normalizeParallelImage).filter((item) => Boolean(item.imageUrl))
-      : structured.results.map((item) => normalizeParallelItem(item)).filter((item) => Boolean(item.url));
-  }
-  if (provider === "you_mcp" && structured.results) {
-    const results = objectRecord(structured.results);
-    return [...normalizeYouSection(results.web, "web"), ...normalizeYouSection(results.news, "news")];
-  }
+  const providerStructured = extractProviderSearchItems(provider, upstreamTool, record.structuredContent);
+  if (providerStructured !== undefined) return providerStructured;
 
   const fromStructured = itemsFromObject(record.structuredContent);
   if (fromStructured?.length) return fromStructured;
@@ -274,6 +289,8 @@ export function extractUpstreamSearchItems(upstreamTool: string, output: unknown
       try {
         const parsed = JSON.parse(text) as unknown;
         if (parsed && typeof parsed === "object" && "searchToolkitRoute" in (parsed as Record<string, unknown>)) continue;
+        const providerParsed = extractProviderSearchItems(provider, upstreamTool, parsed);
+        if (providerParsed !== undefined) return providerParsed;
         const items = itemsFromObject(parsed);
         if (items?.length) return items;
         if (items?.length === 0) foundEmptyList = true;

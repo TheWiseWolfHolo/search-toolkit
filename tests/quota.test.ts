@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { clearKnownSecretsForTest, registerKnownSecrets } from "../src/provenance.js";
-import { QUOTA_ENDPOINTS, quotaFields, readAllQuotas, readQuota } from "../src/quota.js";
+import { accountQuotaStatus, QUOTA_ENDPOINTS, quotaFields, readAllQuotas, readQuota } from "../src/quota.js";
 import { RotationStore } from "../src/rotation.js";
 import type { ProviderConfig } from "../src/types.js";
 
@@ -513,6 +513,220 @@ test("post-restart SQLite quota cache restores DeepSeek CNY unit and evaluates <
   } finally {
     globalThis.fetch = original;
     store2.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("account billing (Exa & Parallel) supports prepaid, invoice, caching, transient error preservation, and corrupt SQLite resilience", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-acct-quota-"));
+  const dbPath = join(dir, "state.db");
+  const original = globalThis.fetch;
+  const envExa = "SEARCH_TOOLKIT_QTEST_EXA_ADMIN";
+  const envParPrepaid = "SEARCH_TOOLKIT_QTEST_PAR_PREPAID";
+  const envParInvoice = "SEARCH_TOOLKIT_QTEST_PAR_INVOICE";
+  const prevExa = process.env[envExa];
+  const prevPrepaid = process.env[envParPrepaid];
+  const prevInvoice = process.env[envParInvoice];
+  process.env[envExa] = "exa-admin-secret-999";
+  process.env[envParPrepaid] = "par-prepaid-secret-888";
+  process.env[envParInvoice] = "par-invoice-secret-777";
+
+  const exaCfg = mcpProvider({ billingAccounts: { team_a: `env:${envExa}` } });
+  const parallelCfg = restProvider("parallel", {
+    billingAccounts: { prepaid_acct: `env:${envParPrepaid}`, invoice_acct: `env:${envParInvoice}` },
+  });
+  const exaNoAcct = mcpProvider();
+  const braveCfg = restProvider("brave");
+
+  let mode: "ok" | "http503" | "bad_schema" = "ok";
+  let hits = 0;
+  const seenHeaders: Array<{ url: string; xApiKey: string | null; auth: string | null }> = [];
+  globalThis.fetch = async (input, init) => {
+    hits += 1;
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    seenHeaders.push({ url, xApiKey: headers.get("x-api-key"), auth: headers.get("authorization") });
+    if (mode === "http503") {
+      return new Response("upstream error with exa-admin-secret-999", { status: 503 });
+    }
+    if (mode === "bad_schema") {
+      return Response.json({ unexpected: true });
+    }
+    if (url.includes("admin-api.exa.ai/team-management/credits")) {
+      return Response.json({ credits_usd: 42.5 });
+    }
+    if (url.includes("api.parallel.ai/account/service/v1/balance")) {
+      if (headers.get("authorization") === "Bearer par-invoice-secret-777") {
+        return Response.json({ will_invoice: true });
+      }
+      return Response.json({ will_invoice: false, credit_balance_cents: 150 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const store1 = new RotationStore(dbPath);
+  try {
+    // Missing billingAccounts errors in readQuota and readAllQuotas, plus unsupported provider lists exa & parallel.
+    await assert.rejects(readQuota("exa", exaNoAcct, store1), /requires a separate billingAccounts credential/);
+    await assert.rejects(readQuota("brave", braveCfg, store1), /supported:.*exa.*parallel/);
+    const missingRows = await readAllQuotas({ exa: exaNoAcct, brave: braveCfg }, store1, { providers: ["exa", "brave"] });
+    assert.equal(missingRows[0]?.slot, null);
+    assert.equal(missingRows[0]?.ok, false);
+    assert.match(missingRows[0]?.error ?? "", /no separate billingAccounts credential configured/);
+    assert.match(missingRows[1]?.error ?? "", /supported:.*exa.*parallel/);
+
+    // Live readAllQuotas picks up configured billingAccounts automatically.
+    const live = await readAllQuotas({ exa: exaCfg, parallel: parallelCfg }, store1);
+    assert.equal(live.length, 3);
+    const exaRow = live.find((row) => row.provider === "exa")!;
+    assert.equal(exaRow.ok, true);
+    assert.equal(exaRow.slot, null);
+    assert.equal(exaRow.account, "team_a");
+    assert.equal(exaRow.billingMode, "prepaid");
+    assert.equal(exaRow.remaining, 42.5);
+    assert.equal(exaRow.unit, "USD");
+    assert.equal(exaRow.lowBalance, false);
+
+    const parPrepaid = live.find((row) => row.account === "prepaid_acct")!;
+    assert.equal(parPrepaid.ok, true);
+    assert.equal(parPrepaid.billingMode, "prepaid");
+    assert.equal(parPrepaid.remaining, 150);
+    assert.equal(parPrepaid.unit, "cents");
+    assert.equal(parPrepaid.displayRemaining, 1.5);
+    assert.equal(parPrepaid.displayUnit, "USD");
+    assert.equal(parPrepaid.lowBalance, true); // 150 cents < 200 cents ($2)
+
+    const parInvoice = live.find((row) => row.account === "invoice_acct")!;
+    assert.equal(parInvoice.ok, true);
+    assert.equal(parInvoice.billingMode, "invoice");
+    assert.equal(parInvoice.remaining, undefined);
+    assert.equal(parInvoice.lowBalance, undefined);
+
+    assert.ok(seenHeaders.some((h) => h.xApiKey === "exa-admin-secret-999"));
+    assert.ok(seenHeaders.some((h) => h.auth === "Bearer par-prepaid-secret-888"));
+    assert.ok(seenHeaders.some((h) => h.auth === "Bearer par-invoice-secret-777"));
+
+    // maxAgeMs serves from in-memory cache without hitting network.
+    const hitsBeforeCache = hits;
+    const cachedMem = await readAllQuotas({ exa: exaCfg }, store1, { providers: ["exa"], maxAgeMs: 60_000 });
+    assert.equal(hits, hitsBeforeCache);
+    assert.equal(cachedMem[0]?.cached, true);
+    assert.equal(cachedMem[0]?.remaining, 42.5);
+
+    // force: true bypasses cache; transient HTTP 503 returns ok:false (redacting secret) while preserving last known good DB reading.
+    mode = "http503";
+    const failedLive = await readQuota("exa", exaCfg, store1, { force: true, maxAgeMs: 60_000 });
+    assert.equal(failedLive[0]?.ok, false);
+    assert.match(failedLive[0]?.error ?? "", /HTTP 503/);
+    assert.doesNotMatch(failedLive[0]?.error ?? "", /exa-admin-secret-999/);
+    const preserved = accountQuotaStatus("exa", exaCfg, store1);
+    assert.equal(preserved.length, 1);
+    assert.equal(preserved[0]?.ok, true);
+    assert.equal(preserved[0]?.remaining, 42.5);
+
+    // Schema drift returns clean error on an uncached account.
+    mode = "bad_schema";
+    const freshExa = mcpProvider({ billingAccounts: { team_b: `env:${envExa}` } });
+    const badSchema = await readQuota("exa", freshExa, store1);
+    assert.equal(badSchema[0]?.ok, false);
+    assert.match(badSchema[0]?.error ?? "", /unexpected account balance response schema/);
+  } finally {
+    store1.close();
+  }
+
+  // Fresh RotationStore simulates restart: SQLite billing_account serves cached maxAgeMs read,
+  // and corrupt JSON rows in billing_account never crash accountQuotaStatus.
+  const store2 = new RotationStore(dbPath);
+  try {
+    store2.database().prepare(
+      "INSERT OR REPLACE INTO billing_account(provider, account, reading, checked_at) VALUES (?, ?, ?, ?)",
+    ).run("exa", "corrupt_acct", "{not valid json", Date.now());
+    store2.database().prepare(
+      "INSERT OR REPLACE INTO billing_account(provider, account, reading, checked_at) VALUES (?, ?, ?, ?)",
+    ).run("exa", "stale_removed", JSON.stringify({ provider: "exa", slot: null, account: "stale_removed", masked: "<account>", ok: true }), Date.now());
+
+    const withCorruptCfg = mcpProvider({
+      billingAccounts: { team_a: `env:${envExa}`, corrupt_acct: `env:${envExa}` },
+    });
+    const statusRows = accountQuotaStatus("exa", withCorruptCfg, store2);
+    assert.equal(statusRows.length, 1, "corrupt JSON and unconfigured accounts are skipped safely");
+    assert.equal(statusRows[0]?.account, "team_a");
+    assert.equal(statusRows[0]?.remaining, 42.5);
+
+    globalThis.fetch = async () => {
+      throw new Error("should have served from SQLite billing_account cache");
+    };
+    const cachedDb = await readAllQuotas({ exa: exaCfg }, store2, { providers: ["exa"], maxAgeMs: 60_000 });
+    assert.equal(cachedDb[0]?.ok, true);
+    assert.equal(cachedDb[0]?.cached, true);
+    assert.equal(cachedDb[0]?.remaining, 42.5);
+  } finally {
+    globalThis.fetch = original;
+    store2.close();
+    clearKnownSecretsForTest();
+    if (prevExa === undefined) delete process.env[envExa];
+    else process.env[envExa] = prevExa;
+    if (prevPrepaid === undefined) delete process.env[envParPrepaid];
+    else process.env[envParPrepaid] = prevPrepaid;
+    if (prevInvoice === undefined) delete process.env[envParInvoice];
+    else process.env[envParInvoice] = prevInvoice;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Vercel AI Gateway parses token_pass fields and combined lowBalance; You.com preserves exhausted status on positive account balance", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-vg-you-quota-"));
+  const store = new RotationStore(join(dir, "state.db"));
+  const original = globalThis.fetch;
+  let vercelPayload: unknown = {};
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("ai-gateway.vercel.sh/v1/credits")) {
+      return Response.json(vercelPayload);
+    }
+    if (url.includes("api.you.com/v1/billing/account_balance")) {
+      return Response.json({ data: { attributes: { balance: 2500 } } });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  try {
+    // Low cash balance ($0.50) + healthy token_pass ($3.00) -> NOT lowBalance, captures billingPeriodEnd & extraFields.
+    vercelPayload = {
+      balance: "0.50",
+      total_used: "4.50",
+      token_pass: { remaining: 3.0, resets_at: "2026-12-31T00:00:00Z" },
+    };
+    const vgHealthy = (await readQuota("vercel_gateway", restProvider("vercel_gateway"), store))[0]!;
+    assert.equal(vgHealthy.ok, true);
+    assert.equal(vgHealthy.remaining, 0.5);
+    assert.equal(vgHealthy.lowBalance, false);
+    assert.equal(vgHealthy.billingPeriodEnd, "2026-12-31T00:00:00Z");
+    assert.equal(vgHealthy.quota?.["token_pass.remaining"], 3);
+    assert.equal(vgHealthy.quota?.["token_pass.resets_at"], "2026-12-31T00:00:00Z");
+
+    // Combined cash ($0.50) + token_pass ($1.00) < $2 -> lowBalance: true.
+    vercelPayload = {
+      balance: "0.50",
+      token_pass: { remaining: 1.0, resets_at: "2026-12-31T00:00:00Z" },
+    };
+    const vgLow = (await readQuota("vercel_gateway", restProvider("vercel_gateway"), store))[0]!;
+    assert.equal(vgLow.ok, true);
+    assert.equal(vgLow.lowBalance, true);
+
+    // You.com preserveStatusOnPositive: key exhausted by per-key spend cap stays exhausted even when account balance > 0.
+    const youCfg = restProvider("you", { keys: ["you-key-spend-cap-1234"] });
+    const youSel = store.select("you", youCfg.keys, true);
+    store.record(youSel, { ok: false, latencyMs: 10, httpStatus: 402, exhausted: true });
+    assert.equal(store.status("you", youCfg.keys).keys[0]?.status.status, "exhausted");
+
+    const youQuota = (await readQuota("you", youCfg, store))[0]!;
+    assert.equal(youQuota.ok, true);
+    assert.equal(youQuota.displayRemaining, 25);
+    assert.equal(youQuota.displayUnit, "USD");
+    assert.equal(store.status("you", youCfg.keys).keys[0]?.status.status, "exhausted");
+  } finally {
+    globalThis.fetch = original;
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

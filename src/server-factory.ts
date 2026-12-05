@@ -111,7 +111,7 @@ export function createProtocolServer(toolkit: SearchToolkit, options: CreateProt
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: visibleTools() }));
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     options.onCallStart?.();
     try {
       const tool = visibleTools().find((candidate) => candidate.name === request.params.name);
@@ -140,6 +140,7 @@ export function createProtocolServer(toolkit: SearchToolkit, options: CreateProt
           profile: activeProfile,
           ...(options.allowTool ? { allowTool: options.allowTool } : {}),
           ...(options.isOwner !== undefined ? { isOwner: options.isOwner } : {}),
+          ...(extra?.signal ? { signal: extra.signal } : {}),
         }),
       ) as never;
     } catch (error) {

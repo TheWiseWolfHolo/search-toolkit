@@ -1,5 +1,5 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { HttpError, keyFaultStatusFromToolText, TargetPageError } from "../../errors.js";
+import { HttpError, InvalidRequestError, keyFaultStatusFromToolText, TargetPageError } from "../../errors.js";
 import { redact } from "../../provenance.js";
 import type { ProviderConfig } from "../../types.js";
 import {
@@ -13,37 +13,104 @@ import {
 // Querit's filters.timeRange.date takes d1/w1/m1/y1; the toolkit's freshness words map onto them.
 const QUERIT_TIME: Record<string, string> = { day: "d1", week: "w1", month: "m1", year: "y1" };
 const NEED_CONTENT_MAX_CHARS = 32_000;
+const CONTENTS_FORMATS = new Set(["markdown", "text", "html"]);
+const RESOURCE_TAGS = new Set(["github", "qa"]);
+const RANK_PREFERENCES = new Set(["relevance", "freshness"]);
+
+export interface QueritCost {
+  currency: string;
+  total: number;
+}
 
 const CONTENTS_TOOL: Tool = {
   name: "querit_contents",
   title: "Querit Contents",
-  description: "Extract clean page content from 1-10 known URLs through Querit's /v1/contents API.",
+  description: "Extract clean page content from 1-10 known URLs through Querit's /v1/contents API (supports markdown/text/html, metadata, crawlTimeout, and query highlights).",
   inputSchema: {
     type: "object",
     properties: {
       url: { type: "string", minLength: 1, description: "Single public http(s) URL" },
       urls: { type: "array", minItems: 1, maxItems: 10, items: { type: "string", minLength: 1 } },
+      format: { type: "string", enum: ["markdown", "text", "html"], default: "markdown", description: "Output format (default markdown)" },
+      crawlTimeout: { type: "integer", minimum: 1, maximum: 60, default: 10, description: "Per-page crawl timeout in seconds (1-60, default 10)" },
+      extrasMeta: { type: "boolean", default: true, description: "Return page title, publishTime, siteName, and siteIcon under extrasMeta" },
+      contentMaxChars: { type: "integer", minimum: 1, maximum: 1_000_000, description: "Max Unicode characters of content returned per URL" },
+      highlights: { type: "boolean", description: "Request query-relevant fragments from each page" },
+      highlightsQuery: { type: "string", minLength: 1, description: "Guiding query for highlight extraction (implies highlights)" },
+      highlightsMaxCharacters: { type: "integer", minimum: 100, maximum: 8_000, description: "Max highlight characters per URL (100-8000; implies highlights)" },
     },
     additionalProperties: false,
   },
   annotations: READ_ONLY_OPEN,
 };
 
+function parseQueritCost(raw: unknown): QueritCost | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const currency = stringValue(rec.currency);
+  const total = typeof rec.total === "number" && Number.isFinite(rec.total) ? rec.total : undefined;
+  if (!currency || total === undefined) return undefined;
+  return { currency, total };
+}
+
+function buildHighlightsArg(args: Record<string, unknown>, objectOnly: boolean): boolean | Record<string, unknown> | undefined {
+  if (args.highlights && typeof args.highlights === "object" && !Array.isArray(args.highlights)) {
+    const raw = args.highlights as Record<string, unknown>;
+    const obj: Record<string, unknown> = {};
+    const q = stringValue(raw.query)?.trim();
+    if (q) obj.query = q;
+    if (typeof raw.maxCharacters === "number" && Number.isFinite(raw.maxCharacters)) {
+      obj.maxCharacters = Math.min(8_000, Math.max(100, Math.round(raw.maxCharacters)));
+    }
+    return Object.keys(obj).length ? obj : (objectOnly ? {} : true);
+  }
+  const hQuery = stringArg(args, "highlightsQuery").trim();
+  const hMax = typeof args.highlightsMaxCharacters === "number" && Number.isFinite(args.highlightsMaxCharacters)
+    ? Math.min(8_000, Math.max(100, Math.round(args.highlightsMaxCharacters)))
+    : undefined;
+  if (hQuery || hMax !== undefined) {
+    return {
+      ...(hQuery ? { query: hQuery } : {}),
+      ...(hMax !== undefined ? { maxCharacters: hMax } : {}),
+    };
+  }
+  if (args.highlights === true) return objectOnly ? {} : true;
+  return undefined;
+}
+
+function joinStringList(value: unknown, separator: string): string {
+  if (!Array.isArray(value) || !value.length) return "";
+  return value
+    .map((entry) => typeof entry === "string"
+      ? entry
+      : stringValue(objectRecord(entry).text) ?? stringValue(objectRecord(entry).content) ?? "")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join(separator);
+}
+
 export class QueritAdapter implements RestAdapter {
   tools(): Tool[] {
     return [searchTool(
       "querit_search",
       "Querit Search",
-      "Search with Querit's filtered web search API. Supports vertical presets (code, finance) and optional full-page chunks.",
+      "Search with Querit's filtered web search API. Supports vertical presets (code, finance), highlights, ranking preference, and optional body text.",
       {
         sitesInclude: { type: "array", items: { type: "string" } },
         sitesExclude: { type: "array", items: { type: "string" } },
-        countries: { type: "array", items: { type: "string" } },
-        languages: { type: "array", items: { type: "string" } },
+        countries: { type: "array", items: { type: "string" }, description: "Lowercase full English country names (e.g. [\"united states\", \"japan\"])" },
+        languages: { type: "array", items: { type: "string" }, description: "Lowercase full English language names (e.g. [\"english\", \"japanese\"])" },
         timeRange: { type: "string", description: "day, week, month, year (or d1, w1, m1, y1, or a YYYY-MM-DDtoYYYY-MM-DD range)" },
-        vertical: { type: "string", enum: ["code", "finance"], description: "Optional vertical search index" },
-        needContent: { type: "boolean", default: false, description: "Return extracted content chunks for each result" },
-        chunksPerDoc: { type: "integer", minimum: 1, maximum: 10, description: "Number of content chunks per result when needContent=true" },
+        vertical: { type: "string", enum: ["code", "finance"], description: "Optional vertical search index (sent under filters.vertical)" },
+        resourceTags: { type: "array", items: { type: "string", enum: ["github", "qa"] }, description: "Sub-tags for vertical=\"code\" (allowed: github, qa)" },
+        rankPreference: { type: "string", enum: ["relevance", "freshness"], description: "Ranking boost (not supported with vertical=\"code\")" },
+        needContent: { type: "boolean", default: false, description: "Return extracted body text in each result's sentence array" },
+        contentMaxChars: { type: "integer", minimum: 1, maximum: 1_000_000, description: "Max Unicode characters of body text per result when needContent=true" },
+        highlights: { type: "boolean", description: "Request query-relevant fragments from result body text" },
+        highlightsQuery: { type: "string", minLength: 1, description: "Guiding keyword for highlights (implies highlights)" },
+        highlightsMaxCharacters: { type: "integer", minimum: 100, maximum: 8_000, description: "Max characters per highlight fragment (100-8000; implies highlights)" },
+        needMarkdown: { type: "boolean", default: false, description: "Enterprise only: request snippet_markdown and content_markdown when available" },
+        chunksPerDoc: { type: "integer", minimum: 1, maximum: 10, description: "Deprecated: migrate to highlights. Summary chunks per document (free/PAYG max 1, Enterprise max 3)" },
       },
     ), CONTENTS_TOOL];
   }
@@ -62,47 +129,80 @@ export class QueritAdapter implements RestAdapter {
     const include = cleanHosts(arrayArg(args, "sitesInclude"));
     const exclude = cleanHosts(arrayArg(args, "sitesExclude"));
     if (include.length || exclude.length) filters.sites = { ...(include.length ? { include } : {}), ...(exclude.length ? { exclude } : {}) };
-    const countries = arrayArg(args, "countries");
-    const languages = arrayArg(args, "languages");
+    const countries = arrayArg(args, "countries").map((c) => c.trim().toLowerCase()).filter(Boolean);
+    const languages = arrayArg(args, "languages").map((l) => l.trim().toLowerCase()).filter(Boolean);
     if (countries.length) filters.geo = { countries: { include: countries } };
     if (languages.length) filters.languages = { include: languages };
     const timeRange = stringArg(args, "timeRange").trim();
     if (timeRange) filters.timeRange = { date: QUERIT_TIME[timeRange.toLowerCase()] ?? timeRange };
+    const vertical = stringArg(args, "vertical").trim().toLowerCase();
+    if (vertical) filters.vertical = vertical;
+    const resourceTags = arrayArg(args, "resourceTags")
+      .map((tag) => tag.trim().toLowerCase())
+      .filter((tag) => RESOURCE_TAGS.has(tag));
+    if (resourceTags.length) {
+      if (vertical !== "code") {
+        throw new InvalidRequestError("querit_search resourceTags requires vertical=\"code\"");
+      }
+      filters.resourceTags = { include: resourceTags };
+    }
     if (Object.keys(filters).length) body.filters = filters;
-    const vertical = stringArg(args, "vertical");
-    if (vertical) body.vertical = vertical;
+
+    const rankPreference = stringArg(args, "rankPreference").trim().toLowerCase();
+    if (rankPreference) {
+      if (!RANK_PREFERENCES.has(rankPreference)) {
+        throw new InvalidRequestError(`querit_search rankPreference must be "relevance" or "freshness"`);
+      }
+      if (vertical === "code") {
+        throw new InvalidRequestError("querit_search does not support rankPreference with vertical=\"code\"");
+      }
+      body.rank = { preference: rankPreference };
+    }
+
     const needContent = args.needContent === true;
-    if (needContent) body.need_content = true;
-    if (typeof args.chunksPerDoc === "number" && Number.isFinite(args.chunksPerDoc)) body.chunks_per_doc = Math.round(args.chunksPerDoc);
+    if (needContent) body.needContent = true;
+    if (typeof args.contentMaxChars === "number" && Number.isFinite(args.contentMaxChars)) {
+      body.contentMaxChars = Math.min(1_000_000, Math.max(1, Math.round(args.contentMaxChars)));
+    }
+    if (args.needMarkdown === true) body.needMarkdown = true;
+    const highlights = buildHighlightsArg(args, false);
+    if (highlights !== undefined) body.highlights = highlights;
+    if (typeof args.chunksPerDoc === "number" && Number.isFinite(args.chunksPerDoc)) {
+      body.chunksPerDoc = Math.round(args.chunksPerDoc);
+    }
+
     const data = checkedQuerit(await requestJson(endpointOf(config, "https://api.querit.ai", "/v1/search"), {
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }, {
-      timeoutMs: timeoutOf(config, needContent ? 30_000 : 15_000),
+      timeoutMs: timeoutOf(config, needContent || highlights !== undefined ? 30_000 : 15_000),
       ...(context?.signal ? { signal: context.signal } : {}),
     }));
     const results = (data.results as Record<string, unknown> | undefined)?.result;
-    const maxChars = needContent ? NEED_CONTENT_MAX_CHARS : DEFAULT_ITEM_TEXT_CHARS;
+    const maxChars = needContent || highlights !== undefined ? NEED_CONTENT_MAX_CHARS : DEFAULT_ITEM_TEXT_CHARS;
+    const cost = parseQueritCost(data.cost);
     return {
       items: Array.isArray(results)
         ? results.slice(0, limit).map((row) => {
             const rec = objectRecord(row);
-            if (Array.isArray(rec.chunks) && rec.chunks.length) {
-              const chunkText = rec.chunks
-                .map((chunk) => typeof chunk === "string"
-                  ? chunk
-                  : stringValue(objectRecord(chunk).text) ?? stringValue(objectRecord(chunk).content) ?? "")
-                .map((part) => part.trim())
-                .filter(Boolean)
-                .join("\n\n");
-              if (chunkText) {
-                return normalizeItem({ ...rec, text: chunkText }, { dateKeys: ["page_time", "page_age", "published", "date"], maxChars });
-              }
+            const contentMarkdown = stringValue(rec.content_markdown)?.trim() ?? "";
+            const sentenceText = joinStringList(rec.sentence, " ");
+            const highlightsText = joinStringList(rec.highlights, "\n\n");
+            const snippetMarkdown = joinStringList(rec.snippet_markdown, "\n\n");
+            const chunkText = joinStringList(rec.chunks, "\n\n");
+            const preferredText = needContent
+              ? (contentMarkdown || sentenceText || chunkText || highlightsText || snippetMarkdown)
+              : highlights !== undefined
+                ? (highlightsText || snippetMarkdown || chunkText || contentMarkdown || sentenceText)
+                : (snippetMarkdown || chunkText || highlightsText);
+            if (preferredText) {
+              return normalizeItem({ ...rec, text: preferredText }, { dateKeys: ["page_time", "page_age", "published", "date"], maxChars });
             }
             return normalizeItem(row, { dateKeys: ["page_time", "page_age", "published", "date"], maxChars });
           })
         : [],
+      ...(cost ? { cost } : {}),
     };
   }
 
@@ -113,29 +213,60 @@ export class QueritAdapter implements RestAdapter {
     context?: RestAdapterContext,
   ): Promise<unknown> {
     const urls = collectValidatedUrls(args, "querit_contents", 10);
+    const rawFormat = stringArg(args, "format").trim().toLowerCase();
+    const format = CONTENTS_FORMATS.has(rawFormat) ? rawFormat : "markdown";
+    const crawlTimeout = typeof args.crawlTimeout === "number" && Number.isFinite(args.crawlTimeout)
+      ? Math.min(60, Math.max(1, Math.round(args.crawlTimeout)))
+      : undefined;
+    const extrasMeta = args.extrasMeta !== false;
+    const body: Record<string, unknown> = {
+      urls,
+      format,
+      extrasMeta,
+      ...(crawlTimeout !== undefined ? { crawlTimeout } : {}),
+      ...(typeof args.contentMaxChars === "number" && Number.isFinite(args.contentMaxChars)
+        ? { contentMaxChars: Math.min(1_000_000, Math.max(1, Math.round(args.contentMaxChars))) }
+        : {}),
+    };
+    const highlights = buildHighlightsArg(args, true);
+    if (highlights !== undefined) body.highlights = highlights;
+
+    const defaultTimeoutMs = Math.max(30_000, ((crawlTimeout ?? 10) + 15) * 1_000);
     const data = checkedQuerit(await requestJson(endpointOf(config, "https://api.querit.ai", "/v1/contents"), {
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ urls }),
+      body: JSON.stringify(body),
     }, {
-      timeoutMs: timeoutOf(config, 30_000),
+      timeoutMs: timeoutOf(config, defaultTimeoutMs),
       ...(context?.signal ? { signal: context.signal } : {}),
     }));
     const rawResults = (data.results as Record<string, unknown> | undefined)?.result ?? data.results ?? data.data;
     const pages = Array.isArray(rawResults) ? rawResults.map(objectRecord) : [];
     const formatted = pages.map((page) => {
-      const title = stringValue(page.title);
-      const url = stringValue(page.url);
-      const body = stringValue(page.markdown) ?? stringValue(page.content) ?? stringValue(page.text) ?? "";
-      if (!body.trim()) return "";
+      const meta = objectRecord(page.extrasMeta);
+      const title = stringValue(meta.title) ?? stringValue(page.title);
+      const url = stringValue(page.url) ?? stringValue(meta.url);
+      const date = stringValue(meta.publishTime) ?? stringValue(page.publishTime);
+      const content = stringValue(page.content) ?? stringValue(page.markdown) ?? stringValue(page.text) ?? "";
+      const highlightBody = joinStringList(page.highlights, "\n\n");
+      const pageBody = content.trim() ? content : highlightBody;
+      if (!pageBody.trim()) return "";
       return formatExtractedPage({
         ...(title ? { title } : {}),
         ...(url ? { url } : {}),
-        body,
+        ...(date ? { date } : {}),
+        body: pageBody,
       });
     }).filter(Boolean);
     if (!formatted.length) throw new TargetPageError("Querit returned no content for the page");
-    return { text: formatted.join("\n\n---\n\n"), pages };
+    const statuses = Array.isArray(data.statuses) ? data.statuses : undefined;
+    const cost = parseQueritCost(data.cost);
+    return {
+      text: formatted.join("\n\n---\n\n"),
+      pages,
+      ...(statuses ? { statuses } : {}),
+      ...(cost ? { cost } : {}),
+    };
   }
 }
 

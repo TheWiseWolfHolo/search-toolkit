@@ -241,15 +241,33 @@ function accountEndpointFor(name: string, config: ProviderConfig): QuotaEndpoint
   return undefined;
 }
 
+function supportedQuotaProviders(): string {
+  return [...Object.keys(QUOTA_ENDPOINTS), ...Object.keys(ACCOUNT_QUOTA_ENDPOINTS)].join(", ");
+}
+
+function parseAccountRow(raw: string): QuotaRow | undefined {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (isRecord(parsed) && typeof parsed.provider === "string" && typeof parsed.ok === "boolean") {
+      return parsed as unknown as QuotaRow;
+    }
+  } catch {
+    // Corrupt persisted row must never crash status or quota reads.
+  }
+  return undefined;
+}
+
 export function accountQuotaStatus(provider: string, config: ProviderConfig, rotation: RotationStore): QuotaRow[] {
   const accounts = config.billingAccounts;
   if (!accounts) return [];
-  const rows = rotation.database().prepare(
-    "SELECT account, reading FROM billing_account WHERE provider = ?",
-  ).all(provider) as Array<{ account: string; reading: string }>;
-  return rows
-    .filter(({ account }) => Object.hasOwn(accounts, account))
-    .map(({ reading }) => JSON.parse(reading) as QuotaRow);
+  const rows = rotation.readBillingAccounts(provider);
+  const result: QuotaRow[] = [];
+  for (const { account, reading } of rows) {
+    if (!Object.hasOwn(accounts, account)) continue;
+    const parsed = parseAccountRow(reading);
+    if (parsed) result.push(parsed);
+  }
+  return result;
 }
 
 async function readAccountQuotas(
@@ -259,10 +277,42 @@ async function readAccountQuotas(
   rotation: RotationStore | undefined,
   options: ReadQuotaOptions,
 ): Promise<QuotaRow[]> {
+  const force = options.force ?? (options.maxAgeMs === undefined);
+  const effectiveCooldownMs = force ? 0 : (options.maxAgeMs ?? 0);
+  const memCache = rotation ? memCacheFor(rotation) : undefined;
+  const persistedByAccount = new Map<string, { row: QuotaRow; checkedAt: number }>();
+  if (rotation) {
+    for (const entry of rotation.readBillingAccounts(name)) {
+      const parsed = parseAccountRow(entry.reading);
+      if (parsed) {
+        persistedByAccount.set(entry.account, {
+          row: parsed,
+          checkedAt: typeof parsed.checkedAt === "number" ? parsed.checkedAt : entry.checked_at,
+        });
+      }
+    }
+  }
+
   const rows: QuotaRow[] = [];
   for (const [account, reference] of Object.entries(config.billingAccounts ?? {})) {
     const base = { provider: name, slot: null, account, masked: "<account>" };
+    const cacheKey = `${name}:account:${account}`;
+    const existing = persistedByAccount.get(account);
+    if (effectiveCooldownMs > 0 && rotation) {
+      const now = Date.now();
+      const memEntry = memCache?.get(cacheKey);
+      if (memEntry && memEntry.row.ok && now - memEntry.checkedAt < effectiveCooldownMs) {
+        rows.push({ ...memEntry.row, ...base, cached: true });
+        continue;
+      }
+      if (existing && existing.row.ok && now - existing.checkedAt < effectiveCooldownMs) {
+        rows.push({ ...existing.row, ...base, cached: true });
+        continue;
+      }
+    }
+
     let row: QuotaRow;
+    const checkedAt = Date.now();
     try {
       const key = loadBillingCredential(config, account, reference);
       registerKnownSecrets([key]);
@@ -279,21 +329,23 @@ async function readAccountQuotas(
       const invoice = endpoint === ACCOUNT_QUOTA_ENDPOINTS.parallel && valueAt(data, "will_invoice") === true;
       if (remaining === undefined && !invoice) throw new Error("unexpected account balance response schema");
       row = {
-        ...base, ok: true, checkedAt: Date.now(), billingMode: invoice ? "invoice" : "prepaid",
+        ...base, ok: true, checkedAt, billingMode: invoice ? "invoice" : "prepaid",
         ...(remaining !== undefined ? {
           remaining, unit: endpoint.unit,
-          lowBalance: computeLowBalance(remaining, endpoint.unit, undefined, display?.remaining, display?.unit),
+          lowBalance: isLowBalance(remaining, endpoint.unit, undefined, display?.remaining, display?.unit),
         } : {}),
         ...(display ? { displayRemaining: display.remaining, displayUnit: display.unit } : {}),
         quota: quotaFields(data),
       };
+      rotation?.saveBillingAccount(name, account, JSON.stringify(row), checkedAt);
+      memCache?.set(cacheKey, { checkedAt, row });
     } catch (error) {
-      row = { ...base, ok: false, checkedAt: Date.now(), error: formatQuotaError(error) };
+      row = { ...base, ok: false, checkedAt, error: formatQuotaError(error) };
+      // Preserve the last known good balance in SQLite when a live refresh fails transiently.
+      if (!existing?.row.ok) {
+        rotation?.saveBillingAccount(name, account, JSON.stringify(row), checkedAt);
+      }
     }
-    rotation?.database().prepare(`
-      INSERT INTO billing_account(provider, account, reading) VALUES (?, ?, ?)
-      ON CONFLICT(provider, account) DO UPDATE SET reading = excluded.reading
-    `).run(name, account, JSON.stringify(row));
     rows.push(row);
   }
   return rows;
@@ -375,6 +427,21 @@ export const QUOTA_ENDPOINTS: Record<string, QuotaEndpoint> = {
       "ai-gateway-auth-method": config?.options?.authMethod === "oidc" ? "oidc" : "api-key",
     }),
     remaining: (data) => numberAt(data, "balance"),
+    billingPeriodEnd: (data) => stringAt(data, "token_pass.resets_at"),
+    extraFields: (data) => {
+      const passRemaining = numberAt(data, "token_pass.remaining");
+      const passResetsAt = stringAt(data, "token_pass.resets_at");
+      if (passRemaining === undefined && !passResetsAt) return undefined;
+      return {
+        ...(passRemaining !== undefined ? { "token_pass.remaining": passRemaining } : {}),
+        ...(passResetsAt ? { "token_pass.resets_at": passResetsAt } : {}),
+      };
+    },
+    isLowBalance: (data, remaining) => {
+      const passRemaining = numberAt(data, "token_pass.remaining") ?? 0;
+      const total = remaining + passRemaining;
+      return total <= 0 || total < 2;
+    },
     // A $0 credit balance still allows $0 promo tools such as vercel_parallel_fast.
     exhaustOnZero: false,
   },
@@ -432,12 +499,12 @@ function quotaUrl(endpoint: QuotaEndpoint, config: ProviderConfig): string {
   return endpoint.url;
 }
 
-function computeLowBalance(
+export function isLowBalance(
   remaining: number,
-  unit: QuotaUnit | undefined,
-  planLimit: number | undefined,
-  displayRemaining: number | undefined,
-  displayUnit: string | undefined,
+  unit: string | undefined,
+  planLimit?: number,
+  displayRemaining?: number,
+  displayUnit?: string,
 ): boolean {
   if (remaining <= 0) return true;
   if (planLimit !== undefined && planLimit > 0) {
@@ -452,7 +519,8 @@ function computeLowBalance(
   if (unit === "CNY") return remaining < 10;
   if (unit === "USD") return remaining < 2;
   if (unit === "cents") return remaining < 200;
-  return remaining < 200;
+  if (unit === "credits") return remaining < 200;
+  return false;
 }
 
 interface DbQuotaSnapshot {
@@ -509,7 +577,7 @@ function buildCachedRow(
   const unit = storedUnit ?? endpoint.unit;
   const display = endpoint.display?.({}, remaining)
     ?? (unit === "CNY" ? { remaining, unit: "CNY" } : undefined);
-  const lowBalance = computeLowBalance(
+  const lowBalance = isLowBalance(
     remaining,
     unit,
     undefined,
@@ -568,7 +636,7 @@ export async function readQuota(
   }
   const endpoint = quotaEndpointFor(name, config);
   if (!endpoint) {
-    throw new Error(`${name} has no known balance endpoint (supported: ${Object.keys(QUOTA_ENDPOINTS).join(", ")})`);
+    throw new Error(`${name} has no known balance endpoint (supported: ${supportedQuotaProviders()})`);
   }
 
   const options: ReadQuotaOptions = typeof optionsOrTimeout === "number"
@@ -670,7 +738,7 @@ export async function readQuota(
       const billingPeriodEnd = endpoint.billingPeriodEnd?.(parsed);
       const lowBalance = endpoint.isLowBalance
         ? endpoint.isLowBalance(parsed, remaining)
-        : computeLowBalance(remaining, unit, planLimit, display?.remaining, display?.unit);
+        : isLowBalance(remaining, unit, planLimit, display?.remaining, display?.unit);
 
       rotation?.recordQuota(name, key, remaining, {
         exhaustOnZero: endpoint.exhaustOnZero !== false,
@@ -753,7 +821,7 @@ export async function readAllQuotas(
           slot: 0,
           masked: "unsupported",
           ok: false,
-          error: `${provider} has no known balance endpoint (supported: ${Object.keys(QUOTA_ENDPOINTS).join(", ")})`,
+          error: `${provider} has no known balance endpoint (supported: ${supportedQuotaProviders()})`,
         }];
       }
       if (accountEndpointFor(provider, config) && !Object.keys(config.billingAccounts ?? {}).length) {

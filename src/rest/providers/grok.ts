@@ -8,8 +8,8 @@ import {
 import { arrayArg, collectCitations, extractResponseText, numberArg, objectRecord, stringArg, stringValue } from "../normalize.js";
 
 const DEFAULT_BASE_URL = "https://api.x.ai/v1/responses";
-// grok2api Console runs both native tools on this model in 3-10 s; its reasoning and multi-agent
-// siblings take 45-65 s and cost 10-40x more for the same answer. Build models never execute x_search.
+// Runs both native search tools on this non-reasoning model in 3-10 s; its reasoning and multi-agent
+// siblings take 45-65 s and cost 10-40x more for the same answer.
 const DEFAULT_MODEL = "grok-4.20-0309-non-reasoning";
 // Multi-agent runs 4 agents at reasoning effort low/medium and 16 at high/xhigh (docs.x.ai multi-agent).
 // Measured on 2026-10-22: 4 agents 45-55 s and $0.1-0.9; 16 agents about 50 s, 120 searches and $2.6.
@@ -117,7 +117,7 @@ function usageLine(depth: Depth, counts: { web: number; x: number; posts: number
 function filterHints(
   allowedDomains: readonly string[],
   excludedDomains: readonly string[],
-  country: string,
+  location: { country?: string; city?: string; region?: string },
   allowedXHandles: readonly string[],
   excludedXHandles: readonly string[],
   web: boolean,
@@ -127,7 +127,8 @@ function filterHints(
   if (web) {
     if (allowedDomains.length) lines.push(`Only use web sources from these domains: ${allowedDomains.join(", ")}.`);
     else if (excludedDomains.length) lines.push(`Do not use web sources from these domains: ${excludedDomains.join(", ")}.`);
-    if (country) lines.push(`Prefer results relevant to country ${country.toUpperCase()}.`);
+    const locParts = [location.city, location.region, location.country ? location.country.toUpperCase() : undefined].filter(Boolean);
+    if (locParts.length) lines.push(`Prefer results relevant to ${location.city || location.region ? locParts.join(", ") : `country ${location.country!.toUpperCase()}`}.`);
   }
   if (x) {
     const handle = (value: string) => `@${value.replace(/^@+/, "")}`;
@@ -217,6 +218,10 @@ export class GrokAdapter implements RestAdapter {
         default: "fast",
         description: "fast: one model, about 10 s. deep: 4 collaborating agents, about 1 min. max: 16 agents and over 100 searches for multi-faceted research, about 1-5 min and roughly $2-3 per call; use only when the question deserves it",
       },
+      store: {
+        type: "boolean",
+        description: "Whether xAI stores the response for 30 days (defaults to false on official api.x.ai for privacy)",
+      },
     };
     const webProps = {
       allowedDomains: { type: "array", maxItems: 5, items: { type: "string" } },
@@ -224,12 +229,15 @@ export class GrokAdapter implements RestAdapter {
       enableImageSearch: { type: "boolean", default: false },
       enableImageUnderstanding: { type: "boolean", default: false, description: "Allow Grok to inspect images encountered during search" },
       userLocationCountry: { type: "string", minLength: 2, maxLength: 2, description: "ISO alpha-2 country code for localized web search" },
+      userLocationCity: { type: "string", minLength: 1, description: "Optional city name for localized web search" },
+      userLocationRegion: { type: "string", minLength: 1, description: "Optional state or region name for localized web search" },
+      userLocationTimezone: { type: "string", minLength: 1, description: "Optional IANA time zone (e.g. America/Chicago) for localized web search" },
     };
     const xProps = {
       allowedXHandles: { type: "array", maxItems: 20, items: { type: "string" } },
       excludedXHandles: { type: "array", maxItems: 20, items: { type: "string" } },
-      fromDate: { type: "string", format: "date" },
-      toDate: { type: "string", format: "date" },
+      fromDate: { type: "string", format: "date", description: "Inclusive start date (YYYY-MM-DD, 00:00 UTC)" },
+      toDate: { type: "string", format: "date", description: "Exclusive end date (YYYY-MM-DD, 00:00 UTC; posts up to but not including toDate; for a single day pass the next day)" },
       enableImageUnderstanding: { type: "boolean", default: false, description: "Allow Grok to inspect images in X posts" },
       enableVideoUnderstanding: { type: "boolean", default: false, description: "Allow Grok to inspect videos in X posts" },
     };
@@ -264,13 +272,17 @@ export class GrokAdapter implements RestAdapter {
 
     const wantsWeb = tool !== "grok_x_search";
     const wantsX = tool !== "grok_web_search";
+    const isOfficialXai = new URL(base).hostname === "api.x.ai";
     const allowedDomains = cleanHosts(arrayArg(args, "allowedDomains"));
     const excludedDomains = cleanHosts(arrayArg(args, "excludedDomains"));
     const country = stringArg(args, "userLocationCountry").trim();
+    const city = stringArg(args, "userLocationCity").trim();
+    const region = stringArg(args, "userLocationRegion").trim();
+    const timezone = stringArg(args, "userLocationTimezone").trim();
     const stripAt = (handle: string) => handle.replace(/^@+/, "");
     const allowedXHandles = arrayArg(args, "allowedXHandles").map(stripAt).filter(Boolean);
     const excludedXHandles = arrayArg(args, "excludedXHandles").map(stripAt).filter(Boolean);
-    if (new URL(base).hostname !== "api.x.ai" && (
+    if (!isOfficialXai && (
       (wantsWeb && (allowedDomains.length || excludedDomains.length)) ||
       (wantsX && (allowedXHandles.length || excludedXHandles.length))
     )) {
@@ -280,16 +292,26 @@ export class GrokAdapter implements RestAdapter {
     if (wantsWeb) {
       const web: Record<string, unknown> = { type: "web_search" };
       if (allowedDomains.length) {
-        web.allowed_domains = allowedDomains;
+        if (isOfficialXai) web.filters = { allowed_domains: allowedDomains };
+        else web.allowed_domains = allowedDomains;
         if (excludedDomains.length) {
           warnings.push("excludedDomains was ignored because Grok does not combine excluded_domains with allowed_domains");
         }
       } else if (excludedDomains.length) {
-        web.excluded_domains = excludedDomains;
+        if (isOfficialXai) web.filters = { excluded_domains: excludedDomains };
+        else web.excluded_domains = excludedDomains;
       }
       if (args.enableImageSearch === true) web.enable_image_search = true;
       if (args.enableImageUnderstanding === true) web.enable_image_understanding = true;
-      if (country) web.user_location = { country: country.toUpperCase() };
+      if (country || city || region || timezone) {
+        web.user_location = {
+          type: "approximate",
+          ...(country ? { country: country.toUpperCase() } : {}),
+          ...(city ? { city } : {}),
+          ...(region ? { region } : {}),
+          ...(timezone ? { timezone } : {}),
+        };
+      }
       tools.push(web);
     }
     if (wantsX) {
@@ -316,16 +338,32 @@ export class GrokAdapter implements RestAdapter {
     const today = `Today's date is ${new Date().toISOString().slice(0, 10)} (UTC).`;
     const configuredPrompt = typeof options.systemPrompt === "string" ? options.systemPrompt.trim() : "";
     const systemPrompt = `${configuredPrompt || DEFAULT_INSTRUCTIONS}\n${today}`;
+    const storeSetting = typeof args.store === "boolean"
+      ? args.store
+      : typeof options.store === "boolean"
+        ? options.store
+        : isOfficialXai
+          ? false
+          : undefined;
     const body: Record<string, unknown> = {
       model,
       instructions: systemPrompt,
       input: [{
         role: "user",
         content: stringArg(args, "query")
-          + filterHints(allowedDomains, excludedDomains, country, allowedXHandles, excludedXHandles, wantsWeb, wantsX),
+          + filterHints(
+            allowedDomains,
+            excludedDomains,
+            { ...(country ? { country } : {}), ...(city ? { city } : {}), ...(region ? { region } : {}) },
+            allowedXHandles,
+            excludedXHandles,
+            wantsWeb,
+            wantsX,
+          ),
       }],
       tools,
       max_turns: numberArg(args, "maxTurns", 3),
+      ...(storeSetting !== undefined ? { store: storeSetting } : {}),
     };
     const configuredEffort = typeof options.reasoningEffort === "string" ? options.reasoningEffort.trim() : "";
     const isNonReasoning = /non-reasoning/i.test(model);

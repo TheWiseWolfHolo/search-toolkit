@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { extractUpstreamSearchItems } from "../src/rest/normalize.js";
 import {
   appendRotationMetadata,
   DEFAULT_FIRECRAWL_TOOLS,
@@ -174,4 +175,72 @@ test("appendRotationMetadata preserves upstream structuredContent answer and war
   assert.deepEqual(output.structuredContent.data.warnings, ["partial index coverage"]);
   assert.match(output.content[1]?.text ?? "", /1\. Tavily Hit/);
   assert.match(output.content[1]?.text ?? "", /Warnings: partial index coverage/);
+});
+
+test("appendRotationMetadata forwards Exa notices[] alongside warnings[], DEFAULT_FIRECRAWL_TOOLS includes firecrawl_parse, and extractUpstreamSearchItems normalizes parallel_mcp and you_mcp JSON text", () => {
+  assert.ok((DEFAULT_FIRECRAWL_TOOLS as readonly string[]).includes("firecrawl_parse"));
+
+  // Exa notices[] merged into warnings[].
+  const exaOut = appendRotationMetadata(
+    {
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          results: [{ title: "Exa Hit", url: "https://exa.example/1", text: "Body" }],
+        }),
+      }],
+      structuredContent: {
+        warnings: ["warn-1"],
+        notices: ["notice-1"],
+      },
+    },
+    "exa",
+    "web_search_advanced_exa",
+    "masked",
+    15,
+  ) as {
+    content: Array<{ text: string }>;
+    structuredContent: { data: { warnings?: string[] } };
+  };
+  assert.deepEqual(exaOut.structuredContent.data.warnings, ["warn-1", "notice-1"]);
+  assert.match(exaOut.content[1]?.text ?? "", /Warnings: warn-1; notice-1/);
+
+  // parallel_mcp JSON text fallback (web_search & image_search) without structuredContent.
+  const parallelWeb = extractUpstreamSearchItems("web_search", {
+    content: [{
+      type: "text",
+      text: JSON.stringify({
+        results: [{ title: "Parallel Web", url: "https://p.example/web", excerpts: ["excerpt text"] }],
+      }),
+    }],
+  }, "parallel_mcp");
+  assert.equal(parallelWeb?.length, 1);
+  assert.equal(parallelWeb?.[0]?.url, "https://p.example/web");
+  assert.equal(parallelWeb?.[0]?.text, "excerpt text");
+
+  const parallelImg = extractUpstreamSearchItems("image_search", {
+    content: [{
+      type: "text",
+      text: JSON.stringify({
+        results: [{ title: "Cat Photo", image_url: "https://cdn.example/cat.jpg", source_url: "https://site.example/cat" }],
+      }),
+    }],
+  }, "parallel_mcp");
+  assert.equal(parallelImg?.length, 1);
+  assert.equal((parallelImg?.[0] as { imageUrl?: string } | undefined)?.imageUrl, "https://cdn.example/cat.jpg");
+
+  // you_mcp JSON text fallback (knowledge + web + news) without structuredContent.
+  const youItems = extractUpstreamSearchItems("you_search", {
+    content: [{
+      type: "text",
+      text: JSON.stringify({
+        results: {
+          knowledge: [{ type: "weather", title: "Tokyo Weather", description: "Sunny 22C" }],
+          web: [{ title: "You Web", url: "https://y.example/web", snippets: ["web snippet"] }],
+          news: [{ title: "You News", url: "https://y.example/news", description: "news desc" }],
+        },
+      }),
+    }],
+  }, "you_mcp");
+  assert.deepEqual(youItems?.map((i) => i.title), ["Tokyo Weather", "You Web", "You News"]);
 });

@@ -5,7 +5,7 @@ const READ_ONLY_OPEN = { readOnlyHint: true, destructiveHint: false, openWorldHi
 export const STATUS_TOOL: Tool = {
   name: "search_pool_status",
   title: "Search provider and key-pool status",
-  description: "Masked provider and key-pool health, cool-downs, and startup warnings. verbose=true adds every key slot's counters and the exposed tool list. refreshQuota=true (owner-only) queries provider billing APIs concurrently before reporting status. Never returns raw keys.",
+  description: "Masked provider, key-pool, and account billing status, cool-downs, and startup warnings. verbose=true adds every key slot's counters and the exposed tool list. refreshQuota=true (owner-only) queries provider billing APIs concurrently before reporting status. Never returns raw keys.",
   inputSchema: {
     type: "object",
     properties: {
@@ -111,7 +111,7 @@ export const IMAGES_TOOL: Tool = {
 export const FETCH_TOOL: Tool = {
   name: "fetch_auto",
   title: "Read one or more known URLs",
-  description: "Fetch the readable content of one known URL (`url`) or up to 5 URLs concurrently (`urls`) through enabled page readers (starting with zero-cost Direct Markdown when enabled), falling back when a reader returns nothing usable or hits a challenge wall. Supports `offset` pagination and `section` filtering for large pages. quality=max leads with JavaScript-rendered readers (Firecrawl).",
+  description: "Fetch the readable content of one known URL (`url`) or up to 5 URLs concurrently (`urls`) through enabled page readers (starting with zero-cost Direct Markdown and opt-in keyless readers when enabled), falling back when a reader returns nothing usable or hits a challenge wall. Supports `offset` pagination and `section` filtering for large pages. quality=max leads with JavaScript-rendered readers (Firecrawl, TinyFish).",
   inputSchema: {
     type: "object",
     properties: {

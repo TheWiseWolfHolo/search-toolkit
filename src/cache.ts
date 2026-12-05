@@ -64,16 +64,22 @@ export class ResultCache {
       CREATE TABLE IF NOT EXISTS result_cache (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
+        bytes INTEGER,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS result_cache_expiry ON result_cache(expires_at);
       CREATE INDEX IF NOT EXISTS result_cache_created ON result_cache(created_at);
     `);
+    this.ensureBytesColumn();
     this.getStatement = this.db.prepare("SELECT value, created_at FROM result_cache WHERE key = ? AND expires_at > ?");
     this.setStatement = this.db.prepare(`
-      INSERT INTO result_cache(key, value, created_at, expires_at) VALUES (?, ?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value, created_at = excluded.created_at, expires_at = excluded.expires_at
+      INSERT INTO result_cache(key, value, bytes, created_at, expires_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        value = excluded.value,
+        bytes = excluded.bytes,
+        created_at = excluded.created_at,
+        expires_at = excluded.expires_at
     `);
     this.deleteStatement = this.db.prepare("DELETE FROM result_cache WHERE key = ?");
     this.pruneStatement = this.db.prepare("DELETE FROM result_cache WHERE expires_at <= ?");
@@ -82,8 +88,25 @@ export class ResultCache {
         SELECT key FROM result_cache ORDER BY created_at DESC LIMIT -1 OFFSET ?
       )
     `);
-    this.totalBytesStatement = this.db.prepare("SELECT COALESCE(SUM(LENGTH(CAST(value AS BLOB))), 0) AS total FROM result_cache");
-    this.oldestRowsStatement = this.db.prepare("SELECT key, LENGTH(CAST(value AS BLOB)) AS bytes FROM result_cache ORDER BY created_at ASC");
+    this.totalBytesStatement = this.db.prepare("SELECT COALESCE(SUM(bytes), 0) AS total FROM result_cache");
+    this.oldestRowsStatement = this.db.prepare("SELECT key, COALESCE(bytes, 0) AS bytes FROM result_cache ORDER BY created_at ASC");
+  }
+
+  private ensureBytesColumn(): void {
+    const columns = this.db.prepare("PRAGMA table_info(result_cache)").all() as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === "bytes")) {
+      try {
+        this.db.exec("ALTER TABLE result_cache ADD COLUMN bytes INTEGER");
+      } catch (error) {
+        if (!/duplicate column/i.test(error instanceof Error ? error.message : String(error))) throw error;
+      }
+    }
+    try {
+      // One-time backfill for legacy rows created before the `bytes` column existed.
+      this.db.exec("UPDATE result_cache SET bytes = LENGTH(CAST(value AS BLOB)) WHERE bytes IS NULL");
+    } catch {
+      // Ignore read-only DB errors; reads remain unaffected.
+    }
   }
 
   get(key: string): CacheHit | undefined {
@@ -112,18 +135,30 @@ export class ResultCache {
     if (this.closed || ttlMs <= 0) return;
     const text = JSON.stringify(value);
     if (text.length > MAX_ENTRY_CHARS) return;
-    if (this.maxTotalBytes > 0 && Buffer.byteLength(text, "utf8") > this.maxTotalBytes) return;
+    const byteLength = Buffer.byteLength(text, "utf8");
+    if (this.maxTotalBytes > 0 && byteLength > this.maxTotalBytes) return;
     const now = Date.now();
     try {
       this.writesSincePrune += 1;
       const shouldPrune = now - this.lastPrunedAt >= 60_000 || this.writesSincePrune >= 20;
-      if (shouldPrune) {
-        this.pruneStatement.run(now);
-        this.lastPrunedAt = now;
-        this.writesSincePrune = 0;
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        if (shouldPrune) {
+          this.pruneStatement.run(now);
+          this.lastPrunedAt = now;
+          this.writesSincePrune = 0;
+        }
+        this.setStatement.run(key, text, byteLength, now, now + ttlMs);
+        this.enforceCapacity(key);
+        this.db.exec("COMMIT");
+      } catch (inner) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // ignore already-rolled-back transaction
+        }
+        throw inner;
       }
-      this.setStatement.run(key, text, now, now + ttlMs);
-      this.enforceCapacity(key);
     } catch {
       // A busy or read-only state file only costs the cache, never the answer.
     }

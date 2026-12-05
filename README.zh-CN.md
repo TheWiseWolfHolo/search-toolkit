@@ -11,22 +11,24 @@
 | 工具 | 用途 | 路由 |
 | --- | --- | --- |
 | `search_auto` | 网页搜索 | 七种模式，每种都有基于真实查询评测的 Provider 顺序（见下表）；遇到可用性故障或空结果时最多尝试 3 家。简繁体中文查询自动切换到中文市场参数。 |
-| `search_images` | 按文字或按图片找图 | 文字：Brave Images -> Serper Images -> Parallel Images（单次调用最多尝试 2 家；当 Brave 或 Serper 已停用或全池冷却时自动命中 Parallel）。图片 URL：走 Google Lens 以图搜图，用来认出图里是什么，或者查这张图出现在哪些网页。 |
-| `fetch_auto` | 读取 1 到 5 个已知 URL | balanced：Direct Markdown（可选零成本探测，跳过时不占用 3 家尝试额度）-> Exa -> DeepSeek -> Vercel DeepSeek -> Tavily -> Parallel Extract -> TinyFish -> You.com Extract -> Octen -> Firecrawl -> LinkUp -> AnySearch；`quality: max` 由 Firecrawl -> TinyFish -> Tavily -> Parallel 打头。遇到验证壳页面、片段或站点拦截时自动换下一个阅读器。 |
+| `search_images` | 按文字或按图片找图 | 文字：Brave Images -> Serper Images ->（未指定语言过滤且已启用时走 Parallel MCP Images）-> Parallel Images（单次调用最多尝试 2 家；当 Brave 或 Serper 已停用或全池冷却时自动命中 Parallel）。图片 URL：走 Google Lens 以图搜图，用来认出图里是什么，或者查这张图出现在哪些网页。 |
+| `fetch_auto` | 读取 1 到 5 个已知 URL | balanced：Direct Markdown（可选零成本探测）->（已启用时走 Parallel MCP、Firecrawl MCP）-> Exa -> DeepSeek -> Vercel DeepSeek ->（已启用时走 Tavily Keyless）-> Tavily -> Parallel Extract -> TinyFish -> You.com Extract ->（已启用时走 You.com MCP）-> Octen -> Firecrawl -> LinkUp -> AnySearch；`quality: max` 由 Firecrawl -> TinyFish -> Tavily -> Parallel 打头（LinkUp 启用 `mode: "pro"` + `renderJs: true`）。零成本和免 Key 探测跳过不会挤占 3 家付费阅读器额度；遇到验证壳页面、片段、451 地域拦截或站点拦截时自动换下一家。 |
 
 `search_auto` 各模式在 balanced 档的顺序：
 
 | 模式 | 适用 | 英文查询 | 中文查询 |
 | --- | --- | --- | --- |
-| `general` | 日常查询 | Parallel -> Serper -> Exa Lite -> You.com -> Octen -> Brave -> Tavily -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel -> Vercel Parallel Fast -> Tavily |
-| `exact` | 带引号的原文、报错信息 | Parallel -> Brave -> Serper -> You.com -> Tavily -> DeepSeek -> Vercel DeepSeek | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel |
+| `general` | 日常查询 | (Parallel MCP*) -> Parallel -> Serper -> Exa Lite -> You.com -> (You.com MCP*) -> Octen -> Brave -> (Tavily Keyless*) -> Tavily -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel -> Vercel Parallel Fast -> Tavily |
+| `exact` | 带引号的原文、报错信息 | Parallel -> Brave -> Exa Auto（仅限带引号短语并逐条核验）-> Serper -> You.com -> Tavily -> DeepSeek -> Vercel DeepSeek | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel |
 | `official` | 厂商、产品、政府官网 | Exa Lite -> Brave -> Serper -> You.com -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Exa Lite -> Serper -> DeepSeek -> Vercel DeepSeek -> Parallel -> Brave |
-| `current` | 新闻 | You.com（`preferNews`）-> Exa 新闻 -> Octen News -> Serper News -> Brave News -> Tavily 新闻 -> DeepSeek -> Vercel DeepSeek | Exa 新闻 -> You.com（`preferNews`）-> Octen News -> Serper News -> Brave News -> Tavily 新闻 -> DeepSeek -> Vercel DeepSeek |
+| `current` | 新闻 | You.com（`preferNews`）-> Exa 新闻 -> Octen News（`octen_news_search`）-> Serper News -> Brave News -> Tavily 新闻 -> DeepSeek -> Vercel DeepSeek | Exa 新闻 -> You.com（`preferNews`）-> Octen News（`octen_news_search`）-> Serper News -> Brave News -> Tavily 新闻 -> DeepSeek -> Vercel DeepSeek |
 | `scholar` | 论文、预印本、综述 | Exa Lite（`category: publication`）-> Parallel -> You.com -> Serper Scholar -> Vercel Parallel Fast | 同左 |
 | `code` | 代码仓库、示例、API 用法 | Exa Lite（`includeDomains: github.com`）-> Parallel -> Serper -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | 同左 |
 | `context` | 限定 token 预算的 grounding 片段 | Brave LLM Context -> Parallel -> You.com -> Tavily -> DeepSeek -> Vercel DeepSeek | 同左 |
 
-`quality: max` 用于范围大或需要多跳的问题：英文 general 改由带 highlights 的 Exa Auto 打头，`context` 模式把 Parallel Advanced 排在 Brave LLM Context 之前，其他模式里的 Exa Lite 换成 Exa Auto，DeepSeek 启用 `needContent: true`，Parallel、You.com、Brave、Tavily 也切到更深的档位。所有模式都支持 `includeDomains`、`excludeDomains`、`freshness`、`maxCharsPerResult`，会换算成各家自己的参数（Exa、Parallel 和 `site:` 路线都会保留 `github.com/org` 这类路径前缀，不会把带路径的排除规则放宽成整站排除；超长的运算符查询会自动跳过超出上限的 Provider：DeepSeek 128 字符、Serper 32 词、Brave 600/400 字符）。`crossCheck: true` 同时查两个独立索引，用 RRF 融合排序并标出每条结果是哪家找到的。
+\* 已启用的免 Key 渠道（`parallel_mcp`、`you_mcp`、`tavily_keyless`）仅在 balanced 英文 `general` 下参与无域名/无时间过滤、`limit <= 10` 的 3 到 6 词短查询（不超过 200 字符）。
+
+`quality: max` 用于范围大或需要多跳的问题：英文 general 改由带 highlights 的 Exa Auto 打头，`context` 模式把 Parallel Advanced 排在 Brave LLM Context 之前，其他模式里的 Exa Lite 换成 Exa Auto，DeepSeek 启用 `needContent: true`，Parallel、You.com、Brave、Tavily 也切到更深的档位。所有模式都支持 `includeDomains`、`excludeDomains`、`freshness`、`maxCharsPerResult`，会换算成各家自己的参数（Exa、Parallel 和 `site:` 路线都会保留区分大小写的路径前缀，如 `github.com/org`、`reddit.com/r/LocalLLaMA`；Parallel 原生支持同时传入 include 与 exclude，上限共 200 条且路径前缀不走 `turbo` 档；Tavily 中文兜底传入 `language`；超长运算符查询会自动跳过超出上限的 Provider：DeepSeek 128 字符、Serper 32 词、Brave 600/400 字符）。`crossCheck: true` 同时查两个独立索引（同一索引的付费、免 Key 和网关别名合并计为一个来源），用 RRF 融合排序并标出每条结果是哪家找到的。
 
 ### 顺序是怎么定的
 
@@ -36,25 +38,25 @@
 
 | 需求 | Provider 或工具 |
 | --- | --- |
-| 语义检索、官网、论文、代码仓库、网页正文 | Exa 官方 MCP |
+| 语义检索、官网、论文、代码仓库、网页正文、异步研究任务（`agent_tools` / `exa_agent_run_status`） | Exa 官方 MCP |
 | Google 精简结果、新闻、图片、Scholar 论文和 Google Lens | Serper（`serper_search`、`serper_news`、`serper_images`、`serper_scholar`、`serper_lens`） |
-| 独立的网页和新闻索引（`extraSnippets`、`goggles`），以及给模型用的 grounding 片段 | Brave Web、News、Images、LLM Context |
-| 一次返回网页和新闻（`preferNews`）、实时 `knowledge` 卡片、`full_page` 正文、`/v1/extract` URL 提取 | You.com Search 与 Extract（`you_contents`） |
-| 自然语言目标检索（`max_chars_total`）、批量 URL 提取（`links`）、语义搜图 | Parallel Search、Extract、Images |
-| 速度快、每条结果附较长相关摘录（`/search-premier`、1,200 域名过滤）、URL 提取 | Octen Search 与 Extract |
+| 独立的网页和新闻索引（`extraSnippets`、`goggles`），以及给模型用的 grounding 片段（`includeFetchMetadata`） | Brave Web、News、Images、LLM Context |
+| 一次返回网页和新闻（`preferNews`）、实时 `knowledge` 卡片（`standard`/`pro`）、`full_page` 正文、`/v1/extract` URL 提取（`parseEffort: lite\|standard`） | You.com Search 与 Extract（`you_contents`）及可选免 Key `you_mcp` |
+| 自然语言目标检索（`max_chars_total`）、Lookback `asOf`、同时传入 include+exclude 域名、批量 URL 提取（`links`）、语义搜图 | Parallel Search、Extract、Images 及可选免 Key `parallel_mcp` |
+| 速度快、每条结果附较长相关摘录（`/search-premier`、1,200 域名过滤、`resultType`）、独立新闻检索（`octen_news_search`）、URL 提取 | Octen Search、News Search 与 Extract |
 | 中英双语搜索（摘要、rerank 分数、原生运算符，上限 128 字符）与 Markdown 抓取 | DeepSeek（`deepseek_search`、`deepseek_fetch`） |
-| 托管 DeepSeek Search/Fetch（网关额度 $0.75/千次）与 Parallel Fast（默认 $0 宿主模型） | Vercel AI Gateway（`vercel_deepseek_search`、`vercel_deepseek_fetch`、`vercel_parallel_fast`） |
+| 托管 DeepSeek Search/Fetch（网关额度 $0.75/千次）与 Parallel Fast（默认 $0 宿主模型，促销期至 2027-01-31） | Vercel AI Gateway（`vercel_deepseek_search`、`vercel_deepseek_fetch`、`vercel_parallel_fast`） |
 | 零费用本机 `Accept: text/markdown` 协商（Cloudflare、Vercel Docs、Mintlify），socket 级 IP 固定防 DNS 重绑定；可选、免 Key | Direct Markdown（`direct_markdown_fetch`） |
-| 托管的提取、站点地图、爬取和研究任务 | Tavily 官方 MCP（Bearer 鉴权） |
-| 搜索、抓取、爬取、站点地图、结构化提取（本地 `firecrawl-mcp@3.41.0` STDIO 或托管远程 MCP `https://mcp.firecrawl.dev/v2/mcp`；窄单实体查询可能触发 Ultrasearch 额外扣费） | Firecrawl 官方 MCP |
-| 带来源的答案和研究任务 | LinkUp 官方 MCP |
+| 托管提取、站点地图、爬取、研究任务、中文 `language` 过滤，以及可选免 Key REST 搜索与提取（`tavily_keyless_search`、`tavily_keyless_fetch`） | Tavily 官方 MCP（Bearer 鉴权）与 `tavily_keyless` |
+| 搜索、抓取、文档解析（`firecrawl_parse`）、爬取、站点地图、结构化提取（本地 `firecrawl-mcp@3.42.0` STDIO 或托管远程 MCP `https://mcp.firecrawl.dev/v2/mcp`；窄单实体查询可能触发 Ultrasearch 额外扣费） | Firecrawl 官方 MCP 及可选免 Key `firecrawl_mcp` |
+| 带来源的答案、`mode: "pro"` 深度抓取和研究任务 | LinkUp 官方 MCP |
 | 手动通用或垂直搜索、并行批量查询、URL 提取 | AnySearch 官方 MCP |
 | 网页加 X 原生搜索、模型综合、图片和视频理解；`depth` 最高支持 16 个研究 Agent | Grok / xAI Responses |
-| 用 Chromium 渲染后读取网页（每天前 1,000 个 URL 免费）及网页/新闻/论文搜索 | TinyFish Fetch 与 Search |
-| 垂直筛选搜索（`code`/`finance`）、URL 提取（`querit_contents`）、低延迟摘要搜索（`X-Respond-With: no-content`） | Querit、Jina Search |
-| 中文本地搜索（默认带摘要、支持域名与时间过滤），只能手动调用 | 豆包 |
+| 用 Chromium 渲染后读取网页（每天前 1,000 个 URL 免费，支持缓存校验器 `includeValidators`/`ifNoneMatch`/`ifModifiedSince`、`imageLinks`/`iframeLinks`）及网页/新闻/论文搜索（`page`、出版年份范围） | TinyFish Fetch 与 Search |
+| 垂直筛选搜索（`code`/`finance`、`highlights`、`resourceTags`、`rank`）、URL 提取（`querit_contents` 默认带 `extrasMeta`）、低延迟摘要搜索（`num <= 20`、`X-Respond-With: no-content`） | Querit、Jina Search |
+| 中文本地搜索（Custom 版支持最多 20 个 `sites`、5 个 `blockHosts`、时间范围与行业过滤），只能手动调用 | 豆包 |
 
-远程 MCP（Exa、Tavily、LinkUp、AnySearch，以及可选的托管 Firecrawl `https://mcp.firecrawl.dev/v2/mcp`）和 STDIO 的 Firecrawl 按官方工具名和 schema 透明代理；无鉴权 `remote_mcp`（`auth.kind: "none"`）和 `direct_markdown` 无需填写 Key。其余都是对官方 REST 或 Gateway 接口的薄适配。
+远程 MCP（Exa、Tavily、LinkUp、AnySearch，以及可选的托管 Firecrawl `https://mcp.firecrawl.dev/v2/mcp`）和 STDIO 的 Firecrawl 按官方工具名和 schema 透明代理；无鉴权 `remote_mcp`（`auth.kind: "none"`，如 `parallel_mcp`、`you_mcp`、`firecrawl_mcp`）和免 Key REST 适配器（`direct_markdown`、`tavily_keyless`）无需填写 Key。其余都是对官方 REST 或 Gateway 接口的薄适配。
 
 ## 安装
 
@@ -90,8 +92,8 @@ npm run build
 - `cache`：`enabled`（默认 `true`）、`searchTtlSeconds`（900）、`newsTtlSeconds`（300，用于 `mode: current`）、`fetchTtlSeconds`（1800），见[缓存](#缓存)。
 - `shaping`：`maxDescriptionChars`（默认 700）和 `maxParamDescriptionChars`（默认 220），`0` 表示保持上游原文。
 - 每个 Provider 可设 `strategy`、`defaultTier`、`paidTools` 和带备注的 Key；Key 既可写明文，也可写 `"env:VAR_NAME"` 或 `"file:/path/to/secret"`（支持 `~/` 展开），执行 `migrate-config` 时会保留引用而不落盘明文，见 [Key 轮询](#key-轮询) 与 [docs/operator-guide.md](docs/operator-guide.md)。
-- 支持读取 `options` 的适配器：`grok`（`model`、`multiAgentModel`、`reasoningEffort`、`systemPrompt`、`customUrl`）、`deepseek`（`localization`）、`vercel_gateway`（`model`、`reasoning`、`enableParallelFast`、`localization`、`fallbackModels`、`authMethod`）、`direct_markdown`（`timeoutMs`）。
-- 每个 Provider 可设 `toolPolicy.allow`、`toolPolicy.deny` 和 `toolPolicy.descriptions`（按上游工具名替换描述）。Firecrawl 默认只暴露 9 个检索工具，AnySearch 默认隐藏 `score` 反馈工具。设 `toolPolicy.allow: ["*"]` 才会暴露完整目录。
+- 支持读取 `options` 的适配器：`grok`（`model`、`multiAgentModel`、`reasoningEffort`、`systemPrompt`、`customUrl`）、`deepseek`（`localization`）、`vercel_gateway`（`model`、`reasoning`、`enableParallelFast`、`localization`、`fallbackModels`、`authMethod`）、`direct_markdown`（`timeoutMs`、`allowedPorts`）、`tinyfish`（`searchBaseUrl`、`fetchBaseUrl`）。
+- 每个 Provider 可设 `toolPolicy.allow`、`toolPolicy.deny` 和 `toolPolicy.descriptions`（按上游工具名替换描述）。Firecrawl 默认暴露 10 个检索与解析工具（含 `firecrawl_parse`），AnySearch 默认隐藏 `score` 反馈工具。设 `toolPolicy.allow: ["*"]` 才会暴露完整目录。
 
 v1 配置（`automatic` / `manualOnly`）仍能加载。升级方法：
 
@@ -143,7 +145,7 @@ tool_timeout_sec = 120
 default_tools_approval_mode = "writes"
 ```
 
-除了三个统一工具，服务还提供 `search_pool_status`（脱敏的 Key 诊断，owner 调用方支持 `refreshQuota: true` 触发实时余额刷新）和 `search_rotation_probe`（真实请求验证轮询，会消耗额度）。Provider 工具按 profile 直接暴露，或者通过 `provider_tools` / `provider_call` 网关调用。工具注解优先级见 [docs/security.md](docs/security.md)（删除类标为 destructive，创建/更新/执行类标为写入，检索/抓取/提取/状态查询类标为只读，爬取/Agent/研究任务标为非只读）。
+除了三个统一工具，服务还提供 `search_pool_status`（脱敏的 Key 诊断，owner 调用方支持 `refreshQuota: true` 触发实时余额刷新）和 `search_rotation_probe`（真实请求验证轮询，会消耗额度）。Provider 工具按 profile 直接暴露，或者通过 `provider_tools` / `provider_call` 网关调用。客户端取消进行中的 MCP 请求时，`extra.signal` 会端到端透传并中止上游 REST/MCP 调用，不会误罚健康 Key。工具注解优先级见 [docs/security.md](docs/security.md)（删除类标为 destructive，创建/更新/执行类标为写入，检索/抓取/提取/状态查询类标为只读，爬取/Agent/研究任务标为非只读）。
 
 ### 模型读到什么
 
@@ -201,7 +203,7 @@ node dist/src/http-server.js --config C:/Users/you/.config/search-toolkit/provid
 
 客户端连接 `/mcp`，带上 `Authorization: Bearer <client-token>`。推荐为每条 token 显式声明 `role: "owner" | "client"`（未写 `role` 的旧配置仅在 `tools`、`allowedArgumentValues`、`allowedToolArguments`、`requestsPerMinute`、`maxSessions` 全部未设置时才视作 owner）。分享出去的 token 应设 `role: "client"`、工具白名单、按工具粒度的 `allowedToolArguments`（支持精确工具名或 `"prefix_*"` 通配符，例如限制 `grok_*` 的 `depth` 而不误伤 `linkup_linkup_search`；旧版全局 `allowedArgumentValues` 仍兼容）、`requestsPerMinute` 限流，以及 `maxSessions` 或按 token 独立的 `profile`。工具白名单与参数约束在直接调用、`provider_call` 和 `search_rotation_probe` 中均生效，`provider_tools` 会隐藏未授权工具。
 
-本地多客户端共享常驻时，可开启 `SEARCH_TOOLKIT_HTTP_STATELESS=1`（无状态、重启不报 404、`GET /mcp` 立即回 405）并用 `SEARCH_TOOLKIT_HTTP_TOKENS_FILE` 从文件读取 token 策略。仅当监听回环地址（`127.0.0.1`、`::1`、`localhost`）且 `SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS` 未设置或仅包含回环主机时，才会挂载仅限 owner token 调用的 `POST /admin/reload` 与 `POST /admin/shutdown`。公网部署要放在 HTTPS 后面，Provider Key 始终留在服务器上。
+本地多客户端共享常驻时，可开启 `SEARCH_TOOLKIT_HTTP_STATELESS=1`（无状态、重启不报 404、`GET /mcp` 立即回 405）并用 `SEARCH_TOOLKIT_HTTP_TOKENS_FILE` 从文件读取 token 策略。仅当监听回环地址（`127.0.0.1`、`::1`、`localhost`）且 `SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS` 未设置或仅包含回环主机时，才会挂载仅限 owner token 调用的 `POST /admin/reload`（原子重载 `providers.json`；使用 `SEARCH_TOOLKIT_HTTP_TOKENS_FILE` 时一并原子重载 token 策略，文件不可读或校验失败时保留旧策略）与 `POST /admin/shutdown`。部署在 Caddy 或 nginx 等反向代理后方时，可显式设置 `SEARCH_TOOLKIT_HTTP_TRUST_PROXY`（如 `loopback` 或 `1`），让鉴权失败限流按真实客户端 IP 统计而非落到代理地址。公网部署要放在 HTTPS 后面，Provider Key 始终留在服务器上。
 
 HTTP 入口使用 MCP SDK 1.32.2，JSON 请求上限为 100 KiB，工具参数中的数组元素与对象键总数上限为 10,000，计数发生在参数 Schema 验证之前。这两项 HTTP 限制不影响 STDIO。
 

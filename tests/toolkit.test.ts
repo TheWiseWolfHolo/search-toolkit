@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { InvalidRequestError } from "../src/errors.js";
+import { InvalidRequestError, isAbortError } from "../src/errors.js";
 import { isChineseQuery } from "../src/routes.js";
 import { attachRouteMetadata, autoCandidates, filterBindings, imageCandidates, SearchToolkit } from "../src/toolkit.js";
 import type { ProviderConfig, ToolBinding } from "../src/types.js";
@@ -479,7 +479,8 @@ test("vercel_gateway 5xx on vercel_deepseek_search skips sibling vercel_parallel
   }
 });
 
-test("vercel_deepseek_search 402 on a 1-key pool still allows $0 vercel_parallel_fast while keeping key exhausted for paid tools, whereas 401/429 blocks both", async () => {
+test("vercel_deepseek_search 402 on a 1-key pool still allows $0 vercel_parallel_fast while keeping key exhausted for paid tools, whereas 401/429 blocks both", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-01T00:00:00Z") });
   const directory = mkdtempSync(join(tmpdir(), "search-toolkit-vercel-promo-"));
   const configPath = join(directory, "providers.json");
   const keys = ["v-promo-key-123456"];
@@ -639,6 +640,191 @@ test("search_images rejects contradictory or invalid arguments with InvalidReque
     await Promise.all([toolkit.close(), toolkit.close()]);
     await toolkit.close();
   } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("post-2027-02-01 promo expiry hides vercel_parallel_fast from search_auto and disables allowExhausted on direct calls", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2027-02-01T00:00:00Z") });
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-vercel-expired-"));
+  const configPath = join(directory, "providers.json");
+  const keys = ["v-expired-key-123456"];
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    providers: {
+      vercel: { enabled: true, auto: ["search"], keys, integration: { kind: "rest", adapter: "vercel_gateway" } },
+    },
+  }));
+  const original = globalThis.fetch;
+  let parallelCalls = 0;
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as { tools?: Array<{ name?: string }> };
+    if (body.tools?.[0]?.name === "parallel_search") {
+      parallelCalls += 1;
+      return Response.json({
+        content: [{ type: "tool-result", toolName: "parallel_search", result: { results: [{ title: "P", url: "https://p.example/" }] } }],
+      });
+    }
+    return new Response(JSON.stringify({ error: { code: "insufficient_credits", message: "Out of credits" } }), {
+      status: 402,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  const toolkit = new SearchToolkit(configPath);
+  try {
+    await toolkit.initialize();
+    // search_auto must NOT try vercel_parallel_fast after 2027-02-01.
+    await assert.rejects(
+      toolkit.callTool("search_auto", { query: "expired promo query" }),
+      (err: unknown) => err instanceof Error && /vercel_deepseek_search\[402\]/.test(err.message) && !/vercel_parallel_fast/.test(err.message),
+    );
+    assert.equal(parallelCalls, 0);
+    // Direct call to vercel_parallel_fast must also respect exhausted slot (allowExhausted is false post-expiry).
+    await assert.rejects(
+      toolkit.callTool("vercel_parallel_fast", { query: "direct after expiry" }),
+      /no healthy key slots/,
+    );
+    assert.equal(parallelCalls, 0);
+  } finally {
+    globalThis.fetch = original;
+    await toolkit.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("extra.signal aborts search_auto mid-chain cleanly without penalizing keys or provider failure scores", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-abort-"));
+  const configPath = join(directory, "providers.json");
+  const keys = ["p-abort-key-123456"];
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    providers: {
+      parallel: { enabled: true, auto: ["search"], keys, integration: { kind: "rest", adapter: "parallel" } },
+      brave: { enabled: true, auto: ["search"], keys: ["b-abort-key-123456"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+  const original = globalThis.fetch;
+  let braveCalled = false;
+  const controller = new AbortController();
+  globalThis.fetch = async (input, init) => {
+    if (String(input).includes("brave")) {
+      braveCalled = true;
+      return Response.json({ web: { results: [] } });
+    }
+    return await new Promise<Response>((_resolve, reject) => {
+      const sig = init?.signal;
+      if (sig?.aborted) {
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        reject(err);
+        return;
+      }
+      sig?.addEventListener("abort", () => {
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        reject(err);
+      }, { once: true });
+      queueMicrotask(() => controller.abort("caller cancelled"));
+    });
+  };
+  const toolkit = new SearchToolkit(configPath);
+  try {
+    await toolkit.initialize();
+    await assert.rejects(
+      toolkit.callTool("search_auto", { query: "cancel mid flight" }, { signal: controller.signal }),
+      (err: unknown) => isAbortError(err, controller.signal),
+    );
+    assert.equal(braveCalled, false, "abort must stop chain without failing over to next provider");
+    const parallelSlot = toolkit.rotation.status("parallel", keys).keys[0]?.status;
+    assert.equal(parallelSlot?.status, "healthy");
+    assert.equal(parallelSlot?.failures, 0);
+    assert.equal(toolkit.rotation.providerFailureScores("search").get("parallel") ?? 0, 0);
+  } finally {
+    globalThis.fetch = original;
+    await toolkit.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("keyless cooldown_until benches rate-limited keyless search providers and fetch_auto isolates keyless probe budget from paid maxProviders", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-01T00:00:00Z") });
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-keyless-budget-"));
+  const configPath = join(directory, "providers.json");
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    providers: {
+      tavily_keyless: { enabled: true, auto: ["search", "fetch"], keys: [], integration: { kind: "rest", adapter: "tavily_keyless" } },
+      deepseek: { enabled: true, auto: ["search"], keys: ["d-key-123456"], integration: { kind: "rest", adapter: "deepseek" } },
+      parallel: { enabled: true, auto: ["fetch"], keys: ["p-key-123456"], integration: { kind: "rest", adapter: "parallel" } },
+      you: { enabled: true, auto: ["fetch"], keys: ["y-key-123456"], integration: { kind: "rest", adapter: "you" } },
+      octen: { enabled: true, auto: ["fetch"], keys: ["o-key-123456"], integration: { kind: "rest", adapter: "octen" } },
+    },
+  }));
+  const original = globalThis.fetch;
+  let tavilySearchHits = 0;
+  let octenFetchHits = 0;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("api.tavily.com/search")) {
+      tavilySearchHits += 1;
+      return new Response("Rate limit exceeded", { status: 429, headers: { "Retry-After": "120" } });
+    }
+    if (url.includes("api.deepseek.com/v1/tools/search")) {
+      return Response.json({ results: [{ title: "DeepSeek OK", url: "https://deepseek.example/ok", summary: "hit" }] });
+    }
+    if (url.includes("api.tavily.com/extract")) {
+      return Response.json({ results: [], failed_results: [{ url: "https://target.example/a", error: "403 Forbidden", status_code: 403 }] });
+    }
+    if (url.includes("api.parallel.ai/v1/extract")) {
+      return Response.json({ extract_id: "e1", results: [], errors: [{ url: "https://target.example/a", error: "blocked" }] });
+    }
+    if (url.includes("ydc-index.io/v1/extract")) {
+      return Response.json({ url: "https://target.example/a", title: "Thin", contents: { full_page: { markdown: "short" } } });
+    }
+    if (url.includes("api.octen.ai/extract")) {
+      octenFetchHits += 1;
+      return Response.json({
+        code: 0,
+        data: {
+          results: [{
+            url: "https://target.example/a",
+            status: "success",
+            title: "Octen Success",
+            full_content: "Octen extracted the full article cleanly with more than enough characters to pass usability checks easily.",
+          }],
+        },
+      });
+    }
+    return new Response("unexpected", { status: 500 });
+  };
+  const toolkit = new SearchToolkit(configPath, { cache: false });
+  try {
+    await toolkit.initialize();
+    // 1. Keyless tavily_keyless_search precedes deepseek_search, gets 429 with Retry-After: 120 -> benched via provider_health.cooldown_until.
+    const first = await toolkit.callTool("search_auto", { query: "rust async runtime comparison" }) as {
+      structuredContent: { route: { provider: string } };
+    };
+    assert.equal(first.structuredContent.route.provider, "deepseek");
+    assert.equal(tavilySearchHits, 1);
+    const cooldownUntil = toolkit.rotation.providerCooldownUntil("tavily_keyless", "search");
+    assert.ok(cooldownUntil !== undefined && cooldownUntil >= Date.now() + 115_000);
+
+    // Second query while cooling skips tavily_keyless completely.
+    await toolkit.callTool("search_auto", { query: "python async runtime comparison" });
+    assert.equal(tavilySearchHits, 1, "cooling keyless provider must be skipped while cooldown_until > now");
+
+    // 2. fetch_auto: tavily_keyless_fetch failure does NOT consume paid maxProviders=3, so parallel(1) + you(2) + octen(3) all get tried.
+    const fetched = await toolkit.callTool("fetch_auto", { url: "https://target.example/a" }) as {
+      structuredContent: { route: { provider: string } };
+    };
+    assert.equal(fetched.structuredContent.route.provider, "octen");
+    assert.equal(octenFetchHits, 1);
+  } finally {
+    globalThis.fetch = original;
+    await toolkit.close();
     rmSync(directory, { recursive: true, force: true });
   }
 });

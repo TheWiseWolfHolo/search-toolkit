@@ -6,6 +6,13 @@ import type { AutoCapability, KeySelection, KeyStrategy, MonthlyRequestQuota, Qu
 
 export type { QuotaUnit } from "./types.js";
 
+export interface BillingAccountRecord {
+  provider: string;
+  account: string;
+  reading: string;
+  checked_at: number;
+}
+
 const SCHEMA_VERSION = 2;
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -145,20 +152,54 @@ export class RotationStore {
       CREATE TABLE IF NOT EXISTS provider_health (
         provider TEXT PRIMARY KEY,
         failure_score REAL NOT NULL DEFAULT 0,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        cooldown_until INTEGER
       );
       CREATE TABLE IF NOT EXISTS billing_account (
         provider TEXT NOT NULL,
         account TEXT NOT NULL,
         reading TEXT NOT NULL,
+        checked_at INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (provider, account)
       );
     `);
+    this.addColumn("cooldown_until", "INTEGER", "provider_health");
+    this.addColumn("checked_at", "INTEGER NOT NULL DEFAULT 0", "billing_account");
   }
 
   /** Shared SQLite connection for co-located state tables such as the result cache and tool catalog. */
   database(): DatabaseSync {
     return this.db;
+  }
+
+  /** Read persisted account-level billing snapshots (returns [] on read error). */
+  readBillingAccounts(provider?: string): BillingAccountRecord[] {
+    if (this.closed) return [];
+    try {
+      if (provider !== undefined) {
+        return this.statement(
+          "SELECT provider, account, reading, checked_at FROM billing_account WHERE provider = ?",
+        ).all(provider) as unknown as BillingAccountRecord[];
+      }
+      return this.statement(
+        "SELECT provider, account, reading, checked_at FROM billing_account",
+      ).all() as unknown as BillingAccountRecord[];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Persist one account-level billing snapshot cleanly (advisory; ignores busy/read-only DB failures). */
+  saveBillingAccount(provider: string, account: string, reading: string, checkedAt = Date.now()): void {
+    if (this.closed) return;
+    try {
+      this.statement(`
+        INSERT INTO billing_account(provider, account, reading, checked_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(provider, account) DO UPDATE SET reading = excluded.reading, checked_at = excluded.checked_at
+      `).run(provider, account, reading, checkedAt);
+    } catch {
+      // Billing persistence is advisory and must not fail live quota reads.
+    }
   }
 
   /**
@@ -168,24 +209,78 @@ export class RotationStore {
    * row mark a provider flaky and one success or a quiet half hour clears it.
    * When a capability is supplied, scores stay isolated per capability so Fetch
    * hiccups never demote Search on dual-capability providers.
+   * Optional `cooldownMs` records an explicit provider-level cooldown window
+   * (e.g. keyless 429/432 honoring Retry-After); a success clears it.
    */
-  recordProviderOutcome(provider: string, failed: boolean, capability?: AutoCapability): void {
+  recordProviderOutcome(provider: string, failed: boolean, capability?: AutoCapability, cooldownMs?: number): void {
     const key = capability ? `${provider}:${capability}` : provider;
     const now = Date.now();
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const current = this.decayedScore(this.statement("SELECT failure_score, updated_at FROM provider_health WHERE provider = ?")
-        .get(key) as { failure_score: number; updated_at: number } | undefined, now);
+      const existing = this.statement("SELECT failure_score, updated_at, cooldown_until FROM provider_health WHERE provider = ?")
+        .get(key) as { failure_score: number; updated_at: number; cooldown_until: number | null } | undefined;
+      const current = this.decayedScore(existing, now);
       const next = current * (1 - HEALTH_STEP) + (failed ? HEALTH_STEP : 0);
+      let nextCooldown: number | null = null;
+      if (failed) {
+        const clamped = cooldownMs !== undefined && Number.isFinite(cooldownMs) && cooldownMs > 0
+          ? Math.min(Math.max(Math.round(cooldownMs), 5_000), 6 * HOUR)
+          : undefined;
+        const proposed = clamped !== undefined ? now + clamped : undefined;
+        const prev = typeof existing?.cooldown_until === "number" && existing.cooldown_until > now
+          ? existing.cooldown_until
+          : undefined;
+        nextCooldown = proposed !== undefined && prev !== undefined
+          ? Math.max(proposed, prev)
+          : proposed ?? prev ?? null;
+      }
       this.statement(`
-        INSERT INTO provider_health(provider, failure_score, updated_at) VALUES (?, ?, ?)
-        ON CONFLICT(provider) DO UPDATE SET failure_score = excluded.failure_score, updated_at = excluded.updated_at
-      `).run(key, next, now);
+        INSERT INTO provider_health(provider, failure_score, updated_at, cooldown_until) VALUES (?, ?, ?, ?)
+        ON CONFLICT(provider) DO UPDATE SET
+          failure_score = excluded.failure_score,
+          updated_at = excluded.updated_at,
+          cooldown_until = excluded.cooldown_until
+      `).run(key, next, now, nextCooldown);
       this.db.exec("COMMIT");
     } catch (error) {
       this.rollback();
       throw error;
     }
+  }
+
+  /** Active provider-level cooldown timestamp (ms epoch) if currently cooling down, else undefined. */
+  providerCooldownUntil(provider: string, capability?: AutoCapability): number | undefined {
+    const now = Date.now();
+    const map = this.providerCooldowns(capability, now);
+    return map.get(provider);
+  }
+
+  /** Active provider-level cooldowns (> now), scoped to capability when provided. */
+  providerCooldowns(capability?: AutoCapability, now = Date.now()): Map<string, number> {
+    const rows = this.statement(
+      "SELECT provider, cooldown_until FROM provider_health WHERE cooldown_until IS NOT NULL AND cooldown_until > ?",
+    ).all(now) as Array<{ provider: string; cooldown_until: number }>;
+    const cooldowns = new Map<string, number>();
+    if (capability) {
+      const suffix = `:${capability}`;
+      for (const row of rows) {
+        if (!row.provider.includes(":")) {
+          cooldowns.set(row.provider, row.cooldown_until);
+        }
+      }
+      for (const row of rows) {
+        if (row.provider.endsWith(suffix)) {
+          const base = row.provider.slice(0, -suffix.length);
+          cooldowns.set(base, Math.max(cooldowns.get(base) ?? 0, row.cooldown_until));
+        }
+      }
+      return cooldowns;
+    }
+    for (const row of rows) {
+      const base = row.provider.split(":")[0] ?? row.provider;
+      cooldowns.set(base, Math.max(cooldowns.get(base) ?? 0, row.cooldown_until));
+    }
+    return cooldowns;
   }
 
   /**
@@ -235,11 +330,11 @@ export class RotationStore {
   }
 
   /** Columns added after a state file was first created. Older processes keep working: they name their columns. */
-  private addColumn(name: string, type: string): void {
-    const columns = this.db.prepare("PRAGMA table_info(key_state)").all() as Array<{ name: string }>;
+  private addColumn(name: string, type: string, table = "key_state"): void {
+    const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
     if (columns.some((column) => column.name === name)) return;
     try {
-      this.db.exec(`ALTER TABLE key_state ADD COLUMN ${name} ${type}`);
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
     } catch (error) {
       // Another process starting at the same moment may have added it first.
       if (!/duplicate column/i.test(error instanceof Error ? error.message : String(error))) throw error;

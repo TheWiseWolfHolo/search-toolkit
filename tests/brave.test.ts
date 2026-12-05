@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { HttpError } from "../src/errors.js";
 import { BraveAdapter } from "../src/rest/adapters.js";
-import { RestProvider } from "../src/rest/base.js";
+import { parseRateLimitResetMs, RestProvider } from "../src/rest/base.js";
 import { cleanHighlightText } from "../src/rest/normalize.js";
 import { RotationStore } from "../src/rotation.js";
 import { SearchToolkit } from "../src/toolkit.js";
@@ -67,6 +67,7 @@ test("Brave LLM Context uses the official POST contract", async () => {
       spellcheck: false,
       enableLocal: false,
       enableSourceMetadata: true,
+      includeFetchMetadata: true,
       locationCity: "Singapore",
       locationCountry: "SG",
     }, "test-key") as Record<string, unknown>;
@@ -84,16 +85,15 @@ test("Brave LLM Context uses the official POST contract", async () => {
       count: 12,
       maximum_number_of_urls: 6,
       maximum_number_of_tokens: 8192,
-      maximum_number_of_snippets: 24,
       context_threshold_mode: "strict",
       maximum_number_of_tokens_per_url: 1024,
-      maximum_number_of_snippets_per_url: 8,
       goggles: ["https://example.com/goggle"],
       freshness: "pw",
       safesearch: "moderate",
       spellcheck: false,
       enable_local: false,
       enable_source_metadata: true,
+      include_fetch_metadata: true,
     });
     assert.equal(((output.grounding as Record<string, unknown>).generic as unknown[]).length, 1);
     assert.ok(output.sources);
@@ -233,6 +233,62 @@ test("Brave captures passive monthly X-RateLimit-Remaining quota via RestProvide
       (err: unknown) => err instanceof HttpError && err.status === 502 && /no grounding payload/.test(err.message),
     );
   } finally {
+    globalThis.fetch = originalFetch;
+    rotation.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Brave recordMonthlyRequestQuota swallows DB write errors on live HTTP 200 and parseRateLimitResetMs handles missing X-RateLimit-Limit", async () => {
+  // Missing X-RateLimit-Limit must not hide an exhausted monthly window (only explicit 0 limit means unlimited).
+  const missingLimit = new Headers({
+    "X-RateLimit-Remaining": "1, 0",
+    "X-RateLimit-Reset": "1, 86400",
+  });
+  assert.equal(parseRateLimitResetMs(missingLimit), 86_400_000);
+
+  // Explicit 0 limit window is unlimited and skipped in favor of bounded exhausted window.
+  const explicitZeroLimit = new Headers({
+    "X-RateLimit-Limit": "1, 0",
+    "X-RateLimit-Remaining": "0, 0",
+    "X-RateLimit-Reset": "2, 99999",
+  });
+  assert.equal(parseRateLimitResetMs(explicitZeroLimit), 2_000);
+
+  // Failing recordMonthlyRequestQuota must not abort a live HTTP 200 Brave search response.
+  const originalFetch = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-brave-db-err-"));
+  const rotation = new RotationStore(join(dir, "state.db"));
+  const originalRecordMonthly = rotation.recordMonthlyRequestQuota.bind(rotation);
+  rotation.recordMonthlyRequestQuota = () => {
+    throw new Error("SQLITE_READONLY: database is read-only");
+  };
+  const config = {
+    enabled: true,
+    auto: ["search"] as Array<"search">,
+    keys: ["brave-key-readonly-123"],
+    integration: { kind: "rest" as const, adapter: "brave" as const },
+  };
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    web: { results: [{ title: "Resilient Hit", url: "https://resilient.example/", description: "still returned" }] },
+  }), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+      "X-RateLimit-Remaining": "1, 900",
+      "X-RateLimit-Limit": "1, 2000",
+    },
+  });
+  try {
+    const provider = new RestProvider("brave", config, rotation, new BraveAdapter());
+    const web = provider.bindings().find((b) => b.upstreamName === "brave_web_search");
+    assert.ok(web);
+    const out = await web.call({ query: "db failure resilience" }) as {
+      structuredContent: { data: { items: Array<{ title: string }> } };
+    };
+    assert.equal(out.structuredContent.data.items[0]?.title, "Resilient Hit");
+  } finally {
+    rotation.recordMonthlyRequestQuota = originalRecordMonthly;
     globalThis.fetch = originalFetch;
     rotation.close();
     rmSync(dir, { recursive: true, force: true });

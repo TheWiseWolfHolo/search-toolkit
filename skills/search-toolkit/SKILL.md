@@ -31,8 +31,8 @@ If neither interface exists or has the capability, say so and use an available s
 
 ## Routing rules
 
-- Start with `search_auto`. Use `quality: max` for broad, ambiguous, multi-aspect, or high-value queries; `mode: exact` for quoted strings and error messages, `current` for news, `official` for official sites, `scholar` for papers, `code` for repositories and code examples, `context` for token-bounded grounding chunks. Pass `includeDomains` (path prefixes like `github.com/org` supported), `excludeDomains`, `freshness`, or `maxCharsPerResult` directly.
-- Use `fetch_auto` (`balanced` by default; `quality: max` for JS-heavy or blocked pages). Check `page.status`: `readable` means substantial body text; `partial` means a fragment (retry with `quality: max` if the page matters). On truncated readable pages, continue with the returned `nextOffset`.
+- Start with `search_auto`. Use `quality: max` for broad, ambiguous, multi-aspect, or high-value queries; `mode: exact` for quoted strings and error messages (English quoted phrases can use Exa Auto with strict phrase verification), `current` for news (leads with You.com, Exa news, and Octen News via `octen_news_search`), `official` for official sites, `scholar` for papers, `code` for repositories and code examples, `context` for token-bounded grounding chunks. Pass `includeDomains` (path prefixes like `github.com/org` supported), `excludeDomains`, `freshness`, or `maxCharsPerResult` directly. When opt-in keyless providers (Parallel MCP, You.com MCP, Tavily Keyless, Firecrawl MCP) are enabled, balanced `search_auto`, `search_images`, and `fetch_auto` use them automatically where eligible without starving billed fallbacks.
+- Use `fetch_auto` (`balanced` by default, probing Direct Markdown and opt-in keyless readers before billed extractors; `quality: max` for JS-heavy or blocked pages). Check `page.status`: `readable` means substantial body text; `partial` means a fragment (retry with `quality: max` if the page matters). On truncated readable pages, continue with the returned `nextOffset`.
 - Search Chinese topics in Chinese; Simplified and Traditional queries receive Chinese-market settings automatically.
 - `"cached":"4m"` (or `"12s"`) in the route block means a recent cached answer was reused. For breaking news that must be newer, note the age, rephrase, or pass `--no-cache` in CLI.
 - `search_auto` stops at the first provider with results. For consequential claims needing an independent second opinion, pass `crossCheck: true` (or corroborate with Brave). Reposts of one report count as one source.
@@ -43,7 +43,7 @@ If neither interface exists or has the capability, say so and use an available s
 
 - **Crawl, map, and research**: use Firecrawl (`firecrawl_firecrawl_map`, `firecrawl_firecrawl_crawl`), Tavily, or LinkUp only when lookup is insufficient. Keep routine search on `search_auto`, not `firecrawl_firecrawl_search` (narrow US queries can trigger extra Ultrasearch credits).
 - **Grok (`grok_x_search`, `grok_web_x_search`)**: use only when X posts or threads matter. Returns a cited answer, not a URL list. Default to `depth: fast`; `deep` (4 agents) and `max` (16 agents, ~$2-3/call) are for broad multi-faceted research, never single facts.
-- **Long billed jobs (`exa_agent_run`)**: run only when the user explicitly requests one.
+- **Long billed jobs (`exa_agent_run`)**: run only when the user explicitly requests one (check progress with `exa_agent_run_status` when exposed).
 - **AnySearch verticals**: manual-only; call `anysearch_get_sub_domains` first and pass only its returned sub-domain and parameter fields.
 - **DeepSeek (`deepseek_search`, `vercel_deepseek_search`)**: enforces a 128 Unicode code-point query cap (skipped automatically in `search_auto` when exceeded).
 - **Doubao (`doubao_search`)**: explicit user request or quota approval only; never a fallback.

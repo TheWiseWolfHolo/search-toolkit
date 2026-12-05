@@ -11,19 +11,41 @@ import {
 } from "../normalize.js";
 
 const NEED_CONTENT_MAX_CHARS = 32_000;
+const INDUSTRIES = new Set(["finance", "game", "health", "gov"]);
+
+const DOUBAO_CODE_STATUS: Record<number, number> = {
+  10400: 422,
+  10402: 422,
+  10403: 403,
+  10406: 402,
+  10408: 402,
+  10409: 403,
+  10412: 402,
+  10500: 502,
+  10501: 503,
+  700429: 429,
+  700901: 401,
+  700902: 401,
+};
 
 export class DoubaoAdapter implements RestAdapter {
   tools(): Tool[] {
     return [searchTool(
       "doubao_search",
       "Doubao Web Search (manual only)",
-      "Search the Chinese web through Doubao (Volcengine Fusion Search). This provider is manual-only to preserve the monthly free quota.",
+      "Search the Chinese web through Doubao Search Custom Edition (Volcengine). Manual-only to preserve the monthly free quota (500 calls/month).",
       {
         timeRange: { type: "string", description: "Time window: OneDay, OneWeek, OneMonth, OneYear, or YYYY-MM-DD..YYYY-MM-DD" },
-        sites: { type: "array", maxItems: 5, items: { type: "string" }, description: "Restrict to up to 5 hostnames" },
+        sites: { type: "array", maxItems: 20, items: { type: "string" }, description: "Restrict to up to 20 hostnames" },
         blockHosts: { type: "array", maxItems: 5, items: { type: "string" }, description: "Exclude up to 5 hostnames" },
-        needContent: { type: "boolean", default: false, description: "Include full extracted text content alongside summaries" },
-        contentFormat: { type: "string", enum: ["text", "markdown"], description: "Format for extracted content when needContent=true" },
+        needContent: { type: "boolean", default: false, description: "Require results with full extracted body content (Filter.NeedContent)" },
+        contentFormat: { type: "string", enum: ["text", "markdown"], description: "Format for returned body content (sent as ContentFormats)" },
+        authInfoLevel: { type: "integer", enum: [0, 1], description: "Source authority filter: 0 = unlimited (default), 1 = highly authoritative only" },
+        icpHostOnly: { type: "boolean", default: false, description: "Restrict results to ICP-licensed mainland China domains" },
+        industry: { type: "string", enum: ["finance", "game", "health", "gov"], description: "Industry vertical filter" },
+        queryRewrite: { type: "boolean", default: false, description: "Enable server-side QueryRewrite (increases latency)" },
+        enableWaiting: { type: "boolean", default: false, description: "Queue requests instead of rejecting on QPS limit (700429)" },
+        maxWaitTime: { type: "integer", minimum: 100, maximum: 10_000, description: "Max queue wait in ms when enableWaiting=true (default 5000, max 10000)" },
       },
     )];
   }
@@ -36,30 +58,43 @@ export class DoubaoAdapter implements RestAdapter {
     context?: RestAdapterContext,
   ): Promise<unknown> {
     const filter: Record<string, unknown> = { NeedUrl: true };
-    const sites = cleanHosts(arrayArg(args, "sites"));
-    const blockHosts = cleanHosts(arrayArg(args, "blockHosts"));
+    const sites = cleanHosts(arrayArg(args, "sites")).slice(0, 20);
+    const blockHosts = cleanHosts(arrayArg(args, "blockHosts")).slice(0, 5);
     if (sites.length) filter.Sites = sites.join("|");
     if (blockHosts.length) filter.BlockHosts = blockHosts.join("|");
-    const limit = Math.max(1, Math.round(numberArg(args, "limit", 6)));
+    const preferContent = args.needContent === true;
+    if (preferContent) filter.NeedContent = true;
+    if (args.authInfoLevel === 0 || args.authInfoLevel === 1) filter.AuthInfoLevel = args.authInfoLevel;
+    if (args.icpHostOnly === true) filter.IcpHostOnly = true;
+
+    const limit = Math.min(50, Math.max(1, Math.round(numberArg(args, "limit", 6))));
     const body: Record<string, unknown> = {
       Query: stringArg(args, "query"),
       SearchType: "web",
       Count: limit,
-      NeedSummary: true,
       Filter: filter,
     };
     const timeRange = stringArg(args, "timeRange").trim();
     if (timeRange) body.TimeRange = timeRange;
-    const preferContent = args.needContent === true;
-    if (preferContent) body.NeedContent = true;
-    const contentFormat = stringArg(args, "contentFormat");
-    if (contentFormat) body.ContentFormat = contentFormat;
+    const contentFormat = stringArg(args, "contentFormat").trim().toLowerCase();
+    if (contentFormat) body.ContentFormats = contentFormat;
+    const industry = stringArg(args, "industry").trim().toLowerCase();
+    if (INDUSTRIES.has(industry)) body.Industry = industry;
+    if (args.queryRewrite === true) body.QueryControl = { QueryRewrite: true };
+    const enableWaiting = args.enableWaiting === true;
+    const maxWaitTime = typeof args.maxWaitTime === "number" && Number.isFinite(args.maxWaitTime)
+      ? Math.min(10_000, Math.max(100, Math.round(args.maxWaitTime)))
+      : undefined;
+    if (enableWaiting) body.EnableWaiting = true;
+    if (maxWaitTime !== undefined) body.MaxWaitTime = maxWaitTime;
+
+    const defaultTimeoutMs = enableWaiting ? 15_000 + (maxWaitTime ?? 5_000) : 15_000;
     const data = await requestJson(baseUrlOf(config, "https://open.feedcoopapi.com/search_api/web_search"), {
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json; charset=utf-8" },
       body: JSON.stringify(body),
     }, {
-      timeoutMs: timeoutOf(config, 15_000),
+      timeoutMs: timeoutOf(config, defaultTimeoutMs),
       ...(context?.signal ? { signal: context.signal } : {}),
     });
     const metaError = objectRecord(objectRecord(data.ResponseMetadata).Error);
@@ -69,15 +104,18 @@ export class DoubaoAdapter implements RestAdapter {
       const rawMessage = String(metaError.Message ?? code ?? "Doubao error");
       const safeMessage = redact(rawMessage).slice(0, 500);
       const combined = `${code} ${safeMessage}`;
-      const status = codeN === 10406 || /balance|quota|arrears|insufficient|余额不足|欠费|配额/i.test(combined)
-        ? 402
-        : codeN === 700429 || /rate[\s_-]?limit|qps|throttl|too[\s_-]?many[\s_-]?requests|concurrency|限流|并发|频率/i.test(combined)
-          ? 429
-          : /auth|token|signature|forbidden|invalid[\s_-]?api[\s_-]?key|access[\s_-]?denied|unauthorized|鉴权|密钥无效/i.test(combined)
-            ? 401
-            : /invalid[\s_-]?param(?:eter)?|missing[\s_-]?param(?:eter)?|bad[\s_-]?request|参数(?:错误|无效|缺失)/i.test(combined)
-              ? 422
-              : 502;
+      const mapped = Number.isInteger(codeN) ? DOUBAO_CODE_STATUS[codeN] : undefined;
+      const status = mapped !== undefined
+        ? mapped
+        : /balance|quota|arrears|insufficient|renew|reactivate|余额不足|欠费|配额/i.test(combined)
+          ? 402
+          : /rate[\s_-]?limit|qps|throttl|too[\s_-]?many[\s_-]?requests|concurrency|限流|并发|频率/i.test(combined)
+            ? 429
+            : /auth|token|signature|forbidden|invalid[\s_-]?api[\s_-]?key|access[\s_-]?denied|unauthorized|鉴权|密钥无效/i.test(combined)
+              ? 401
+              : /invalid[\s_-]?param(?:eter)?|missing[\s_-]?param(?:eter)?|bad[\s_-]?request|参数(?:错误|无效|缺失)/i.test(combined)
+                ? 422
+                : 502;
       throw new HttpError(`HTTP ${status}: ${safeMessage}${code ? ` (${code})` : ""}`, status);
     }
     const result = data.Result as Record<string, unknown> | undefined;

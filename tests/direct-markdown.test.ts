@@ -8,6 +8,7 @@ import {
   createFetchTransport,
   DirectMarkdownAdapter,
   isPrivateIp,
+  parseContentSignal,
   pinnedHttpGet,
   resolvePublicFetchTarget,
   type DirectHttpResponse,
@@ -542,4 +543,58 @@ test("pinnedHttpGet rejects cleanly on immediate connection refusal and pre-abor
     pinnedHttpGet(closedTarget, { Accept: "text/markdown" }, aborted.signal),
     (err: unknown) => err instanceof Error && /already aborted/.test(err.message),
   );
+});
+
+test("parseContentSignal and DirectMarkdownAdapter parse Content-Signal directives and warn on ai-input=no or search=no", async () => {
+  assert.deepEqual(parseContentSignal("ai-train=no, search=yes, ai-input=NO"), {
+    "ai-train": "no",
+    search: "yes",
+    "ai-input": "no",
+  });
+  assert.deepEqual(parseContentSignal(undefined), {});
+  assert.deepEqual(parseContentSignal("malformed, =missing, ok=yes"), { ok: "yes" });
+
+  const lookup: DnsLookupFn = async () => [{ address: "93.184.216.34" }];
+  let signalHeader = "ai-train=no, ai-input=no, search=no";
+  const transport: DirectMarkdownTransport = async () => makeResponse(VALID_MARKDOWN, {
+    headers: { "content-signal": signalHeader },
+  });
+  const adapter = new DirectMarkdownAdapter(lookup, transport);
+
+  const restricted = await adapter.call(
+    "direct_markdown_fetch",
+    { url: "https://docs.example.com/restricted" },
+    "",
+    directConfig(),
+  ) as {
+    contentSignal?: string;
+    contentSignalDirectives?: Record<string, string>;
+    warnings?: string[];
+  };
+  assert.equal(restricted.contentSignal, "ai-train=no, ai-input=no, search=no");
+  assert.deepEqual(restricted.contentSignalDirectives, {
+    "ai-train": "no",
+    "ai-input": "no",
+    search: "no",
+  });
+  assert.equal(restricted.warnings?.length, 1);
+  assert.match(restricted.warnings?.[0] ?? "", /restricts ai-input and search/i);
+
+  // Permitted ai-input=yes and search=yes emit directives without warnings.
+  signalHeader = "ai-train=no, ai-input=yes, search=yes";
+  const allowed = await adapter.call(
+    "direct_markdown_fetch",
+    { url: "https://docs.example.com/allowed" },
+    "",
+    directConfig(),
+  ) as {
+    contentSignalDirectives?: Record<string, string>;
+    warnings?: string[];
+  };
+  assert.deepEqual(allowed.contentSignalDirectives, {
+    "ai-train": "no",
+    "ai-input": "yes",
+    search: "yes",
+  });
+  assert.equal(allowed.warnings, undefined);
 });

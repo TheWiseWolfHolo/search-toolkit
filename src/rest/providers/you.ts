@@ -1,5 +1,5 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { HttpError, TargetPageError } from "../../errors.js";
+import { HttpError, InvalidRequestError, TargetPageError } from "../../errors.js";
 import { cleanError } from "../../provenance.js";
 import type { ProviderConfig, SearchItem } from "../../types.js";
 import {
@@ -73,7 +73,18 @@ export class YouAdapter implements RestAdapter {
         knowledge: {
           type: "boolean",
           default: false,
-          description: "Include live licensed knowledge cards (stock/crypto prices, weather, sports, economic data) alongside web/news at no extra cost",
+          description: "Include live licensed knowledge cards (stock/crypto prices, weather, sports, economic data; or people/companies with knowledgeMode=pro) alongside web/news at no extra cost",
+        },
+        knowledgeMode: {
+          type: "string",
+          enum: ["standard", "pro"],
+          description: "Knowledge mode: standard (licensed facts/prices/weather/sports) or pro (adds structured people and company cards); setting this enables knowledge",
+        },
+        knowledgeCount: {
+          type: "integer",
+          minimum: 1,
+          maximum: 25,
+          description: "Max rows returned per structured knowledge list card (1-25, default 10)",
         },
         strictOperators: {
           type: "boolean",
@@ -113,7 +124,7 @@ export class YouAdapter implements RestAdapter {
             minItems: 1,
             items: { type: "string", enum: ["markdown", "html", "metadata"] },
             default: ["markdown"],
-            description: "Content formats to return",
+            description: "Content formats to return (markdown, html; metadata is returned automatically by /v1/extract)",
           },
           extractionSource: {
             type: "string",
@@ -122,10 +133,17 @@ export class YouAdapter implements RestAdapter {
           },
           parseEffort: {
             type: "string",
-            enum: ["fast", "balanced", "thorough"],
-            description: "Extraction depth for complex pages",
+            enum: ["lite", "standard"],
+            default: "standard",
+            description: "PDF parse effort: lite (embedded text only, no page charge) or standard (default, parses charts/images with an advanced model); ignored on webpages",
           },
-          crawlTimeout: { type: "integer", minimum: 1, maximum: 60, default: 10 },
+          crawlTimeout: {
+            type: "integer",
+            minimum: 2,
+            maximum: 100,
+            default: 30,
+            description: "End-to-end request timeout in seconds (2-100, default 30)",
+          },
           maxAgeSeconds: { type: "integer", minimum: 0, description: "0 forces extraction_source=fetch; 1-3600 selects blend; >3600 selects cache when extractionSource is omitted" },
         },
         additionalProperties: false,
@@ -186,7 +204,24 @@ export class YouAdapter implements RestAdapter {
       if (excludeDomains.length) body.exclude_domains = excludeDomains;
       if (boostDomains.length) body.boost_domains = boostDomains;
     }
-    if (args.knowledge === true) body.knowledge = { mode: "standard" };
+    const rawKnowledge = args.knowledge;
+    const knowledgeObj = rawKnowledge && typeof rawKnowledge === "object" && !Array.isArray(rawKnowledge)
+      ? rawKnowledge as Record<string, unknown>
+      : undefined;
+    const rawKnowledgeMode = stringArg(args, "knowledgeMode").trim()
+      || (knowledgeObj ? stringValue(knowledgeObj.mode)?.trim() ?? "" : "");
+    const rawKnowledgeCount = typeof args.knowledgeCount === "number" && Number.isFinite(args.knowledgeCount)
+      ? args.knowledgeCount
+      : knowledgeObj && typeof knowledgeObj.count === "number" && Number.isFinite(knowledgeObj.count)
+        ? knowledgeObj.count
+        : undefined;
+    if (rawKnowledge === true || knowledgeObj || rawKnowledgeMode === "standard" || rawKnowledgeMode === "pro") {
+      const mode = rawKnowledgeMode === "pro" ? "pro" : "standard";
+      const count = rawKnowledgeCount !== undefined
+        ? Math.min(25, Math.max(1, Math.round(rawKnowledgeCount)))
+        : undefined;
+      body.knowledge = { mode, ...(count !== undefined ? { count } : {}) };
+    }
     if (typeof args.strictOperators === "boolean") body.strict_operators = args.strictOperators;
     const contentLevel = stringArg(args, "contentLevel");
     const extractionSource = stringArg(args, "extractionSource");
@@ -276,16 +311,21 @@ export class YouAdapter implements RestAdapter {
         ?? (maxAgeSeconds !== undefined && maxAgeSeconds > 0
           ? (maxAgeSeconds <= 3_600 ? "blend" : "cache")
           : undefined);
-    const parseEffort = stringArg(args, "parseEffort") || undefined;
-    const timeout = typeof args.crawlTimeout === "number" && Number.isFinite(args.crawlTimeout) ? args.crawlTimeout : undefined;
+    const rawParseEffort = stringArg(args, "parseEffort").trim();
+    if (rawParseEffort && rawParseEffort !== "lite" && rawParseEffort !== "standard") {
+      throw new InvalidRequestError(`You.com /v1/extract parseEffort must be "lite" or "standard", got "${rawParseEffort}"`);
+    }
+    const parseEffort = rawParseEffort || undefined;
+    const timeout = typeof args.crawlTimeout === "number" && Number.isFinite(args.crawlTimeout)
+      ? Math.min(100, Math.max(2, Math.round(args.crawlTimeout)))
+      : undefined;
     const endpoint = endpointOf(config, "https://ydc-index.io", "/v1/extract");
-    const timeoutMs = timeoutOf(config, Math.max(30_000, (timeout ?? 10) * 1000 + 15_000));
+    const timeoutMs = timeoutOf(config, Math.max(45_000, (timeout ?? 30) * 1000 + 15_000));
 
     const settled = await mapWithConcurrency(urls, CONTENTS_CONCURRENCY, async (url) => {
       const body: Record<string, unknown> = {
         url,
         ...(fullPageFormats.length ? { full_page: { extraction_formats: fullPageFormats } } : {}),
-        ...(formats.includes("metadata") ? { metadata: true } : {}),
         ...(extractionSource ? { extraction_source: extractionSource } : {}),
         ...(parseEffort ? { parse_effort: parseEffort } : {}),
         ...(timeout !== undefined ? { timeout } : {}),
@@ -341,10 +381,11 @@ export class YouAdapter implements RestAdapter {
     const wantsText = fullPageFormats.length > 0;
     const formatted = pages.map((page) => {
       const contents = objectRecord(page.contents);
+      const fullPage = objectRecord(contents.full_page);
       const title = stringValue(page.title) ?? stringValue(objectRecord(page.metadata).title);
       const url = stringValue(page.url);
-      const markdown = stringValue(contents.markdown) ?? stringValue(page.markdown);
-      const html = stringValue(contents.html) ?? stringValue(page.html);
+      const markdown = stringValue(fullPage.markdown) ?? stringValue(contents.markdown) ?? stringValue(page.markdown);
+      const html = stringValue(fullPage.html) ?? stringValue(contents.html) ?? stringValue(page.html);
       const content = markdown ?? html ?? "";
       const metaBlock = !content.trim() && formats.includes("metadata") && page.metadata && typeof page.metadata === "object"
         ? JSON.stringify(page.metadata, null, 2)
@@ -360,8 +401,9 @@ export class YouAdapter implements RestAdapter {
 
     const hasText = pages.some((page) => {
       const contents = objectRecord(page.contents);
-      return Boolean((stringValue(contents.markdown) ?? stringValue(page.markdown))?.trim()
-        || (stringValue(contents.html) ?? stringValue(page.html))?.trim());
+      const fullPage = objectRecord(contents.full_page);
+      return Boolean((stringValue(fullPage.markdown) ?? stringValue(contents.markdown) ?? stringValue(page.markdown))?.trim()
+        || (stringValue(fullPage.html) ?? stringValue(contents.html) ?? stringValue(page.html))?.trim());
     });
     if (wantsText && !hasText) {
       if (firstFatalError) throw firstFatalError;

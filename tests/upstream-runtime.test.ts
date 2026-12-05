@@ -12,7 +12,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, McpError, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { integrationFingerprint } from "../src/catalog.js";
-import { isTimeout, TargetPageError } from "../src/errors.js";
+import { HttpError, isAbortError, isTimeout, TargetPageError } from "../src/errors.js";
 import { RotationStore } from "../src/rotation.js";
 import { SearchToolkit } from "../src/toolkit.js";
 import type { ProviderConfig } from "../src/types.js";
@@ -565,6 +565,120 @@ test("remote_mcp enforces integration.timeoutMs, protects fetch keys on 401/429,
       assert.equal(flakyAttempts, 2);
     } finally {
       await concurrent.close();
+    }
+  } finally {
+    rotation.close();
+    await remote.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("UpstreamMcpProvider propagates AbortSignal without penalizing keys or dropping healthy clients, and scrubs AnySearch 402 bodies", async () => {
+  let slowInvocations = 0;
+  const remote = await startRemoteMcp({
+    listTools: () => ({
+      tools: [
+        { name: "cancellable_op", inputSchema: { type: "object" as const } },
+        { name: "fast_op", inputSchema: { type: "object" as const } },
+        { name: "anysearch_web", inputSchema: { type: "object" as const } },
+      ],
+    }),
+    callTool: async (name, args, _req, signal) => {
+      if (name === "cancellable_op") {
+        slowInvocations += 1;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 4_000);
+          signal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            resolve();
+          }, { once: true });
+        });
+        return { content: [{ type: "text", text: "late" }] };
+      }
+      if (name === "fast_op") {
+        return { content: [{ type: "text", text: "healthy-client-ok" }] };
+      }
+      if (name === "anysearch_web") {
+        if (args.kind === "tool_402") {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "HTTP 402 Payment Required: SECRET_ACCOUNT_LEAK_TOKEN_999 insufficient credits" }],
+          };
+        }
+        throw new McpError(-32_603, "HTTP 402 Payment Required: SENSITIVE_BILLING_DUMP_888");
+      }
+      return { content: [{ type: "text", text: "ok" }] };
+    },
+  });
+
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-abort-anysearch-"));
+  const rotation = new RotationStore(join(directory, "state.db"));
+  try {
+    // 1. Caller abort rejects cleanly without recording key failure or dropping the healthy client.
+    const abortProvider = new UpstreamMcpProvider("abortable", {
+      enabled: true,
+      auto: ["search"],
+      keys: ["abort-key-1"],
+      integration: { kind: "remote_mcp", url: remote.url, auth: { kind: "bearer" } },
+    }, rotation);
+    try {
+      const tools = await abortProvider.discover();
+      const bindings = abortProvider.bindingsFor(tools);
+      const cancelBinding = bindings.find((b) => b.upstreamName === "cancellable_op");
+      const fastBinding = bindings.find((b) => b.upstreamName === "fast_op");
+      assert.ok(cancelBinding && fastBinding);
+
+      const controller = new AbortController();
+      const pending = cancelBinding.call({}, { signal: controller.signal });
+      setTimeout(() => controller.abort("caller aborted"), 30);
+      await assert.rejects(pending, (err: unknown) => isAbortError(err, controller.signal));
+      assert.equal(slowInvocations, 1);
+
+      const slotAfterAbort = rotation.status("abortable", ["abort-key-1"]).keys[0]?.status;
+      assert.equal(slotAfterAbort?.status, "healthy");
+      assert.equal(slotAfterAbort?.failures, 0);
+
+      // Healthy client still works immediately on subsequent call.
+      const fastOut = await fastBinding.call({});
+      assert.match(bodyText(fastOut), /healthy-client-ok/);
+    } finally {
+      await abortProvider.close();
+    }
+
+    // 2. AnySearch 402 scrubs raw body from both tool_402 and rpc_402 (normalized to HttpError 402) + rotation last_error.
+    const anysearch = new UpstreamMcpProvider("anysearch", {
+      enabled: true,
+      auto: ["search"],
+      keys: ["as-key-1"],
+      integration: { kind: "remote_mcp", url: remote.url, auth: { kind: "bearer" } },
+    }, rotation);
+    try {
+      const tools = await anysearch.discover();
+      const binding = anysearch.bindingsFor(tools).find((b) => b.upstreamName === "anysearch_web");
+      assert.ok(binding);
+
+      await assert.rejects(
+        binding.call({ kind: "tool_402" }),
+        (err: unknown) => err instanceof HttpError
+          && err.status === 402
+          && /response body omitted for security/.test(err.message)
+          && !/SECRET_ACCOUNT_LEAK_TOKEN_999/.test(err.message),
+      );
+      const status1 = rotation.status("anysearch", ["as-key-1"]).keys[0]?.status;
+      assert.doesNotMatch(String(status1?.last_error ?? ""), /SECRET_ACCOUNT_LEAK_TOKEN_999/);
+
+      rotation.reset("anysearch", ["as-key-1"]);
+      await assert.rejects(
+        binding.call({ kind: "rpc_402" }),
+        (err: unknown) => err instanceof HttpError
+          && err.status === 402
+          && /response body omitted for security/.test(err.message)
+          && !/SENSITIVE_BILLING_DUMP_888/.test(err.message),
+      );
+      const status2 = rotation.status("anysearch", ["as-key-1"]).keys[0]?.status;
+      assert.doesNotMatch(String(status2?.last_error ?? ""), /SENSITIVE_BILLING_DUMP_888/);
+    } finally {
+      await anysearch.close();
     }
   } finally {
     rotation.close();

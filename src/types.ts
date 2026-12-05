@@ -144,6 +144,8 @@ export interface CallOptions {
   slot?: number;
   /** Permit selecting 402-exhausted slots while still blocking 401/403/429 benched slots ($0 promo tools). */
   allowExhausted?: boolean;
+  /** Abort signal propagated from MCP client cancellation or caller timeouts. */
+  signal?: AbortSignal;
 }
 
 export interface CallToolOptions {
@@ -151,6 +153,8 @@ export interface CallToolOptions {
   allowTool?: (tool: Tool) => boolean;
   /** Whether the caller has owner-level access (e.g. live quota refresh). Defaults to true for local stdio/CLI. */
   isOwner?: boolean;
+  /** Abort signal propagated from MCP client cancellation (`notifications/cancelled`). */
+  signal?: AbortSignal;
 }
 
 export interface ToolBinding {

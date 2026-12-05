@@ -614,15 +614,39 @@ export class DirectMarkdownAdapter implements RestAdapter {
     if (!isUsableFetchText(body)) {
       throw new TargetPageError("direct_markdown_fetch returned thin or challenge markdown");
     }
+    // Cloudflare Markdown for Agents stopped emitting x-markdown-tokens on 2026-10-09
+    // when it switched to in-process streaming conversion; keep opportunistic parsing for other hosts.
     const tokensHeader = response.headers.get("x-markdown-tokens");
     const markdownTokens = tokensHeader && /^\d+$/.test(tokensHeader.trim()) ? Number(tokensHeader.trim()) : undefined;
     const contentSignal = response.headers.get("content-signal")?.trim();
+    const signalDirectives = parseContentSignal(contentSignal);
+    const warnings: string[] = [];
+    const restricted = ["ai-input", "search"].filter((key) => signalDirectives[key] === "no");
+    if (restricted.length) {
+      warnings.push(`Origin Content-Signal header restricts ${restricted.join(" and ")} (${contentSignal})`);
+    }
     const finalUrl = current.url.toString();
     return {
       text: `URL: ${finalUrl}\n\n${body}`,
       url: finalUrl,
       ...(markdownTokens !== undefined ? { markdownTokens } : {}),
       ...(contentSignal ? { contentSignal } : {}),
+      ...(Object.keys(signalDirectives).length ? { contentSignalDirectives: signalDirectives } : {}),
+      ...(warnings.length ? { warnings } : {}),
     };
   }
+}
+
+/** Parse comma-separated Content-Signal directives (e.g. "ai-train=yes, search=yes, ai-input=no"). */
+export function parseContentSignal(header: string | null | undefined): Record<string, string> {
+  const directives: Record<string, string> = {};
+  if (!header) return directives;
+  for (const part of header.split(",")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim().toLowerCase();
+    const value = part.slice(eq + 1).trim().toLowerCase();
+    if (key && value) directives[key] = value;
+  }
+  return directives;
 }

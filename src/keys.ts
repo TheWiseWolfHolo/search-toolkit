@@ -1,6 +1,6 @@
 import {
-  CapabilityGateError, InvalidRequestError, isKeyFaultStatus, isPlanLimit, isQuotaExhausted, isTimeout, PlanLimitError,
-  shouldRetryWithNextKey, statusFromError, TargetPageError,
+  abortError, CapabilityGateError, InvalidRequestError, isAbortError, isKeyFaultStatus, isPlanLimit, isQuotaExhausted,
+  isTimeout, PlanLimitError, shouldRetryWithNextKey, statusFromError, TargetPageError,
 } from "./errors.js";
 import type { RotationStore } from "./rotation.js";
 import type { KeySelection, KeyTier, ProviderConfig } from "./types.js";
@@ -14,6 +14,8 @@ export interface RotationCall {
   pin?: number;
   /** Permit selecting 402-exhausted slots while still blocking 401/403/429 benched slots ($0 promo tools). */
   allowExhausted?: boolean;
+  /** Abort signal from caller cancellation; stops retries immediately without penalizing keys. */
+  signal?: AbortSignal;
 }
 
 /** A slot's tier: its own, else the provider default, else unknown. */
@@ -60,6 +62,7 @@ export async function callWithRotation<T>(
   attempt: (selection: KeySelection) => Promise<T>,
 ): Promise<T> {
   const keys = config.keys;
+  if (call.signal?.aborted) throw abortError(call.signal.reason);
   if (call.pin !== undefined) return attempt(rotation.select(provider, keys, { pin: call.pin }));
   const eligible = eligibleSlots(config, call.tools);
   if (eligible && eligible.length === 0) {
@@ -72,6 +75,7 @@ export async function callWithRotation<T>(
   let transientRetried = false;
   let lastError: unknown;
   for (let index = 0; index < maxAttempts; index += 1) {
+    if (call.signal?.aborted) throw abortError(call.signal.reason);
     const allowed = notFree ? (eligible ?? keys.map((_, slot) => slot)).filter((slot) => slotTier(config, slot) !== "free") : eligible;
     let selection: KeySelection;
     try {
@@ -89,6 +93,7 @@ export async function callWithRotation<T>(
       return await attempt(selection);
     } catch (error) {
       lastError = error;
+      if (isAbortError(error, call.signal)) throw error;
       if (error instanceof TargetPageError || error instanceof InvalidRequestError || isTimeout(error)) throw error;
       if (isPlanLimit(error)) {
         const planError = new PlanLimitError(error);

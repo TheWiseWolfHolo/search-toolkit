@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import test from "node:test";
-import { homedir } from "node:os";
-import { resolve } from "node:path";
-import { defaultConfigPath, exampleConfigPath, migrateConfig, normalizeConfig, readConfigFile, validateConfig } from "../src/config.js";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  defaultConfigPath, exampleConfigPath, loadBillingCredential, migrateConfig, normalizeConfig, readConfigFile,
+  sanitizedConfig, validateConfig,
+} from "../src/config.js";
 import type { ToolkitConfig } from "../src/types.js";
 
 function config(keys: string[]): ToolkitConfig {
@@ -367,4 +371,168 @@ test("validates grok customUrl, cache bounds, and MCP integration settings", () 
     }),
     /tinyfish\.options\.fetchBaseUrl must be a valid http\(s\) URL/,
   );
+});
+
+test("billingAccounts validates provider support, account names, and secret refs while preserving refs in migration and redacting sanitizedConfig", () => {
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-billing-cfg-"));
+  const secretFile = join(dir, "parallel-admin.key");
+  writeFileSync(secretFile, "par-billing-secret-value\n");
+  const envName = "SEARCH_TOOLKIT_TEST_EXA_BILLING_KEY";
+  const prevEnv = process.env[envName];
+  process.env[envName] = "exa-billing-secret-value";
+  try {
+    const raw = {
+      version: 2,
+      statePath: "state.db",
+      providers: {
+        exa: {
+          enabled: true,
+          auto: ["search"],
+          keys: ["exa-search-key"],
+          billingAccounts: { main_team: `env:${envName}` },
+          integration: { kind: "remote_mcp", url: "https://mcp.exa.ai/mcp", auth: { kind: "query", name: "exaApiKey" } },
+        },
+        parallel: {
+          enabled: true,
+          auto: ["search"],
+          keys: ["par-search-key"],
+          billingAccounts: { "corp-1": "file:parallel-admin.key" },
+          integration: { kind: "rest", adapter: "parallel" },
+        },
+      },
+    };
+    const { config, notes } = normalizeConfig(raw, dir);
+    assert.deepEqual(notes, []);
+    assert.deepEqual(config.providers.exa?.billingAccounts, { main_team: `env:${envName}` });
+    assert.deepEqual(config.providers.parallel?.billingAccounts, { "corp-1": "file:parallel-admin.key" });
+    assert.equal(config.providers.parallel?.billingBaseDir, dir);
+
+    assert.equal(loadBillingCredential(config.providers.exa!, "main_team", `env:${envName}`), "exa-billing-secret-value");
+    assert.equal(loadBillingCredential(config.providers.parallel!, "corp-1", "file:parallel-admin.key"), "par-billing-secret-value");
+
+    // migrateConfig preserves billingAccounts refs without resolving them.
+    const migrated = migrateConfig(raw, dir).document as {
+      providers: { exa: { billingAccounts?: Record<string, string> }; parallel: { billingAccounts?: Record<string, string> } };
+    };
+    assert.deepEqual(migrated.providers.exa.billingAccounts, { main_team: `env:${envName}` });
+    assert.deepEqual(migrated.providers.parallel.billingAccounts, { "corp-1": "file:parallel-admin.key" });
+
+    // sanitizedConfig exposes account names only, never refs or resolved values.
+    const summary = sanitizedConfig(config) as {
+      providers: { exa: { billingAccounts?: string[] }; parallel: { billingAccounts?: string[] } };
+    };
+    assert.deepEqual(summary.providers.exa.billingAccounts, ["main_team"]);
+    assert.deepEqual(summary.providers.parallel.billingAccounts, ["corp-1"]);
+    const serialized = JSON.stringify(summary);
+    assert.ok(!serialized.includes("exa-billing-secret-value") && !serialized.includes("par-billing-secret-value"));
+    assert.ok(!serialized.includes(envName) && !serialized.includes("parallel-admin.key"));
+
+    // Unsupported provider rejected.
+    assert.throws(
+      () => normalizeConfig({
+        version: 2,
+        statePath: "state.db",
+        providers: {
+          brave: {
+            enabled: true,
+            auto: ["search"],
+            keys: ["b-key"],
+            billingAccounts: { main: `env:${envName}` },
+            integration: { kind: "rest", adapter: "brave" },
+          },
+        },
+      }),
+      /brave\.billingAccounts is supported by Exa and Parallel/,
+    );
+
+    // Invalid account name regex rejected.
+    assert.throws(
+      () => normalizeConfig({
+        version: 2,
+        statePath: "state.db",
+        providers: {
+          exa: {
+            enabled: true,
+            auto: ["search"],
+            keys: ["e-key"],
+            billingAccounts: { "bad name!": `env:${envName}` },
+            integration: { kind: "remote_mcp", url: "https://mcp.exa.ai/mcp", auth: { kind: "bearer" } },
+          },
+        },
+      }),
+      /exa\.billingAccounts\.bad name! must be an env: or file: reference/,
+    );
+
+    // Non-string reference rejected.
+    assert.throws(
+      () => normalizeConfig({
+        version: 2,
+        statePath: "state.db",
+        providers: {
+          parallel: {
+            enabled: true,
+            auto: ["search"],
+            keys: ["p-key"],
+            billingAccounts: { main: 123 },
+            integration: { kind: "rest", adapter: "parallel" },
+          },
+        },
+      }),
+      /parallel\.billingAccounts\.main must be an env: or file: reference/,
+    );
+
+    // Plaintext credential rejected (must be env: or file:).
+    assert.throws(
+      () => normalizeConfig({
+        version: 2,
+        statePath: "state.db",
+        providers: {
+          parallel: {
+            enabled: true,
+            auto: ["search"],
+            keys: ["p-key"],
+            billingAccounts: { main: "plaintext-admin-secret" },
+            integration: { kind: "rest", adapter: "parallel" },
+          },
+        },
+      }),
+      /parallel\.billingAccounts\.main must be an env: or file: reference/,
+    );
+  } finally {
+    if (prevEnv === undefined) delete process.env[envName];
+    else process.env[envName] = prevEnv;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("keyless REST adapters (tavily_keyless and direct_markdown) allow empty keys and reject non-empty keys", () => {
+  for (const adapter of ["tavily_keyless", "direct_markdown"] as const) {
+    assert.doesNotThrow(() => normalizeConfig({
+      version: 2,
+      statePath: "state.db",
+      providers: {
+        [adapter]: {
+          enabled: true,
+          auto: ["fetch"],
+          keys: [],
+          integration: { kind: "rest", adapter },
+        },
+      },
+    }));
+    assert.throws(
+      () => normalizeConfig({
+        version: 2,
+        statePath: "state.db",
+        providers: {
+          [adapter]: {
+            enabled: true,
+            auto: ["fetch"],
+            keys: ["unexpected-key"],
+            integration: { kind: "rest", adapter },
+          },
+        },
+      }),
+      new RegExp(`${adapter}\\.keys must be empty for keyless REST adapter ${adapter}`),
+    );
+  }
 });

@@ -589,8 +589,8 @@ Commands:
   search-toolkit reset <provider> [slot] [--json]
                                                clear key cool-downs and exhaustion
   search-toolkit quota [provider] [--verbose] [--force] [--json]
-                                               remaining credit per key from each provider's billing API (free reads);
-                                               empty keys are marked exhausted, refilled ones return to rotation
+                                               remaining balance per key or configured billingAccounts (Exa, Parallel);
+                                               empty keys are marked exhausted unless the provider keeps a free tier (TinyFish, Vercel)
   search-toolkit config                        sanitized config summary
   search-toolkit cache-clear [--json]          drop cached search and fetch results
   search-toolkit migrate-config [--write] [--json]

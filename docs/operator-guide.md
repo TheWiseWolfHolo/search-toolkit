@@ -24,16 +24,18 @@ Only these `options` keys are read by adapters (unrecognized option keys produce
 | `grok` | `model` (default `grok-4.20-0309-non-reasoning`; `grok-4.7*` defaults `reasoningEffort` to `"low"`), `multiAgentModel` (default `grok-4.20-multi-agent-0309`), `reasoningEffort`, `systemPrompt`, `customUrl` |
 | `deepseek` | `localization` (optional IPv4/IPv6 for regional localization) |
 | `vercel_gateway` | `model` (default `nvidia/nemotron-3.5-lightning-free`), `reasoning` (default `"none"`), `enableParallelFast` (default `true`), `localization`, `fallbackModels`, `authMethod` (`"api-key"` or `"oidc"`) |
-| `direct_markdown` | `timeoutMs` (1000-15000, default 4000) |
+| `direct_markdown` | `timeoutMs` (1000-15000, default 4000), `allowedPorts` (optional array of integer ports 1-65535) |
+| `tinyfish` | `searchBaseUrl`, `fetchBaseUrl` (optional http(s) endpoint overrides for Search and Fetch) |
 
 ### Tool Policies & Profiles
 
 - `shaping`: `maxDescriptionChars` (default 700), `maxParamDescriptionChars` (default 220); `0` preserves upstream text.
 - `toolPolicy.allow`, `toolPolicy.deny`, `toolPolicy.descriptions` (keyed by upstream tool name).
-- **Firecrawl default allowlist**: exposes 9 core tools (`firecrawl_scrape`, `firecrawl_map`, `firecrawl_search`, `firecrawl_crawl`, `firecrawl_check_crawl_status`, `firecrawl_developer_search`, `firecrawl_research_search_papers`, `firecrawl_gov_search`, `firecrawl_credit_usage`) for both local STDIO (`firecrawl-mcp@3.41.0`) and hosted remote MCP (`https://mcp.firecrawl.dev/v2/mcp`, Bearer auth). Set `toolPolicy.allow: ["*"]` to expose the full upstream catalog.
+- **Firecrawl default allowlist**: exposes 10 core tools (`firecrawl_scrape`, `firecrawl_parse`, `firecrawl_map`, `firecrawl_search`, `firecrawl_crawl`, `firecrawl_check_crawl_status`, `firecrawl_developer_search`, `firecrawl_research_search_papers`, `firecrawl_gov_search`, `firecrawl_credit_usage`) for both local STDIO (`firecrawl-mcp@3.42.0`) and hosted remote MCP (`https://mcp.firecrawl.dev/v2/mcp`, Bearer auth). Set `toolPolicy.allow: ["*"]` to expose the full upstream catalog.
 - **AnySearch default deny**: hides `score` (feedback tool whose upstream description asks to be called after every search).
 - **Idle STDIO shutdown**: local `stdio_mcp` child processes close after 10 minutes of inactivity (`integration.idleTimeoutMs`, `0` disables) and respawn transparently on the next call.
 - **Tool catalog cache**: stored inside `state.db` (`tool_catalog` WAL table, automatically migrated from legacy `tool-catalog.json`) and refreshed in the background after 12 hours (`notifications/tools/list_changed`).
+- **MCP request cancellation**: client cancellations (`extra.signal`) propagate end to end through `SearchToolkit`, key rotation, REST adapters, and upstream MCP calls so cancelled long-running calls abort cleanly without penalizing healthy keys or providers.
 
 ## Key Rotation & Health Internals
 
@@ -58,7 +60,7 @@ For a primary and backup key, put the primary first and set `strategy: "drain"`.
 | `429` / Tavily `434` (Flex Tier Capacity) | `cooldown`: benched 1m, 5m, 15m, or `Retry-After` / `X-RateLimit-Reset` | Up to 3 keys | Yes |
 | `5xx` or dropped connection | Not benched | 1 more key | Yes |
 | Timeout | Not benched | None | Yes |
-| `400` / `404` / `422`, upstream tool error, policy block, or `TargetPageError` (page status) | Not benched | None | Only `TargetPageError` (excluding 404/410/451) in `fetch_auto` |
+| `400` / `404` / `422`, upstream tool error, policy block, or `TargetPageError` (page status) | Not benched | None | Only `TargetPageError` (excluding 404/410; HTTP 451 geo-blocks fail over) in `fetch_auto` |
 
 Strike counts decay after 24 hours without errors, and half-open probe leasing prevents thundering-herd retries when a benched key's cooldown expires.
 
@@ -76,10 +78,10 @@ Automatic-route failures update a per-capability (`search`, `images`, `fetch`) E
 | Tavily | `GET /usage` | `credits` | Accounts for plan + PAYGO and per-key cap; enforces >= 65s cooldown when `!force` to stay under Tavily's 10 req/10 min usage API limit |
 | Firecrawl | `GET /v2/team/credit-usage` | `credits` | Checks `success !== false` |
 | LinkUp | `GET /v1/credits/balance` | `USD` | Standard |
-| You.com | `GET /v1/billing/account_balance` | `cents` | Converts to `displayRemaining` in `USD` while keeping raw cents |
+| You.com | `GET /v1/billing/account_balance` | `cents` | Converts to `displayRemaining` in `USD` while keeping raw cents; sets `preserveStatusOnPositive: true` so a positive account balance does not prematurely clear a key-specific spending cap |
 | TinyFish | `GET /v1/wallet` | `USD` | `exhaustOnZero: false` and `preserveStatusOnPositive: true`: a `$0` paid wallet never benches the separate free 1,000 URLs/day Fetch tier, and a `$10` wallet does not clear `free_allowance_exhausted` |
 | DeepSeek | `GET /user/balance` | `USD` / currency | Preserves per-currency fields without summing different currencies |
-| Vercel AI Gateway | `GET /v1/credits` | `USD` | `exhaustOnZero: false`: a `$0` credit balance still allows `$0` promo tools such as `vercel_parallel_fast` (hosted DeepSeek tools draw `$0.75/1k` from gateway credits on the `$0` default host model `nvidia/nemotron-3.5-lightning-free`; check Vercel AI Gateway pricing for current promo windows) |
+| Vercel AI Gateway | `GET /v1/credits` | `USD` | `exhaustOnZero: false`: a `$0` credit balance still allows `$0` promo tools such as `vercel_parallel_fast` (hosted DeepSeek tools draw `$0.75/1k` from gateway credits on the `$0` default host model `nvidia/nemotron-3.5-lightning-free`; also parses `token_pass` remaining/reset metadata when present) |
 | Exa | `GET /team-management/credits` | `USD` | Team Management service key |
 | Parallel | `GET /account/service/v1/balance` | `cents` | Account API OAuth access token. Invoice organizations are shown as invoiced. |
 | Brave | Passive header tracking | requests | Shows monthly request limits separately from balances. A zero monthly limit is displayed as unlimited. |
@@ -90,9 +92,9 @@ A key balance at or below zero marks the key `exhausted` for six hours unless th
 
 ### Keyless providers and specialist retrieval
 
-`config.example.json` includes disabled examples for `parallel_mcp`, `you_mcp`, `tavily_keyless`, and `firecrawl_mcp`. Enable the providers to use their keyless tools. Balanced web search uses anonymous routes for short queries without domain or time filters. You.com tries its paid pool first when it is eligible. Balanced fetch can try Direct Markdown, Parallel and Firecrawl keyless before billed readers. Text-to-image search can use Parallel Fast when a language filter is absent. Tavily keyless uses the published REST access mode. Upstream free limits apply. The unified search counts both access routes to the same index as one source. Vercel Parallel Fast leaves automatic routing when the promotion ends on January 31, 2027 and remains available as a specialist tool.
+`config.example.json` includes disabled examples for `parallel_mcp`, `you_mcp` (`you-search`, `you-extract`, `you-discover`), `tavily_keyless`, and `firecrawl_mcp` (`firecrawl_scrape`, `firecrawl_parse`). Enable the providers to use their keyless tools. Balanced web search uses anonymous routes for short queries without domain or time filters. You.com tries its paid pool first when it is eligible. Balanced fetch can try Direct Markdown, Parallel MCP, and Firecrawl MCP keyless before billed readers without exhausting the billed reader budget, and keyless 429/432 faults apply provider cooldowns honoring `Retry-After`. Text-to-image search can use Parallel MCP Fast when a language filter is absent. Tavily keyless uses the published REST access mode (`X-Tavily-Access-Mode: keyless`). Upstream free limits apply. The unified search counts both access routes to the same index as one source. Vercel Parallel Fast leaves automatic routing when the promotion ends on January 31, 2027 and remains available as a specialist tool.
 
-Quoted English queries in `exact` mode can use Exa Auto and keep results whose returned titles or passages contain every quoted phrase. News retrieval uses Octen's article search when that route is selected. Parallel Search and Extract accept `asOf` for separately provisioned Lookback accounts. TinyFish Fetch supports `includeValidators`, `ifNoneMatch`, and `ifModifiedSince`. For a conditional response, `validators[].notModified` signals that the caller's copy can be reused.
+Quoted English queries in `exact` mode can use Exa Auto and keep results whose returned titles or passages contain every quoted phrase. News retrieval uses Octen's article search (`octen_news_search`) when that route is selected. Parallel Search and Extract accept `asOf` for separately provisioned Lookback accounts and combine `includeDomains` + `excludeDomains` (case-sensitive path prefixes; `turbo` rejects path prefixes). You.com `/v1/extract` (`you_contents`) uses `parseEffort: lite|standard` and `crawlTimeout` 2-100s (default 30s), and `you_search` supports `knowledge` `pro` mode. TinyFish Fetch supports `includeValidators`, `ifNoneMatch`, `ifModifiedSince` (emitting a `Cache validators` text block over MCP for `markdown` when requested), `imageLinks`, and `iframeLinks`; TinyFish Search supports `page` and `pubYearMin`/`pubYearMax` (for `research_paper`). Querit Search uses camelCase `needContent`, `filters.vertical`, `highlights`, and `/v1/contents` enables `extrasMeta` by default. Doubao Custom edition accepts up to 20 `sites`, and LinkUp `fetch_auto(quality="max")` uses `mode: "pro"` with `renderJs: true`. Tavily Chinese fallback routes pass `language` (`zh-cn`/`zh-tw`), and `config.example.json` configures Exa with `agent_tools` (exposing `exa_agent_run_status`).
 
 ## HTTP Token Policies & Admin Controls
 
@@ -115,7 +117,8 @@ Token policies live in `SEARCH_TOOLKIT_HTTP_TOKENS` or `SEARCH_TOOLKIT_HTTP_TOKE
 
 - Prefer explicit `role: "owner" | "client"` (legacy tokens omitting `role` are treated as owner only when `tools`, `allowedArgumentValues`, `allowedToolArguments`, `requestsPerMinute`, and `maxSessions` are all unset).
 - Prefer `allowedToolArguments` (keyed by exact tool name or `"prefix_*"` glob) over global `allowedArgumentValues` so restricting `grok_*` `depth` does not block unrelated tools such as `linkup_linkup_search` (`depth: "standard"`).
-- `POST /admin/reload` and `POST /admin/shutdown` are enabled only when listening on loopback (`127.0.0.1`, `::1`, `localhost`) and `SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS` is unset or contains only loopback hosts, and require an owner token.
+- `POST /admin/reload` and `POST /admin/shutdown` are enabled only when listening on loopback (`127.0.0.1`, `::1`, `localhost`) and `SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS` is unset or contains only loopback hosts, and require an owner token. When `SEARCH_TOOLKIT_HTTP_TOKENS_FILE` is used (without `SEARCH_TOOLKIT_HTTP_TOKENS` overriding it), `POST /admin/reload` atomically reloads token policies alongside `providers.json`, keeping the previous token policies and toolkit intact if the token file is unreadable or invalid.
+- Set `SEARCH_TOOLKIT_HTTP_TRUST_PROXY` (`0`/`false`/`off`, `true`, hop count `1`-`16`, `loopback`/`linklocal`/`uniquelocal`, or comma-separated IP/CIDR list) when deployed behind a reverse proxy such as Caddy or nginx so per-IP authentication failure rate limiting tracks the real caller IP rather than the proxy address. Default is disabled.
 
 ## Historical Provider Notes
 
