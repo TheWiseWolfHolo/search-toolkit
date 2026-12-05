@@ -158,6 +158,15 @@ test("TinyFish fetch returns page text and reports per-URL failures as page fail
     await assert.rejects(new TinyfishAdapter().call("tinyfish_fetch", { url: "https://a.example" }, "k", REST("tinyfish")),
       (error: unknown) => error instanceof TargetPageError && error.pageStatus === 404);
   });
+  await withFetch(() => ({ results: [{ url: "https://a.example", etag: '"cache-tag"', not_modified: true }] }), async (captured) => {
+    const result = await new TinyfishAdapter().call("tinyfish_fetch", {
+      url: "https://a.example", ifNoneMatch: '"cache-tag"', includeValidators: true,
+    }, "k", REST("tinyfish")) as { text: string };
+    assert.equal(captured[0]?.body.if_none_match, '"cache-tag"');
+    assert.equal(captured[0]?.body.include_etag_and_last_modified, true);
+    assert.match(result.text, /^Not modified\n\nCache validators\n/);
+    assert.match(result.text, /"notModified":true/);
+  });
 });
 
 test("Octen extract reads successful pages and fails when every URL failed inside a 200", async () => {

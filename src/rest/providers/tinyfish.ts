@@ -168,8 +168,9 @@ export class TinyfishAdapter implements RestAdapter {
         ...(notModified ? { notModified } : {}),
       }] : [];
     });
+    const validatorText = validators.length ? `\n\nCache validators\n${JSON.stringify(validators)}` : "";
     if (!readable.length && validators.some((page) => page.notModified)) {
-      return { text: "Not modified", validators };
+      return { text: `Not modified${validatorText}`, validators };
     }
     if (!readable.length) {
       // Per-URL failures are about the page (bot_blocked, page_not_found, timeout), not the key.
@@ -197,7 +198,7 @@ export class TinyfishAdapter implements RestAdapter {
         ...(links.length ? { links } : {}),
       });
     }).join("\n\n---\n\n");
-    return { text, ...(validators.length ? { validators } : {}), ...(errors.length ? { errors } : {}) };
+    return { text: text + validatorText, ...(validators.length ? { validators } : {}), ...(errors.length ? { errors } : {}) };
   }
 }
 
