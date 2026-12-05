@@ -1,3 +1,5 @@
+import type { KeylessPolicy } from "./config.js";
+
 export type AutoMode = "general" | "exact" | "current" | "official" | "context" | "scholar" | "code";
 export type AutoQuality = "balanced" | "max";
 export type AutoFreshness = "day" | "week" | "month" | "year";
@@ -119,11 +121,16 @@ function supportsMixedIncludeExclude(name: string): boolean {
     || name.startsWith("serper_")
     || name === "deepseek_search"
     || name === "vercel_deepseek_search"
-    || name === "tavily_tavily_search";
+    || name === "tavily_tavily_search"
+    || name === "querit_search";
 }
 
 export function autoCandidates(
-  mode: AutoMode, quality: AutoQuality, args: Record<string, unknown> = {}, keyless?: ReadonlySet<string>,
+  mode: AutoMode,
+  quality: AutoQuality,
+  args: Record<string, unknown> = {},
+  keyless?: ReadonlySet<string>,
+  keylessPolicy: KeylessPolicy = "standard",
 ): AutoCandidate[] {
   // A long site: list goes to providers with native domain filters instead of failing or being cut short.
   const filtered = routeCandidates(mode, quality, args).filter((candidate) =>
@@ -132,21 +139,48 @@ export function autoCandidates(
   const excludeDomains = cleanDomains(args.excludeDomains);
   const query = String(args.query ?? "").trim();
   const words = query.split(/\s+/);
-  if (mode === "general" && quality === "balanced" && !args.freshness && !includeDomains.length && !excludeDomains.length
-    && Number(args.limit ?? 6) <= 10 && query.length <= 200 && words.length >= 3 && words.length <= 6
-    && /^[\p{L}\p{N} ._+-]+$/u.test(query) && !chineseScript(query)) {
-    // These keyless tools use server-managed search settings. Config must opt them into auto routing.
-    if (keyless?.has("parallel_mcp")) {
-      filtered.unshift({ name: "parallel_mcp_web_search", nativeArguments: { objective: query, search_queries: [query] } });
+  const noFilters = !args.freshness && !includeDomains.length && !excludeDomains.length && Number(args.limit ?? 6) <= 10;
+  const standardKeylessMatch = mode === "general" && quality === "balanced" && noFilters
+    && query.length <= 200 && words.length >= 3 && words.length <= 6
+    && /^[\p{L}\p{N} ._+-]+$/u.test(query) && !chineseScript(query);
+  const broadKeylessMatch = mode === "general" && noFilters && query.length > 0 && query.length <= 400;
+  if (keyless?.size) {
+    if (keylessPolicy === "prefer" && quality === "balanced" && broadKeylessMatch) {
+      const additions: AutoCandidate[] = [];
+      if (!chineseScript(query) && keyless.has("parallel_mcp")) {
+        additions.push({ name: "parallel_mcp_web_search", nativeArguments: { objective: query, search_queries: [query] } });
+      }
+      if (keyless.has("tavily_keyless")) {
+        additions.push({ name: "tavily_keyless_search", nativeArguments: { query, limit: Math.min(Number(args.limit ?? 6) + 2, 10) } });
+      }
+      if (keyless.has("you_mcp")) {
+        additions.push({ name: "you_mcp_you_search", nativeArguments: { query, count: Math.min(Number(args.limit ?? 6) + 2, 10) } });
+      }
+      filtered.unshift(...additions);
+    } else if (keylessPolicy === "fallback" && broadKeylessMatch) {
+      if (!chineseScript(query) && keyless.has("parallel_mcp")) {
+        filtered.push({ name: "parallel_mcp_web_search", nativeArguments: { objective: query, search_queries: [query] } });
+      }
+      if (keyless.has("you_mcp")) {
+        filtered.push({ name: "you_mcp_you_search", nativeArguments: { query, count: Math.min(Number(args.limit ?? 6) + 2, 10) } });
+      }
+      if (keyless.has("tavily_keyless")) {
+        filtered.push({ name: "tavily_keyless_search", nativeArguments: { query, limit: Math.min(Number(args.limit ?? 6) + 2, 10) } });
+      }
+    } else if (keylessPolicy === "standard" && standardKeylessMatch) {
+      // These keyless tools use server-managed search settings. Config must opt them into auto routing.
+      if (keyless.has("parallel_mcp")) {
+        filtered.unshift({ name: "parallel_mcp_web_search", nativeArguments: { objective: query, search_queries: [query] } });
+      }
+      const youIndex = filtered.findIndex(({ name }) => name === "you_search");
+      if (youIndex >= 0 && keyless.has("you_mcp")) filtered.splice(youIndex + 1, 0, {
+        name: "you_mcp_you_search", nativeArguments: { query, count: Math.min(Number(args.limit ?? 6) + 2, 10) },
+      });
+      const tavilyIndex = filtered.findIndex(({ name }) => name === "tavily_tavily_search");
+      if (tavilyIndex >= 0 && keyless.has("tavily_keyless")) filtered.splice(tavilyIndex, 0, {
+        name: "tavily_keyless_search", nativeArguments: { query, limit: Math.min(Number(args.limit ?? 6) + 2, 10) },
+      });
     }
-    const youIndex = filtered.findIndex(({ name }) => name === "you_search");
-    if (youIndex >= 0 && keyless?.has("you_mcp")) filtered.splice(youIndex + 1, 0, {
-      name: "you_mcp_you_search", nativeArguments: { query, count: Math.min(Number(args.limit ?? 6) + 2, 10) },
-    });
-    const tavilyIndex = filtered.findIndex(({ name }) => name === "tavily_tavily_search");
-    if (tavilyIndex >= 0 && keyless?.has("tavily_keyless")) filtered.splice(tavilyIndex, 0, {
-      name: "tavily_keyless_search", nativeArguments: { query, limit: Math.min(Number(args.limit ?? 6) + 2, 10) },
-    });
   }
   const hasPathExclude = excludeDomains.some((domain) => domain.includes("/"));
   const hasMixedPathRules = includeDomains.length > 0 && excludeDomains.length > 0 && (
@@ -177,7 +211,9 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
   const basePriceRequested = limit <= 10 ? Math.min(requested, 10) : requested;
   const parallelMode = quality === "max" ? "advanced" : "fast";
   const tavilyDepth = quality === "max" ? "advanced" : "basic";
-  const braveTokens = typeof args.maximumNumberOfTokens === "number" ? args.maximumNumberOfTokens : 4096;
+  const braveTokens = typeof args.maximumNumberOfTokens === "number"
+    ? args.maximumNumberOfTokens
+    : (quality === "max" ? 8192 : 4096);
   const maxCharsPerResult = typeof args.maxCharsPerResult === "number" && args.maxCharsPerResult > 0
     ? Math.round(args.maxCharsPerResult)
     : undefined;
@@ -217,6 +253,12 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
         ...(excludeHostsOnly.length ? { exclude_domains: excludeHostsOnly } : {}),
       };
     }
+    if (name === "querit_search") {
+      return {
+        ...(includeHosts.length ? { sitesInclude: includeHosts } : {}),
+        ...(excludeHostsOnly.length ? { sitesExclude: excludeHostsOnly } : {}),
+      };
+    }
     return {};
   };
 
@@ -226,6 +268,7 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
     if (name === "serper_scholar") return {};
     if (name.startsWith("serper_")) return { tbs: serperFreshness };
     if (name === "you_search" || name === "octen_search") return { freshness };
+    if (name === "querit_search") return { timeRange: freshness };
     if (name === "tavily_tavily_search") return { time_range: freshness };
     // Parallel's max_age_seconds is cache staleness; the publish-date filter is after_date.
     if (name === "parallel_search" || name === "vercel_parallel_fast") return { afterDate: publishedSince };
@@ -287,6 +330,8 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
 
   const braveMax = quality === "max" ? { extraSnippets: true } : {};
   const youLevel = quality === "max" ? "highlights" : "snippets";
+  const youKnowledge = quality === "max" ? { knowledgeMode: "pro" } : {};
+  const octenMax = quality === "max" ? { premier: true, resultType: "dynamic" } : {};
   // Chinese queries get Chinese-market parameters, distinguishing Traditional (TW/HK) from Simplified (CN).
   const script = chineseScript(query);
   const zh = script !== undefined;
@@ -357,7 +402,7 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
         ? [
             candidate("parallel_search", "maxResults", { mode: "advanced" }),
             candidate("brave_llm_context", undefined, { count: 20, maximumNumberOfTokens: braveTokens, ...braveLang }),
-            candidate("you_search", "limit", { ...youLang, contentLevel: "highlights" }),
+            candidate("you_search", "limit", { ...youLang, contentLevel: "highlights", ...youKnowledge }),
             candidate("tavily_tavily_search", "max_results", { search_depth: "advanced" }),
             ...deepseekPair(),
           ]
@@ -389,12 +434,14 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
             ...deepseekPair(),
             candidate("parallel_search", "maxResults", { mode: parallelMode }),
             candidate("brave_web_search", "limit", { ...braveLang, ...braveMax }),
+            ...(quality === "max" ? [candidate("octen_search", "limit", { ...octenMax, language: ["zh"] })] : []),
           ]
         : [
             exa(),
             candidate("brave_web_search", "limit", braveMax),
             candidate("serper_search", "limit"),
-            candidate("you_search", "limit", { ...youLang, contentLevel: youLevel }),
+            candidate("you_search", "limit", { ...youLang, contentLevel: youLevel, ...youKnowledge }),
+            ...(quality === "max" ? [candidate("octen_search", "limit", octenMax)] : []),
             ...deepseekPair(),
             vercelParallel(),
           ];
@@ -406,7 +453,7 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
             : candidate("exa_web_search_exa", "numResults", { objective: `Research papers, preprints, and scholarly reviews about: ${query}` })
           : exaLite({ category: "publication" }),
         candidate("parallel_search", "maxResults", { mode: parallelMode }),
-        candidate("you_search", "limit", { ...youLang, contentLevel: youLevel }),
+        candidate("you_search", "limit", { ...youLang, contentLevel: youLevel, ...youKnowledge }),
         candidate("serper_scholar", "limit", serperLang),
         vercelParallel(),
       ];
@@ -423,6 +470,7 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
           : exaLite(exaCodeArgs),
         candidate("parallel_search", "maxResults", { mode: parallelMode }),
         candidate("serper_search", "limit", serperLang),
+        candidate("querit_search", "limit", { vertical: "code", ...(quality === "max" ? { highlights: true } : {}) }),
         ...deepseekPair(),
         vercelParallel(),
       ];
@@ -432,11 +480,14 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
         ? [
             candidate("brave_web_search", "limit", { ...braveLang, ...braveMax }),
             candidate("serper_search", "limit", serperLang),
+            ...(quality === "max" ? [candidate("exa_web_search_advanced_exa", "numResults", { type: "auto", enableHighlights: true })] : []),
             ...deepseekPair(),
-            candidate("you_search", "limit", { ...youLang, contentLevel: youLevel }),
+            candidate("you_search", "limit", { ...youLang, contentLevel: youLevel, ...youKnowledge }),
             candidate("parallel_search", "maxResults", { mode: parallelMode }),
+            ...(quality === "max" ? [candidate("octen_search", "limit", { ...octenMax, language: ["zh"] })] : []),
             vercelParallel(),
             candidate("tavily_tavily_search", "max_results", { search_depth: tavilyDepth, ...tavilyLang }),
+            candidate("querit_search", "limit", { languages: ["chinese"], ...(quality === "max" ? { highlights: true } : {}) }),
           ]
         : [
             // Max serves multi-hop questions, where Exa with highlights led the Artificial Analysis Search Index (2026-10).
@@ -444,11 +495,12 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
             candidate("parallel_search", "maxResults", { mode: parallelMode }),
             candidate("serper_search", "limit"),
             ...(quality === "max" ? [] : [exaLite()]),
-            candidate("you_search", "limit", { ...youLang, contentLevel: youLevel }),
-            candidate("octen_search", "limit"),
+            candidate("you_search", "limit", { ...youLang, contentLevel: youLevel, ...youKnowledge }),
+            candidate("octen_search", "limit", octenMax),
             candidate("brave_web_search", "limit", braveMax),
             candidate("tavily_tavily_search", "max_results", { search_depth: tavilyDepth, ...tavilyLang }),
             ...deepseekPair(),
+            candidate("querit_search", "limit", { ...(quality === "max" ? { highlights: true } : {}) }),
             vercelParallel(),
           ];
   }
@@ -536,7 +588,10 @@ export const DEFAULT_FETCH_CHARS = 12_000;
  * with Firecrawl for JavaScript-heavy or difficult pages.
  */
 export function fetchCandidates(
-  quality: AutoQuality, args: Record<string, unknown> = {}, keyless?: ReadonlySet<string>,
+  quality: AutoQuality,
+  args: Record<string, unknown> = {},
+  keyless?: ReadonlySet<string>,
+  keylessPolicy: KeylessPolicy = "standard",
 ): AutoCandidate[] {
   const url = String(args.url ?? "");
   const maxChars = typeof args.maxChars === "number" ? args.maxChars : DEFAULT_FETCH_CHARS;
@@ -566,17 +621,30 @@ export function fetchCandidates(
   const firecrawlMcp: AutoCandidate = { name: "firecrawl_mcp_firecrawl_scrape", nativeArguments: firecrawlArgs };
   const tavilyKeyless: AutoCandidate = { name: "tavily_keyless_fetch", nativeArguments: { url } };
   const linkup: AutoCandidate = { name: "linkup_linkup_fetch", nativeArguments: { url, ...(quality === "max" ? { renderJs: true, mode: "pro" } : {}) } };
+  const querit: AutoCandidate = { name: "querit_contents", nativeArguments: { urls: [url], format: "markdown" } };
   const anysearch: AutoCandidate = { name: "anysearch_extract", nativeArguments: { url } };
   // TinyFish renders in Chromium; Octen's advanced mode targets hard pages. Both are opt-in through auto: ["fetch"].
   const tinyfish: AutoCandidate = { name: "tinyfish_fetch", nativeArguments: { urls: [url], format: "markdown" } };
   const octen: AutoCandidate = { name: "octen_extract", nativeArguments: { urls: [url], ...(quality === "max" ? { mode: "auto" } : {}) } };
-  return quality === "max"
-    ? [firecrawl, tinyfish, tavily, parallel, exa, deepseek, vercelDeepseek, you, octen, linkup, anysearch]
-    : [
-      directMarkdown, ...(keyless?.has("parallel_mcp") ? [parallelMcp] : []),
+  if (quality === "max") {
+    // Keep zero-cost Direct Markdown ahead of JS-rendered readers: Markdown-ready docs return in ~80ms,
+    // while HTML pages skip immediately without consuming the failover budget.
+    return [directMarkdown, firecrawl, tinyfish, tavily, parallel, exa, deepseek, vercelDeepseek, you, octen, linkup, querit, anysearch];
+  }
+  if (keylessPolicy === "fallback") {
+    return [
+      directMarkdown, exa, deepseek, vercelDeepseek, tavily, parallel, tinyfish, you, octen, firecrawl, linkup, querit, anysearch,
+      ...(keyless?.has("parallel_mcp") ? [parallelMcp] : []),
       ...(keyless?.has("firecrawl_mcp") ? [firecrawlMcp] : []),
-      exa, deepseek, vercelDeepseek, ...(keyless?.has("tavily_keyless") ? [tavilyKeyless] : []),
-      tavily, parallel, tinyfish, you, ...(keyless?.has("you_mcp") ? [youMcp] : []),
-      octen, firecrawl, linkup, anysearch,
+      ...(keyless?.has("tavily_keyless") ? [tavilyKeyless] : []),
+      ...(keyless?.has("you_mcp") ? [youMcp] : []),
     ];
+  }
+  return [
+    directMarkdown, ...(keyless?.has("parallel_mcp") ? [parallelMcp] : []),
+    ...(keyless?.has("firecrawl_mcp") ? [firecrawlMcp] : []),
+    exa, deepseek, vercelDeepseek, ...(keyless?.has("tavily_keyless") ? [tavilyKeyless] : []),
+    tavily, parallel, tinyfish, you, ...(keyless?.has("you_mcp") ? [youMcp] : []),
+    octen, firecrawl, linkup, querit, anysearch,
+  ];
 }

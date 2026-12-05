@@ -153,7 +153,8 @@ export class RotationStore {
         provider TEXT PRIMARY KEY,
         failure_score REAL NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL,
-        cooldown_until INTEGER
+        cooldown_until INTEGER,
+        latency_ms REAL
       );
       CREATE TABLE IF NOT EXISTS billing_account (
         provider TEXT NOT NULL,
@@ -164,6 +165,7 @@ export class RotationStore {
       );
     `);
     this.addColumn("cooldown_until", "INTEGER", "provider_health");
+    this.addColumn("latency_ms", "REAL", "provider_health");
     this.addColumn("checked_at", "INTEGER NOT NULL DEFAULT 0", "billing_account");
   }
 
@@ -212,13 +214,19 @@ export class RotationStore {
    * Optional `cooldownMs` records an explicit provider-level cooldown window
    * (e.g. keyless 429/432 honoring Retry-After); a success clears it.
    */
-  recordProviderOutcome(provider: string, failed: boolean, capability?: AutoCapability, cooldownMs?: number): void {
+  recordProviderOutcome(
+    provider: string,
+    failed: boolean,
+    capability?: AutoCapability,
+    cooldownMs?: number,
+    latencyMs?: number,
+  ): void {
     const key = capability ? `${provider}:${capability}` : provider;
     const now = Date.now();
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const existing = this.statement("SELECT failure_score, updated_at, cooldown_until FROM provider_health WHERE provider = ?")
-        .get(key) as { failure_score: number; updated_at: number; cooldown_until: number | null } | undefined;
+      const existing = this.statement("SELECT failure_score, updated_at, cooldown_until, latency_ms FROM provider_health WHERE provider = ?")
+        .get(key) as { failure_score: number; updated_at: number; cooldown_until: number | null; latency_ms: number | null } | undefined;
       const current = this.decayedScore(existing, now);
       const next = current * (1 - HEALTH_STEP) + (failed ? HEALTH_STEP : 0);
       let nextCooldown: number | null = null;
@@ -234,18 +242,58 @@ export class RotationStore {
           ? Math.max(proposed, prev)
           : proposed ?? prev ?? null;
       }
+      let nextLatency: number | null = typeof existing?.latency_ms === "number" && Number.isFinite(existing.latency_ms)
+        ? existing.latency_ms
+        : null;
+      if (!failed && typeof latencyMs === "number" && Number.isFinite(latencyMs) && latencyMs >= 0) {
+        const clampedLatency = Math.min(Math.round(latencyMs), 120_000);
+        const fresh = existing && now - existing.updated_at <= 30 * 60_000;
+        nextLatency = fresh && nextLatency !== null
+          ? nextLatency * 0.65 + clampedLatency * 0.35
+          : clampedLatency;
+      }
       this.statement(`
-        INSERT INTO provider_health(provider, failure_score, updated_at, cooldown_until) VALUES (?, ?, ?, ?)
+        INSERT INTO provider_health(provider, failure_score, updated_at, cooldown_until, latency_ms) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(provider) DO UPDATE SET
           failure_score = excluded.failure_score,
           updated_at = excluded.updated_at,
-          cooldown_until = excluded.cooldown_until
-      `).run(key, next, now, nextCooldown);
+          cooldown_until = excluded.cooldown_until,
+          latency_ms = excluded.latency_ms
+      `).run(key, next, now, nextCooldown, nextLatency);
       this.db.exec("COMMIT");
     } catch (error) {
       this.rollback();
       throw error;
     }
+  }
+
+  /** Recent successful-call EWMA latency in ms per provider (rows older than 30 minutes are ignored). */
+  providerLatencies(capability?: AutoCapability, now = Date.now()): Map<string, number> {
+    const cutoff = now - 30 * 60_000;
+    const rows = this.statement(
+      "SELECT provider, latency_ms, updated_at FROM provider_health WHERE latency_ms IS NOT NULL AND updated_at >= ?",
+    ).all(cutoff) as Array<{ provider: string; latency_ms: number; updated_at: number }>;
+    const latencies = new Map<string, number>();
+    if (capability) {
+      const suffix = `:${capability}`;
+      for (const row of rows) {
+        if (!row.provider.includes(":")) {
+          latencies.set(row.provider, row.latency_ms);
+        }
+      }
+      for (const row of rows) {
+        if (row.provider.endsWith(suffix)) {
+          const base = row.provider.slice(0, -suffix.length);
+          latencies.set(base, row.latency_ms);
+        }
+      }
+      return latencies;
+    }
+    for (const row of rows) {
+      const base = row.provider.split(":")[0] ?? row.provider;
+      latencies.set(base, Math.max(latencies.get(base) ?? 0, row.latency_ms));
+    }
+    return latencies;
   }
 
   /** Active provider-level cooldown timestamp (ms epoch) if currently cooling down, else undefined. */

@@ -4,10 +4,11 @@ import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import express, { type NextFunction, type Request, type Response } from "express";
+import { ROUTING_PRESETS } from "./config.js";
 import { redact } from "./provenance.js";
 import { createProtocolServer } from "./server-factory.js";
 import { SearchToolkit } from "./toolkit.js";
-import type { ToolkitProfile } from "./types.js";
+import type { RoutingPreset, ToolkitProfile } from "./types.js";
 
 export type TrustProxySetting = boolean | number | string;
 
@@ -28,6 +29,8 @@ export interface HttpTokenPolicy {
   role?: "owner" | "client";
   /** Optional profile override for this token ("full", "curated", or "lean"). */
   profile?: ToolkitProfile;
+  /** Optional routing preset override for this token ("economy", "balanced", "quality", or "thorough"). */
+  routingPreset?: RoutingPreset;
   tools?: string[];
   requestsPerMinute?: number;
   maxSessions?: number;
@@ -83,6 +86,7 @@ interface ParsedTokenPolicy {
   hashHex: string;
   role?: "owner" | "client";
   profile?: ToolkitProfile;
+  routingPreset?: RoutingPreset;
   tools?: Set<string>;
   requestsPerMinute?: number;
   maxSessions?: number;
@@ -256,6 +260,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
     ...(extra.onCallStart ? { onCallStart: extra.onCallStart } : {}),
     ...(extra.onCallEnd ? { onCallEnd: extra.onCallEnd } : {}),
     ...(policy.profile ? { profile: policy.profile } : {}),
+    ...(policy.routingPreset ? { routingPreset: policy.routingPreset } : {}),
     ...(policy.tools ? { allowTool: (tool: { name: string }) => policy.tools?.has(tool.name) === true } : {}),
     ...(policy.tools || policy.requestsPerMinute || policy.allowedArgumentValues || policy.allowedToolArguments
       ? {
@@ -750,6 +755,10 @@ function parseTokenPolicy(policy: HttpTokenPolicy): ParsedTokenPolicy {
   if (profile !== undefined && !PROFILES.includes(profile)) {
     throw new Error('HTTP token profile must be "full", "curated", or "lean"');
   }
+  const routingPreset = policy.routingPreset;
+  if (routingPreset !== undefined && !ROUTING_PRESETS.includes(routingPreset)) {
+    throw new Error(`HTTP token routingPreset must be one of ${ROUTING_PRESETS.join(", ")}`);
+  }
   const tools = policy.tools ? new Set(policy.tools) : undefined;
   const requestsPerMinute = policy.requestsPerMinute;
   const maxSessions = policy.maxSessions;
@@ -780,6 +789,7 @@ function parseTokenPolicy(policy: HttpTokenPolicy): ParsedTokenPolicy {
     hashHex: hash.toString("hex"),
     ...(role ? { role } : {}),
     ...(profile ? { profile } : {}),
+    ...(routingPreset ? { routingPreset } : {}),
     ...(tools ? { tools } : {}),
     ...(requestsPerMinute !== undefined ? { requestsPerMinute } : {}),
     ...(maxSessions !== undefined ? { maxSessions } : {}),
@@ -837,6 +847,9 @@ export function parseHttpTokenPolicies(value: string | undefined): HttpTokenPoli
     if (record.profile !== undefined && !PROFILES.includes(record.profile as ToolkitProfile)) {
       throw new Error(`HTTP token policy ${index} profile must be "full", "curated", or "lean"`);
     }
+    if (record.routingPreset !== undefined && !ROUTING_PRESETS.includes(record.routingPreset as RoutingPreset)) {
+      throw new Error(`HTTP token policy ${index} routingPreset must be one of ${ROUTING_PRESETS.join(", ")}`);
+    }
     if (record.tools !== undefined && (!Array.isArray(record.tools) || record.tools.some((tool) => typeof tool !== "string"))) {
       throw new Error(`HTTP token policy ${index} tools must be a string array`);
     }
@@ -863,6 +876,7 @@ export function parseHttpTokenPolicies(value: string | undefined): HttpTokenPoli
       hash: record.hash,
       ...(record.role !== undefined ? { role: record.role as "owner" | "client" } : {}),
       ...(record.profile !== undefined ? { profile: record.profile as ToolkitProfile } : {}),
+      ...(record.routingPreset !== undefined ? { routingPreset: record.routingPreset as RoutingPreset } : {}),
       ...(record.tools !== undefined ? { tools: record.tools as string[] } : {}),
       ...(record.requestsPerMinute !== undefined ? { requestsPerMinute: Number(record.requestsPerMinute) } : {}),
       ...(record.maxSessions !== undefined ? { maxSessions: Number(record.maxSessions) } : {}),

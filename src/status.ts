@@ -1,4 +1,5 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { ResolvedRoutingPolicy } from "./config.js";
 import type { ResultCache } from "./cache.js";
 import { slotTier } from "./keys.js";
 import { accountQuotaStatus, isLowBalance } from "./quota.js";
@@ -11,6 +12,7 @@ export type SlotStatus = ReturnType<RotationStore["status"]>;
 export interface StatusContext {
   config: ToolkitConfig;
   profile: ToolkitProfile;
+  routingPolicy?: ResolvedRoutingPolicy;
   rotation: RotationStore;
   cache: ResultCache | undefined;
   warnings: readonly string[];
@@ -25,10 +27,12 @@ export function buildToolkitStatus(
   const activeProfile = scope?.profile ?? ctx.profile;
   const tools = ctx.listTools(activeProfile).filter((tool) => scope?.allowTool?.(tool) ?? true);
   const failureScores = ctx.rotation.providerFailureScores();
+  const latencies = ctx.rotation.providerLatencies();
   const isOwner = scope?.isOwner !== false;
   return {
     version: 2,
     profile: activeProfile,
+    ...(ctx.routingPolicy ? { routing: ctx.routingPolicy } : {}),
     verbose,
     providers: Object.entries(ctx.config.providers).map(([name, config]) => ({
       name,
@@ -36,6 +40,7 @@ export function buildToolkitStatus(
       auto: config.auto,
       integration: config.integration.kind,
       ...((failureScores.get(name) ?? 0) >= 0.05 ? { recentFailure: Number((failureScores.get(name) ?? 0).toFixed(2)) } : {}),
+      ...(latencies.has(name) ? { latencyMs: Math.round(latencies.get(name)!) } : {}),
       ...(config.strategy && config.strategy !== "round_robin" ? { strategy: config.strategy } : {}),
       rotation: poolStatus(ctx.rotation, name, config, verbose, isOwner),
       ...(isOwner && config.billingAccounts

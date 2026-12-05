@@ -126,7 +126,7 @@ test("automatic route profiles keep their measured provider order", (t) => {
   const names = (mode: Parameters<typeof autoCandidates>[0], quality: Parameters<typeof autoCandidates>[1] = "balanced", extra = {}) =>
     autoCandidates(mode, quality, { ...request, ...extra }).map((item) => item.name);
   assert.deepEqual(names("general"), [
-    "parallel_search", "serper_search", "exa_web_search_advanced_exa", "you_search", "octen_search", "brave_web_search", "tavily_tavily_search", "deepseek_search", "vercel_deepseek_search", "vercel_parallel_fast",
+    "parallel_search", "serper_search", "exa_web_search_advanced_exa", "you_search", "octen_search", "brave_web_search", "tavily_tavily_search", "deepseek_search", "vercel_deepseek_search", "querit_search", "vercel_parallel_fast",
   ]);
   // Providers are asked for two extra results; duplicates are dropped before the list is capped.
   assert.deepEqual(autoCandidates("general", "balanced", request)[0]?.nativeArguments, {
@@ -136,7 +136,7 @@ test("automatic route profiles keep their measured provider order", (t) => {
     query: "route contract", numResults: 9, type: "lite",
   });
   assert.deepEqual(names("general", "max"), [
-    "exa_web_search_advanced_exa", "parallel_search", "serper_search", "you_search", "octen_search", "brave_web_search", "tavily_tavily_search", "deepseek_search", "vercel_deepseek_search", "vercel_parallel_fast",
+    "exa_web_search_advanced_exa", "parallel_search", "serper_search", "you_search", "octen_search", "brave_web_search", "tavily_tavily_search", "deepseek_search", "vercel_deepseek_search", "querit_search", "vercel_parallel_fast",
   ]);
   assert.deepEqual(autoCandidates("general", "max", request)[0]?.nativeArguments, {
     query: "route contract", numResults: 9, type: "auto", enableHighlights: true,
@@ -180,7 +180,7 @@ test("automatic route profiles keep their measured provider order", (t) => {
   assert.equal(autoCandidates("scholar", "balanced", request)[0]?.nativeArguments?.type, "lite");
   assert.equal(autoCandidates("scholar", "balanced", request)[0]?.nativeArguments?.category, "publication");
   assert.match(String(autoCandidates("scholar", "max", request)[0]?.nativeArguments?.objective), /Research papers.*route contract/);
-  assert.deepEqual(names("code"), ["exa_web_search_advanced_exa", "parallel_search", "serper_search", "deepseek_search", "vercel_deepseek_search", "vercel_parallel_fast"]);
+  assert.deepEqual(names("code"), ["exa_web_search_advanced_exa", "parallel_search", "serper_search", "querit_search", "deepseek_search", "vercel_deepseek_search", "vercel_parallel_fast"]);
   assert.deepEqual(autoCandidates("code", "balanced", request)[0]?.nativeArguments?.includeDomains, ["github.com"]);
   assert.equal(autoCandidates("code", "balanced", request)[0]?.nativeArguments?.category, undefined);
   assert.equal(autoCandidates("code", "balanced", request)[0]?.nativeArguments?.type, "lite");
@@ -202,7 +202,7 @@ test("Chinese queries lead with Brave and Serper in Chinese-market settings", ()
   assert.equal(isChineseQuery("node 中"), false, "one character is not enough");
   const general = autoCandidates("general", "balanced", { query: "深圳地铁16号线", limit: 6 });
   assert.deepEqual(general.map((item) => item.name), [
-    "brave_web_search", "serper_search", "deepseek_search", "vercel_deepseek_search", "you_search", "parallel_search", "vercel_parallel_fast", "tavily_tavily_search",
+    "brave_web_search", "serper_search", "deepseek_search", "vercel_deepseek_search", "you_search", "parallel_search", "vercel_parallel_fast", "tavily_tavily_search", "querit_search",
   ]);
   assert.deepEqual(general[0]?.nativeArguments, { query: "深圳地铁16号线", limit: 8, searchLang: "zh-hans", country: "CN" });
   assert.deepEqual(general[1]?.nativeArguments, { query: "深圳地铁16号线", limit: 8, gl: "cn", hl: "zh-cn" });

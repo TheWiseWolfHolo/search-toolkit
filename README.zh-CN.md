@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | `search_auto` | 网页搜索 | 七种模式，每种都有基于真实查询评测的 Provider 顺序（见下表）；遇到可用性故障或空结果时最多尝试 3 家。简繁体中文查询自动切换到中文市场参数。 |
 | `search_images` | 按文字或按图片找图 | 文字：Brave Images -> Serper Images ->（未指定语言过滤且已启用时走 Parallel MCP Images）-> Parallel Images（单次调用最多尝试 2 家；当 Brave 或 Serper 已停用或全池冷却时自动命中 Parallel）。图片 URL：走 Google Lens 以图搜图，用来认出图里是什么，或者查这张图出现在哪些网页。 |
-| `fetch_auto` | 读取 1 到 5 个已知 URL | balanced：Direct Markdown（可选零成本探测）->（已启用时走 Parallel MCP、Firecrawl MCP）-> Exa -> DeepSeek -> Vercel DeepSeek ->（已启用时走 Tavily Keyless）-> Tavily -> Parallel Extract -> TinyFish -> You.com Extract ->（已启用时走 You.com MCP）-> Octen -> Firecrawl -> LinkUp -> AnySearch；`quality: max` 由 Firecrawl -> TinyFish -> Tavily -> Parallel 打头（LinkUp 启用 `mode: "pro"` + `renderJs: true`）。零成本和免 Key 探测跳过不会挤占 3 家付费阅读器额度；遇到验证壳页面、片段、451 地域拦截或站点拦截时自动换下一家。 |
+| `fetch_auto` | 读取 1 到 5 个已知 URL | 已启用时始终优先走零成本 Direct Markdown；`balanced` 按当前路由预设衔接付费或免 Key 阅读器；`quality: max` 在 Direct Markdown 之后由 JS 渲染主力 Firecrawl -> TinyFish -> Tavily（`advanced`）-> Parallel 打头（LinkUp 启用 `mode: "pro"` + `renderJs: true`）。零成本和免 Key 探测跳过不会挤占 3 家付费阅读器额度；遇到验证壳页面、片段、451 地域拦截或站点拦截时自动换下一家。 |
 
 `search_auto` 各模式在 balanced 档的顺序：
 
@@ -28,7 +28,7 @@
 
 \* 已启用的免 Key 渠道（`parallel_mcp`、`you_mcp`、`tavily_keyless`）仅在 balanced 英文 `general` 下参与无域名/无时间过滤、`limit <= 10` 的 3 到 6 词短查询（不超过 200 字符）。
 
-`quality: max` 用于范围大或需要多跳的问题：英文 general 改由带 highlights 的 Exa Auto 打头，`context` 模式把 Parallel Advanced 排在 Brave LLM Context 之前，其他模式里的 Exa Lite 换成 Exa Auto，DeepSeek 启用 `needContent: true`，Parallel、You.com、Brave、Tavily 也切到更深的档位。所有模式都支持 `includeDomains`、`excludeDomains`、`freshness`、`maxCharsPerResult`，会换算成各家自己的参数（Exa、Parallel 和 `site:` 路线都会保留区分大小写的路径前缀，如 `github.com/org`、`reddit.com/r/LocalLLaMA`；Parallel 原生支持同时传入 include 与 exclude，上限共 200 条且路径前缀不走 `turbo` 档；Tavily 中文兜底传入 `language`；超长运算符查询会自动跳过超出上限的 Provider：DeepSeek 128 字符、Serper 32 词、Brave 600/400 字符）。`crossCheck: true` 同时查两个独立索引（同一索引的付费、免 Key 和网关别名合并计为一个来源），用 RRF 融合排序并标出每条结果是哪家找到的。
+`quality: max` 用于范围大或需要多跳的问题：英文 general 改由带 highlights 的 Exa Auto 打头，中文 general 在 Brave 与 Serper 之后提权带 highlights 的 Exa Auto，`context` 模式把 Parallel Advanced 排在 Brave LLM Context（默认放宽到 `8192` token）之前，其他模式里的 Exa Lite 换成 Exa Auto，DeepSeek 启用 `needContent: true`，You.com 开启 `highlights` 与 `knowledgeMode: "pro"`，Octen 开启 `premier: true` 与 `resultType: "dynamic"`，Parallel、Brave、Tavily 和已接入自动路由的 Querit 也切到更深的档位。所有模式都支持 `includeDomains`、`excludeDomains`、`freshness`、`maxCharsPerResult`，会换算成各家自己的参数（Exa、Parallel 和 `site:` 路线都会保留区分大小写的路径前缀，如 `github.com/org`、`reddit.com/r/LocalLLaMA`；Parallel 原生支持同时传入 include 与 exclude，上限共 200 条且路径前缀不走 `turbo` 档；Tavily 中文兜底传入 `language`；超长运算符查询会自动跳过超出上限的 Provider：DeepSeek 128 字符、Serper 32 词、Brave 600/400 字符）。`crossCheck: true` 同时查两个独立索引（同一索引的付费、免 Key 和网关别名合并计为一个来源；任一路报错或空结果时自动从第 3 个独立索引补位），用 RRF 融合排序并标出每条结果是哪家找到的。
 
 ### 顺序是怎么定的
 
@@ -89,6 +89,7 @@ npm run build
 可选的顶层设置：
 
 - `profile`：`full`（默认）、`curated` 或 `lean`，见[上下文成本](#上下文成本)。`--profile` 和 `SEARCH_TOOLKIT_PROFILE` 优先于配置文件。
+- `routing`：可选路由策略（`preset` 支持 `economy`、`balanced`、`quality`、`thorough`，并可按需覆写 `defaultSearchQuality`、`defaultFetchQuality`、`autoCrossCheck`、`searchHedgeMs`、`fetchHedgeMs`）。`quality` 档默认让 `search_auto` 走 `max`、付费主源排在免 Key 备份前，并开启慢响应对冲（搜索 `2500ms` / 抓页 `4500ms`，主路卡顿时并发拉起异源备份并中止较慢一路）。可用 `SEARCH_TOOLKIT_ROUTING_PRESET` 或 HTTP token 级的 `routingPreset` 覆盖。
 - `cache`：`enabled`（默认 `true`）、`searchTtlSeconds`（900）、`newsTtlSeconds`（300，用于 `mode: current`）、`fetchTtlSeconds`（1800），见[缓存](#缓存)。
 - `shaping`：`maxDescriptionChars`（默认 700）和 `maxParamDescriptionChars`（默认 220），`0` 表示保持上游原文。
 - 每个 Provider 可设 `strategy`、`defaultTier`、`paidTools` 和带备注的 Key；Key 既可写明文，也可写 `"env:VAR_NAME"` 或 `"file:/path/to/secret"`（支持 `~/` 展开），执行 `migrate-config` 时会保留引用而不落盘明文，见 [Key 轮询](#key-轮询) 与 [docs/operator-guide.md](docs/operator-guide.md)。

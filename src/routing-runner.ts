@@ -30,6 +30,8 @@ export interface ChainSpec {
   maxProviders: number;
   meta: Record<string, unknown>;
   emptyError: string;
+  /** Speculatively launch a distinct-index/provider backup when the primary exceeds this many ms (0 disables). */
+  hedgeAfterMs?: number;
   /** Soft success test: false means "answered, but nothing usable"; the next provider is tried. */
   usable?: (output: unknown) => boolean;
   /** Extra failures worth trying the next provider for, beyond availability failures. */
@@ -62,7 +64,13 @@ export interface RoutingContext {
   config: ToolkitConfig;
   rotation: RotationStore;
   bindings: ReadonlyMap<string, ToolBinding>;
-  noteOutcome: (provider: string, failed: boolean, capability?: AutoCapability, cooldownMs?: number) => void;
+  noteOutcome: (
+    provider: string,
+    failed: boolean,
+    capability?: AutoCapability,
+    cooldownMs?: number,
+    latencyMs?: number,
+  ) => void;
 }
 
 const KEYLESS_PROVIDER_NAMES = ["parallel_mcp", "you_mcp", "tavily_keyless", "firecrawl_mcp"] as const;
@@ -72,8 +80,16 @@ const KEYLESS_FETCH_PROBES = new Set([
   "tavily_keyless_fetch",
   "you_mcp_you_extract",
 ]);
+/** Grounding tools that return prose chunks rather than item arrays and must never be paired in crossCheck. */
+const NON_ITEM_TOOLS = new Set(["brave_llm_context"]);
 /** Maximum failed/empty keyless fetch probes that do not consume the billed `maxProviders` failover budget. */
 const MAX_KEYLESS_FETCH_PROBES = 2;
+/** Sustained EWMA latency above these thresholds softly demotes a provider behind healthy fast peers. */
+const SLOW_LATENCY_MS: Record<AutoCapability, number> = {
+  search: 8_000,
+  images: 8_000,
+  fetch: 15_000,
+};
 
 export function keylessRoutes(config: ToolkitConfig, capability: AutoCapability): ReadonlySet<string> {
   return new Set(KEYLESS_PROVIDER_NAMES.filter((name) => {
@@ -141,10 +157,12 @@ export function eligibleBuckets(
       if (entry.binding.exposed.name === "vercel_parallel_fast" && !isVercelParallelPromotionActive()) return false;
       return ctx.config.providers[entry.binding.provider]?.auto.includes(capability) === true;
     });
-  // Healthy providers first, then ones failing repeatedly right now, then ones left only with
-  // exhausted keys (worth one last try); cooling providers (all keys benched or keyless cooldown) are kept separate.
+  // Healthy providers first, then ones failing repeatedly or running persistently slow right now,
+  // then ones left only with exhausted keys (worth one last try); cooling providers are kept separate.
   const scores = ctx.rotation.providerFailureScores(capability);
   const cooldowns = ctx.rotation.providerCooldowns(capability);
+  const latencies = ctx.rotation.providerLatencies(capability);
+  const slowThreshold = SLOW_LATENCY_MS[capability];
   const ready: RoutedCandidate[] = [];
   const flaky: RoutedCandidate[] = [];
   const sunk: RoutedCandidate[] = [];
@@ -167,10 +185,30 @@ export function eligibleBuckets(
       cooling.push(entry);
       continue;
     }
-    if ((scores.get(provider) ?? 0) >= FLAKY_SCORE) flaky.push(entry);
+    const isFlaky = (scores.get(provider) ?? 0) >= FLAKY_SCORE;
+    const isSlow = (latencies.get(provider) ?? 0) >= slowThreshold;
+    if (isFlaky || isSlow) flaky.push(entry);
     else ready.push(entry);
   }
   return { active: [...ready, ...flaky, ...sunk], cooling };
+}
+
+type LegOutcome =
+  | { kind: "success"; entry: RoutedCandidate; output: unknown; latencyMs: number }
+  | { kind: "empty"; entry: RoutedCandidate; output: unknown }
+  | { kind: "error"; entry: RoutedCandidate; error: unknown }
+  | { kind: "aborted_hedge"; entry: RoutedCandidate };
+
+function linkAbortController(parent?: AbortSignal): { controller: AbortController; detach: () => void } {
+  const controller = new AbortController();
+  if (!parent) return { controller, detach: () => undefined };
+  if (parent.aborted) {
+    controller.abort(parent.reason);
+    return { controller, detach: () => undefined };
+  }
+  const onAbort = () => controller.abort(parent.reason);
+  parent.addEventListener("abort", onAbort, { once: true });
+  return { controller, detach: () => parent.removeEventListener("abort", onAbort) };
 }
 
 /** Try candidates in order; move on only after a recognised availability failure or an unusable answer. */
@@ -195,30 +233,33 @@ export async function runChain(
   let keylessFetchProbes = 0;
   const providerWideFailed = new Set<string>();
   const providerExhausted = new Set<string>();
+  const attemptedIndices = new Set<number>();
 
-  for (const entry of eligible) {
-    if (signal?.aborted) throw abortError(signal.reason);
-    if (realAttempts >= spec.maxProviders) break;
+  const consumeFetchProbeBudget = (toolName: string): boolean => {
+    if (spec.capability === "fetch" && KEYLESS_FETCH_PROBES.has(toolName) && keylessFetchProbes < MAX_KEYLESS_FETCH_PROBES) {
+      keylessFetchProbes += 1;
+      return true;
+    }
+    return false;
+  };
+
+  const canTryEntry = (entry: RoutedCandidate): boolean => {
     const provider = entry.binding.provider;
-    const toolName = entry.binding.exposed.name;
-    const isKeyless = (ctx.config.providers[provider]?.keys.length ?? 0) === 0;
-    if (providerWideFailed.has(provider)) continue;
+    if (providerWideFailed.has(provider)) return false;
     const callOpts = routeCallOptions(ctx.config, entry.binding, signal);
-    if (providerExhausted.has(provider) && !callOpts?.allowExhausted) continue;
+    if (providerExhausted.has(provider) && !callOpts?.allowExhausted) return false;
+    return true;
+  };
 
-    const base = { provider, tool: toolName, candidateRank: entry.candidateRank };
-    const isZeroCostProbe = toolName === "direct_markdown_fetch";
-    const isKeylessFetchProbe = spec.capability === "fetch" && KEYLESS_FETCH_PROBES.has(toolName);
-    const consumeFetchProbeBudget = (): boolean => {
-      if (isKeylessFetchProbe && keylessFetchProbes < MAX_KEYLESS_FETCH_PROBES) {
-        keylessFetchProbes += 1;
-        return true;
-      }
-      return false;
-    };
-
+  const executeLeg = async (entry: RoutedCandidate, legSignal: AbortSignal | undefined): Promise<LegOutcome> => {
+    const provider = entry.binding.provider;
+    const startedAt = Date.now();
     try {
-      const raw = await entry.binding.call(adaptCandidateArguments(entry.binding.exposed, entry.candidate.nativeArguments ?? {}), callOpts);
+      const raw = await entry.binding.call(
+        adaptCandidateArguments(entry.binding.exposed, entry.candidate.nativeArguments ?? {}),
+        routeCallOptions(ctx.config, entry.binding, legSignal),
+      );
+      if (legSignal?.aborted && !signal?.aborted) return { kind: "aborted_hedge", entry };
       if (isToolErrorResult(raw)) {
         throw new ToolResultError(textOfContent(bodyBlocks(raw)).slice(0, 500), bodyBlocks(raw));
       }
@@ -227,43 +268,193 @@ export async function runChain(
         throw new ToolResultError(textOfContent(bodyBlocks(output)).slice(0, 500), bodyBlocks(output));
       }
       if (spec.usable && !spec.usable(output)) {
-        attempts.push({ ...base, outcome: "empty" });
-        if (!consumeFetchProbeBudget()) realAttempts += 1;
-        if (!fallback || isBetterFallback(output, fallback.output)) fallback = { entry, output };
-        continue;
+        return { kind: "empty", entry, output };
       }
-      attempts.push({ ...base, outcome: "success" });
-      realAttempts += 1;
-      ctx.noteOutcome(provider, false, spec.capability);
-      return attachRouteMetadata(entry.binding, output, {
-        ...spec.meta,
-        candidateRank: entry.candidateRank,
-        providerAttempt: realAttempts,
-        attempts,
-      });
+      return { kind: "success", entry, output, latencyMs: Math.max(0, Date.now() - startedAt) };
     } catch (error) {
-      if (isAbortError(error, signal)) throw error;
-      lastError = error;
-      const status = statusFromError(error);
-      const skippedProbe = isZeroCostProbe && shouldFailoverProvider(error);
-      attempts.push({
-        ...base,
-        outcome: skippedProbe ? "skipped" : "error",
-        ...(status ? { status } : {}),
-      });
-      if (!skippedProbe) {
-        const failover = shouldFailoverProvider(error) || spec.failover?.(error) === true;
-        if (!failover || !consumeFetchProbeBudget()) realAttempts += 1;
-        if (shouldPenalizeProvider(error)) {
-          ctx.noteOutcome(provider, true, spec.capability, keylessCooldownMs(error, isKeyless));
-        }
-        if (isQuotaExhausted(error)) {
-          providerExhausted.add(provider);
-        } else if (isProviderWideFault(error, status)) {
-          providerWideFailed.add(provider);
-        }
+      if (legSignal?.aborted && !signal?.aborted) return { kind: "aborted_hedge", entry };
+      return { kind: "error", entry, error };
+    }
+  };
+
+  const recordNonSuccess = (outcome: Exclude<LegOutcome, { kind: "success" } | { kind: "aborted_hedge" }>): { fatal?: Error } => {
+    const { entry } = outcome;
+    const provider = entry.binding.provider;
+    const toolName = entry.binding.exposed.name;
+    const isKeyless = (ctx.config.providers[provider]?.keys.length ?? 0) === 0;
+    const base = { provider, tool: toolName, candidateRank: entry.candidateRank };
+    if (outcome.kind === "empty") {
+      attempts.push({ ...base, outcome: "empty" });
+      if (!consumeFetchProbeBudget(toolName)) realAttempts += 1;
+      if (!fallback || isBetterFallback(outcome.output, fallback.output)) fallback = { entry, output: outcome.output };
+      return {};
+    }
+    const { error } = outcome;
+    if (isAbortError(error, signal)) throw error;
+    lastError = error;
+    const status = statusFromError(error);
+    const isZeroCostProbe = toolName === "direct_markdown_fetch";
+    const skippedProbe = isZeroCostProbe && shouldFailoverProvider(error);
+    attempts.push({
+      ...base,
+      outcome: skippedProbe ? "skipped" : "error",
+      ...(status ? { status } : {}),
+    });
+    if (!skippedProbe) {
+      const failover = shouldFailoverProvider(error) || spec.failover?.(error) === true;
+      if (!failover || !consumeFetchProbeBudget(toolName)) realAttempts += 1;
+      if (shouldPenalizeProvider(error)) {
+        ctx.noteOutcome(provider, true, spec.capability, keylessCooldownMs(error, isKeyless));
       }
-      if (!shouldFailoverProvider(error) && !spec.failover?.(error)) throw autoFailure(error, attempts, spec.tool);
+      if (isQuotaExhausted(error)) {
+        providerExhausted.add(provider);
+      } else if (isProviderWideFault(error, status)) {
+        providerWideFailed.add(provider);
+      }
+    }
+    if (!shouldFailoverProvider(error) && !spec.failover?.(error)) {
+      return { fatal: autoFailure(error, attempts, spec.tool) };
+    }
+    return {};
+  };
+
+  const finishSuccess = (
+    outcome: Extract<LegOutcome, { kind: "success" }>,
+    hedgeMeta?: { hedged: true; hedgedAgainst?: string },
+  ): unknown => {
+    const { entry, output, latencyMs } = outcome;
+    const provider = entry.binding.provider;
+    const toolName = entry.binding.exposed.name;
+    attempts.push({ provider, tool: toolName, candidateRank: entry.candidateRank, outcome: "success" });
+    realAttempts += 1;
+    ctx.noteOutcome(provider, false, spec.capability, undefined, latencyMs);
+    return attachRouteMetadata(entry.binding, output, {
+      ...spec.meta,
+      ...(hedgeMeta ?? {}),
+      candidateRank: entry.candidateRank,
+      providerAttempt: realAttempts,
+      attempts,
+    });
+  };
+
+  const findHedgeBackupIndex = (primaryIndex: number, primary: RoutedCandidate): number => {
+    const primarySource = spec.capability === "search"
+      ? searchIndex(primary.binding.exposed.name, primary.binding.provider)
+      : primary.binding.provider;
+    for (let j = primaryIndex + 1; j < eligible.length; j += 1) {
+      if (attemptedIndices.has(j)) continue;
+      const cand = eligible[j]!;
+      if (cand.binding.exposed.name === "direct_markdown_fetch") continue;
+      if (!canTryEntry(cand)) continue;
+      const candSource = spec.capability === "search"
+        ? searchIndex(cand.binding.exposed.name, cand.binding.provider)
+        : cand.binding.provider;
+      if (candSource === primarySource) continue;
+      return j;
+    }
+    return -1;
+  };
+
+  const hedgeAfterMs = spec.hedgeAfterMs && spec.hedgeAfterMs > 0 ? spec.hedgeAfterMs : 0;
+
+  for (let idx = 0; idx < eligible.length; idx += 1) {
+    if (signal?.aborted) throw abortError(signal.reason);
+    if (realAttempts >= spec.maxProviders) break;
+    if (attemptedIndices.has(idx)) continue;
+    const entry = eligible[idx]!;
+    if (!canTryEntry(entry)) continue;
+    attemptedIndices.add(idx);
+
+    const isZeroCostProbe = entry.binding.exposed.name === "direct_markdown_fetch";
+    const hedgeEligible = hedgeAfterMs > 0
+      && !isZeroCostProbe
+      && realAttempts + 1 < spec.maxProviders
+      && findHedgeBackupIndex(idx, entry) >= 0;
+
+    if (!hedgeEligible) {
+      const outcome = await executeLeg(entry, signal);
+      if (signal?.aborted) throw abortError(signal.reason);
+      if (outcome.kind === "success") return finishSuccess(outcome);
+      if (outcome.kind !== "aborted_hedge") {
+        const { fatal } = recordNonSuccess(outcome);
+        if (fatal) throw fatal;
+      }
+      continue;
+    }
+
+    const primaryLink = linkAbortController(signal);
+    const primaryPromise = executeLeg(entry, primaryLink.controller.signal);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const hedgeTrigger = new Promise<"hedge">((resolve) => {
+      timer = setTimeout(() => resolve("hedge"), hedgeAfterMs);
+      timer.unref?.();
+    });
+    const first = await Promise.race([
+      primaryPromise.then((res) => ({ tag: "primary" as const, res })),
+      hedgeTrigger.then(() => ({ tag: "hedge" as const })),
+    ]);
+    if (timer) clearTimeout(timer);
+
+    if (first.tag === "primary") {
+      primaryLink.detach();
+      if (signal?.aborted) throw abortError(signal.reason);
+      if (first.res.kind === "success") return finishSuccess(first.res);
+      if (first.res.kind !== "aborted_hedge") {
+        const { fatal } = recordNonSuccess(first.res);
+        if (fatal) throw fatal;
+      }
+      continue;
+    }
+
+    // Primary exceeded hedgeAfterMs; launch a speculative backup from a distinct source if one is still eligible.
+    const backupIdx = findHedgeBackupIndex(idx, entry);
+    if (backupIdx < 0) {
+      const outcome = await primaryPromise;
+      primaryLink.detach();
+      if (signal?.aborted) throw abortError(signal.reason);
+      if (outcome.kind === "success") return finishSuccess(outcome);
+      if (outcome.kind !== "aborted_hedge") {
+        const { fatal } = recordNonSuccess(outcome);
+        if (fatal) throw fatal;
+      }
+      continue;
+    }
+
+    attemptedIndices.add(backupIdx);
+    const backupEntry = eligible[backupIdx]!;
+    const backupLink = linkAbortController(signal);
+    const backupPromise = executeLeg(backupEntry, backupLink.controller.signal);
+
+    try {
+      const winner = await Promise.race([
+        primaryPromise.then((res) => ({ which: "primary" as const, res })),
+        backupPromise.then((res) => ({ which: "backup" as const, res })),
+      ]);
+      if (signal?.aborted) throw abortError(signal.reason);
+
+      if (winner.res.kind === "success") {
+        if (winner.which === "primary") {
+          backupLink.controller.abort(new Error("hedged primary won"));
+          return finishSuccess(winner.res, { hedged: true });
+        }
+        primaryLink.controller.abort(new Error("hedged backup won"));
+        return finishSuccess(winner.res, { hedged: true, hedgedAgainst: entry.binding.provider });
+      }
+
+      const firstFatal = winner.res.kind !== "aborted_hedge" ? recordNonSuccess(winner.res).fatal : undefined;
+      const secondOutcome = winner.which === "primary" ? await backupPromise : await primaryPromise;
+      if (signal?.aborted) throw abortError(signal.reason);
+
+      if (secondOutcome.kind === "success") {
+        const backupWon = winner.which === "primary";
+        return finishSuccess(secondOutcome, backupWon ? { hedged: true, hedgedAgainst: entry.binding.provider } : { hedged: true });
+      }
+      const secondFatal = secondOutcome.kind !== "aborted_hedge" ? recordNonSuccess(secondOutcome).fatal : undefined;
+      // Only stop early with a non-failover error if neither leg produced a failover-eligible fault.
+      if (firstFatal && secondFatal) throw secondFatal;
+    } finally {
+      primaryLink.detach();
+      backupLink.detach();
     }
   }
   if (fallback) {
@@ -294,20 +485,26 @@ export async function crossCheck(
   if (signal?.aborted) throw abortError(signal.reason);
   const seen = new Set<string>();
   const { active } = eligibleBuckets(ctx, candidates, spec.capability);
-  const pair = active.filter((entry) => {
+  const distinct = active.filter((entry) => {
+    if (NON_ITEM_TOOLS.has(entry.binding.exposed.name)) return false;
     const index = searchIndex(entry.binding.exposed.name, entry.binding.provider);
     if (seen.has(index)) return false;
     seen.add(index);
     return true;
-  }).slice(0, 2);
+  });
+  const pair = distinct.slice(0, 2);
   if (pair.length < 2) return undefined;
 
-  const settled = await Promise.allSettled(
-    pair.map((entry) => entry.binding.call(
+  const callTimed = async (entry: RoutedCandidate) => {
+    const startedAt = Date.now();
+    const value = await entry.binding.call(
       adaptCandidateArguments(entry.binding.exposed, entry.candidate.nativeArguments ?? {}),
       routeCallOptions(ctx.config, entry.binding, signal),
-    )),
-  );
+    );
+    return { value, latencyMs: Math.max(0, Date.now() - startedAt) };
+  };
+
+  const settled = await Promise.allSettled(pair.map((entry) => callTimed(entry)));
   if (signal?.aborted) throw abortError(signal.reason);
 
   const lists: Array<{ provider: string; items: MergedItem[] }> = [];
@@ -317,8 +514,10 @@ export async function crossCheck(
   const errors: unknown[] = [];
   const history: ChainHistory = { attempts: [] };
 
-  settled.forEach((outcome, index) => {
-    const entry = pair[index] as RoutedCandidate;
+  const recordSettled = (
+    entry: RoutedCandidate,
+    outcome: PromiseSettledResult<{ value: unknown; latencyMs: number }>,
+  ): void => {
     const { provider, upstreamName, exposed } = entry.binding;
     const isKeyless = (ctx.config.providers[provider]?.keys.length ?? 0) === 0;
     const base = { provider, tool: exposed.name, candidateRank: entry.candidateRank };
@@ -333,8 +532,9 @@ export async function crossCheck(
       }
       return;
     }
-    if (isToolErrorResult(outcome.value)) {
-      const toolErr = new ToolResultError(textOfContent(bodyBlocks(outcome.value)).slice(0, 500), bodyBlocks(outcome.value));
+    const { value, latencyMs } = outcome.value;
+    if (isToolErrorResult(value)) {
+      const toolErr = new ToolResultError(textOfContent(bodyBlocks(value)).slice(0, 500), bodyBlocks(value));
       history.lastError = toolErr;
       errors.push(toolErr);
       history.attempts.push({ ...base, outcome: "error" });
@@ -344,7 +544,7 @@ export async function crossCheck(
       }
       return;
     }
-    const filtered = spec.transform ? spec.transform(outcome.value, provider) : outcome.value;
+    const filtered = spec.transform ? spec.transform(value, provider) : value;
     const items = itemsOf(filtered) as SearchItem[] | undefined;
     if (!items) {
       const shapeErr = new Error(`${exposed.name} returned no structured search results`);
@@ -361,17 +561,30 @@ export async function crossCheck(
       return;
     }
     history.attempts.push({ ...base, outcome: "success" });
-    ctx.noteOutcome(provider, false, spec.capability);
+    ctx.noteOutcome(provider, false, spec.capability, undefined, latencyMs);
     lists.push({ provider, items: items as MergedItem[] });
     routes.push({ provider, tool: exposed.name, upstreamTool: upstreamName });
+  };
+
+  settled.forEach((outcome, index) => {
+    recordSettled(pair[index] as RoutedCandidate, outcome);
   });
+
+  // Auto-refill: when one index succeeds and the other errors or returns empty, try the 3rd distinct
+  // index within the provider budget so corroboration can still complete cleanly.
+  if (lists.length === 1 && distinct.length >= 3 && history.attempts.length < spec.maxProviders && !signal?.aborted) {
+    const refillEntry = distinct[2]!;
+    const [refillOutcome] = await Promise.allSettled([callTimed(refillEntry)]);
+    if (signal?.aborted) throw abortError(signal.reason);
+    if (refillOutcome) recordSettled(refillEntry, refillOutcome);
+  }
 
   const merged = mergeItems(lists, limit);
   const summary: CrossCheckSummary = {
     routes,
     failed,
     empty,
-    status: lists.length === 2 ? "complete" : lists.length === 1 ? "partial" : "unavailable",
+    status: lists.length >= 2 ? "complete" : lists.length === 1 ? "partial" : "unavailable",
     corroborated: merged.filter((item) => item.foundBy.length > 1).length,
   };
   const route = routes[0];

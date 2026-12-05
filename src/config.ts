@@ -4,7 +4,9 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { REST_ADAPTER_NAMES } from "./rest/adapters.js";
 import { isKeylessRestAdapter } from "./rest/base.js";
-import type { AutoCapability, KeyMeta, KeyStrategy, KeyTier, ProviderConfig, ToolkitConfig } from "./types.js";
+import type {
+  AutoCapability, KeyMeta, KeyStrategy, KeyTier, ProviderConfig, RoutingConfig, RoutingPreset, ToolkitConfig,
+} from "./types.js";
 
 const projectDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -19,7 +21,93 @@ const TIERS: readonly KeyTier[] = ["free", "paid"];
 const KEY_FIELDS = new Set(["key", "tier", "label", "allowTools", "denyTools"]);
 const KNOWN_REST_ADAPTERS = new Set(REST_ADAPTER_NAMES);
 const KNOWN_AUTH_KINDS = new Set(["header", "bearer", "query", "none"]);
-const TOP_LEVEL_FIELDS = new Set(["version", "statePath", "profile", "shaping", "cache", "providers"]);
+const TOP_LEVEL_FIELDS = new Set(["version", "statePath", "profile", "routing", "shaping", "cache", "providers"]);
+const ROUTING_FIELDS = new Set([
+  "preset", "defaultSearchQuality", "defaultFetchQuality", "autoCrossCheck", "searchHedgeMs", "fetchHedgeMs",
+]);
+export const ROUTING_PRESETS: readonly RoutingPreset[] = ["economy", "balanced", "quality", "thorough"];
+const QUALITIES = new Set(["balanced", "max"]);
+
+export type KeylessPolicy = "prefer" | "standard" | "fallback";
+
+export interface ResolvedRoutingPolicy {
+  preset: RoutingPreset;
+  defaultSearchQuality: "balanced" | "max";
+  defaultFetchQuality: "balanced" | "max";
+  autoCrossCheck: boolean;
+  searchHedgeMs: number;
+  fetchHedgeMs: number;
+  keylessPolicy: KeylessPolicy;
+}
+
+const PRESET_POLICIES: Record<RoutingPreset, ResolvedRoutingPolicy> = {
+  economy: {
+    preset: "economy",
+    defaultSearchQuality: "balanced",
+    defaultFetchQuality: "balanced",
+    autoCrossCheck: false,
+    searchHedgeMs: 0,
+    fetchHedgeMs: 0,
+    keylessPolicy: "prefer",
+  },
+  balanced: {
+    preset: "balanced",
+    defaultSearchQuality: "balanced",
+    defaultFetchQuality: "balanced",
+    autoCrossCheck: false,
+    searchHedgeMs: 0,
+    fetchHedgeMs: 0,
+    keylessPolicy: "standard",
+  },
+  quality: {
+    preset: "quality",
+    defaultSearchQuality: "max",
+    defaultFetchQuality: "balanced",
+    autoCrossCheck: false,
+    searchHedgeMs: 2_500,
+    fetchHedgeMs: 4_500,
+    keylessPolicy: "fallback",
+  },
+  thorough: {
+    preset: "thorough",
+    defaultSearchQuality: "max",
+    defaultFetchQuality: "max",
+    autoCrossCheck: true,
+    searchHedgeMs: 2_500,
+    fetchHedgeMs: 4_500,
+    keylessPolicy: "fallback",
+  },
+};
+
+export function parseRoutingPreset(value: string | undefined): RoutingPreset | undefined {
+  return value === "economy" || value === "balanced" || value === "quality" || value === "thorough"
+    ? value
+    : undefined;
+}
+
+/**
+ * Resolve the effective routing policy from config defaults and optional caller/env overrides.
+ * A per-token preset override selects that preset cleanly without inheriting operator-level overrides.
+ */
+export function resolveRoutingPolicy(
+  routing?: RoutingConfig,
+  options: { envPreset?: RoutingPreset; tokenPreset?: RoutingPreset } = {},
+): ResolvedRoutingPolicy {
+  if (options.tokenPreset) {
+    return { ...PRESET_POLICIES[options.tokenPreset] };
+  }
+  const preset = options.envPreset ?? routing?.preset ?? "balanced";
+  const base = PRESET_POLICIES[preset];
+  return {
+    preset,
+    defaultSearchQuality: routing?.defaultSearchQuality ?? base.defaultSearchQuality,
+    defaultFetchQuality: routing?.defaultFetchQuality ?? base.defaultFetchQuality,
+    autoCrossCheck: routing?.autoCrossCheck ?? base.autoCrossCheck,
+    searchHedgeMs: routing?.searchHedgeMs ?? base.searchHedgeMs,
+    fetchHedgeMs: routing?.fetchHedgeMs ?? base.fetchHedgeMs,
+    keylessPolicy: base.keylessPolicy,
+  };
+}
 const TOOL_POLICY_FIELDS = new Set(["allow", "deny", "descriptions"]);
 // Provider options that some adapter actually reads. Everything else is dead weight.
 const CONSUMED_OPTIONS: Record<string, readonly string[]> = {
@@ -106,6 +194,15 @@ export function normalizeConfig(raw: unknown, baseDir?: string, options: Normali
   const statePath = rawStatePath ? resolvePathRef(rawStatePath, baseDir) : (record.statePath as string);
   const config: ToolkitConfig = { version: 2, statePath, providers };
   if (record.profile !== undefined) config.profile = record.profile as NonNullable<ToolkitConfig["profile"]>;
+  if (record.routing !== undefined) {
+    const routingRaw = asRecord(record.routing, "routing");
+    for (const field of Object.keys(routingRaw)) {
+      if (!ROUTING_FIELDS.has(field)) notes.push(`routing.${field} is not a recognised field and is ignored`);
+    }
+    config.routing = Object.fromEntries(
+      Object.entries(routingRaw).filter(([field]) => ROUTING_FIELDS.has(field)),
+    ) as RoutingConfig;
+  }
   if (record.shaping !== undefined) config.shaping = record.shaping as NonNullable<ToolkitConfig["shaping"]>;
   if (record.cache !== undefined) config.cache = record.cache as NonNullable<ToolkitConfig["cache"]>;
   validateConfig(config);
@@ -311,6 +408,7 @@ export function migrateConfig(raw: unknown, baseDir?: string): { document: Recor
       version: 2,
       statePath: rawStatePath,
       ...(config.profile ? { profile: config.profile } : {}),
+      ...(config.routing ? { routing: config.routing } : {}),
       ...(config.shaping ? { shaping: config.shaping } : {}),
       ...(config.cache ? { cache: config.cache } : {}),
       providers,
@@ -326,9 +424,32 @@ export function validateConfig(config: ToolkitConfig): void {
   if (config.profile !== undefined && config.profile !== "full" && config.profile !== "curated" && config.profile !== "lean") {
     throw new Error("profile must be \"full\", \"curated\", or \"lean\"");
   }
+  if (config.routing !== undefined) validateRouting(config.routing);
   if (config.shaping !== undefined) validateShaping(config.shaping);
   if (config.cache !== undefined) validateCache(config.cache);
   for (const [name, provider] of Object.entries(config.providers)) validateProvider(name, provider);
+}
+
+function validateRouting(routing: NonNullable<ToolkitConfig["routing"]>): void {
+  if (!routing || typeof routing !== "object" || Array.isArray(routing)) throw new Error("routing must be an object");
+  if (routing.preset !== undefined && !ROUTING_PRESETS.includes(routing.preset)) {
+    throw new Error(`routing.preset must be one of ${ROUTING_PRESETS.join(", ")}`);
+  }
+  if (routing.defaultSearchQuality !== undefined && !QUALITIES.has(routing.defaultSearchQuality)) {
+    throw new Error('routing.defaultSearchQuality must be "balanced" or "max"');
+  }
+  if (routing.defaultFetchQuality !== undefined && !QUALITIES.has(routing.defaultFetchQuality)) {
+    throw new Error('routing.defaultFetchQuality must be "balanced" or "max"');
+  }
+  if (routing.autoCrossCheck !== undefined && typeof routing.autoCrossCheck !== "boolean") {
+    throw new Error("routing.autoCrossCheck must be a boolean");
+  }
+  if (routing.searchHedgeMs !== undefined && (!Number.isInteger(routing.searchHedgeMs) || routing.searchHedgeMs < 0 || routing.searchHedgeMs > 30_000)) {
+    throw new Error("routing.searchHedgeMs must be an integer from 0 to 30000");
+  }
+  if (routing.fetchHedgeMs !== undefined && (!Number.isInteger(routing.fetchHedgeMs) || routing.fetchHedgeMs < 0 || routing.fetchHedgeMs > 60_000)) {
+    throw new Error("routing.fetchHedgeMs must be an integer from 0 to 60000");
+  }
 }
 
 function validateShaping(shaping: NonNullable<ToolkitConfig["shaping"]>): void {
@@ -521,6 +642,7 @@ export function sanitizedConfig(config: ToolkitConfig): unknown {
     version: config.version,
     statePath: config.statePath,
     profile: config.profile ?? "full",
+    ...(config.routing ? { routing: config.routing } : {}),
     providers: Object.fromEntries(
       Object.entries(config.providers).map(([name, value]) => [name, {
         enabled: value.enabled,

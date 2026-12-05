@@ -2,6 +2,7 @@
   "version": 2,
   "statePath": "C:/Users/you/.config/search-toolkit/state.db",
   "profile": "full",
+  "routing": { "preset": "quality" },
   "shaping": { "maxDescriptionChars": 700, "maxParamDescriptionChars": 220 },
   "providers": {
     "exa": {

@@ -3,13 +3,14 @@ import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@model
 import { redact } from "./provenance.js";
 import { SearchToolkit } from "./toolkit.js";
 import { GATEWAY_CALL_TOOL, MANAGEMENT_TOOL_NAMES, PROBE_TOOL } from "./tools.js";
-import type { ToolkitProfile } from "./types.js";
+import type { RoutingPreset, ToolkitProfile } from "./types.js";
 import { PACKAGE_VERSION } from "./version.js";
 
 const DEFAULT_MAX_INPUT_DEPTH = 64;
 
 export interface CreateProtocolServerOptions {
   profile?: ToolkitProfile;
+  routingPreset?: RoutingPreset;
   allowTool?: (tool: Tool) => boolean;
   beforeCall?: (toolName: string, arguments_: Record<string, unknown>) => void;
   maxToolInputElements?: number;
@@ -138,6 +139,7 @@ export function createProtocolServer(toolkit: SearchToolkit, options: CreateProt
       return forModel(
         await toolkit.callTool(tool.name, arguments_, {
           profile: activeProfile,
+          ...(options.routingPreset ? { routingPreset: options.routingPreset } : {}),
           ...(options.allowTool ? { allowTool: options.allowTool } : {}),
           ...(options.isOwner !== undefined ? { isOwner: options.isOwner } : {}),
           ...(extra?.signal ? { signal: extra.signal } : {}),

@@ -109,14 +109,15 @@ test("fetch_auto rejects non-http URLs and respects provider eligibility", async
   });
 });
 
-test("max quality leads the fetch chain with Firecrawl", () => {
+test("max quality keeps zero-cost Direct Markdown first and leads paid fetch with Firecrawl", () => {
   const balanced = fetchCandidates("balanced", { url: "https://e.com" });
   assert.equal(balanced[0]?.name, "direct_markdown_fetch");
   assert.equal(balanced[1]?.name, "exa_web_fetch_exa");
   const keyless = fetchCandidates("balanced", { url: "https://e.com" }, new Set(["parallel_mcp"]));
   assert.equal(keyless[1]?.name, "parallel_mcp_web_fetch");
   const max = fetchCandidates("max", { url: "https://e.com" });
-  assert.equal(max[0]?.name, "firecrawl_firecrawl_scrape");
+  assert.equal(max[0]?.name, "direct_markdown_fetch");
+  assert.equal(max[1]?.name, "firecrawl_firecrawl_scrape");
   assert.equal(max.find((item) => item.name === "tavily_tavily_extract")?.nativeArguments?.extract_depth, "advanced");
 });
 
@@ -205,9 +206,20 @@ test("empty search lists fall through without caching incomplete cross-checks", 
       assert.match(text(await toolkit.callTool("search_auto", { query: "q" })), /Found/);
 
       parallelItems.push({ url: "https://one.example/", title: "One", excerpts: ["First index has results"] });
-      const partial = await toolkit.callTool("search_auto", args);
+      // With brave still returning results, crossCheck refills from rank #3 to achieve full corroboration.
+      const refilled = await toolkit.callTool("search_auto", args);
+      assert.equal((autoMeta(refilled).crossCheck as Json).status, "complete");
+      assert.deepEqual((autoMeta(refilled).crossCheck as Json).empty, ["serper"]);
+      assert.deepEqual(
+        ((autoMeta(refilled).crossCheck as Json).routes as Json[]).map((route) => route.provider),
+        ["parallel", "brave"],
+      );
+
+      // When the 3rd index is also empty, crossCheck degrades cleanly to partial without caching.
+      braveItems.length = 0;
+      const partial = await toolkit.callTool("search_auto", { query: "q2", crossCheck: true });
       assert.equal((autoMeta(partial).crossCheck as Json).status, "partial");
-      assert.deepEqual((autoMeta(partial).crossCheck as Json).empty, ["serper"]);
+      assert.deepEqual((autoMeta(partial).crossCheck as Json).empty, ["serper", "brave"]);
     });
   } finally { globalThis.fetch = original; }
 });

@@ -3,7 +3,7 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import { cacheKey, ResultCache } from "./cache.js";
 import { integrationFingerprint, ToolCatalogCache, toolsFingerprint } from "./catalog.js";
-import { loadConfigWithNotes } from "./config.js";
+import { loadConfigWithNotes, parseRoutingPreset, resolveRoutingPolicy, type ResolvedRoutingPolicy } from "./config.js";
 import { abortError, InvalidRequestError, isPageFailure } from "./errors.js";
 import { FetchCoordinator, markCached } from "./fetch-cache.js";
 import {
@@ -33,7 +33,7 @@ import {
   IMAGES_TOOL, MANAGEMENT_TOOL_NAMES, PROBE_TOOL, STATUS_TOOL,
 } from "./tools.js";
 import type {
-  AutoCapability, CallToolOptions, ProviderConfig, ToolBinding, ToolkitConfig, ToolkitProfile,
+  AutoCapability, CallToolOptions, ProviderConfig, RoutingPreset, ToolBinding, ToolkitConfig, ToolkitProfile,
 } from "./types.js";
 import { UpstreamMcpProvider } from "./upstream.js";
 
@@ -47,6 +47,7 @@ const ENVELOPE_READERS = new Set(["tavily", "firecrawl", "firecrawl_mcp", "paral
 
 export interface ToolkitOptions {
   profile?: ToolkitProfile;
+  routingPreset?: RoutingPreset;
   /** false turns the result cache off for this process, whatever the config says. */
   cache?: boolean;
 }
@@ -71,6 +72,7 @@ export class SearchToolkit {
   readonly rotation: RotationStore;
   readonly warnings: string[] = [];
   readonly profile: ToolkitProfile;
+  readonly routingPolicy: ResolvedRoutingPolicy;
   readonly cache: ResultCache | undefined;
   private readonly cacheTtl: { search: number; news: number; fetch: number };
   private readonly bindings = new Map<string, ToolBinding>();
@@ -98,6 +100,8 @@ export class SearchToolkit {
       Object.entries(this.config.providers).map(([name, provider]) => [name, provider.keys]),
     ));
     this.profile = options.profile ?? profileFromEnv() ?? this.config.profile ?? "full";
+    const envPreset = options.routingPreset ?? parseRoutingPreset(process.env.SEARCH_TOOLKIT_ROUTING_PRESET);
+    this.routingPolicy = resolveRoutingPolicy(this.config.routing, envPreset ? { envPreset } : {});
     this.catalog = new ToolCatalogCache(
       this.rotation.database(),
       join(dirname(this.config.statePath), "tool-catalog.json"),
@@ -181,6 +185,9 @@ export class SearchToolkit {
     const binding = this.bindings.get(name);
     if (!binding) throw new Error(`Unknown Search Toolkit tool: ${name}`);
     const args = this.validateArguments(binding.exposed, arguments_);
+    if (name === AUTO_TOOL.name) return this.callAuto(args, callOptions);
+    if (name === IMAGES_TOOL.name) return this.callImageSearch(args, callOptions?.signal);
+    if (name === FETCH_TOOL.name) return this.callFetch(args, callOptions);
     if (name === GATEWAY_LIST_TOOL.name) return this.gatewayList(args, callOptions?.allowTool);
     if (name === GATEWAY_CALL_TOOL.name) return this.gatewayCall(args, callOptions);
     if (name === PROBE_TOOL.name) return this.probe(args, callOptions);
@@ -246,10 +253,18 @@ export class SearchToolkit {
     return this.closePromise;
   }
 
+  effectiveRoutingPolicy(scope?: CallToolOptions): ResolvedRoutingPolicy {
+    if (scope?.routingPreset) {
+      return resolveRoutingPolicy(this.config.routing, { tokenPreset: scope.routingPreset });
+    }
+    return this.routingPolicy;
+  }
+
   status(verbose = false, scope?: CallToolOptions): unknown {
     return buildToolkitStatus({
       config: this.config,
       profile: this.profile,
+      routingPolicy: this.effectiveRoutingPolicy(scope),
       rotation: this.rotation,
       cache: this.cache,
       warnings: this.warnings,
@@ -262,7 +277,8 @@ export class SearchToolkit {
       config: this.config,
       rotation: this.rotation,
       bindings: this.bindings,
-      noteOutcome: (provider, failed, capability, cooldownMs) => this.noteOutcome(provider, failed, capability, cooldownMs),
+      noteOutcome: (provider, failed, capability, cooldownMs, latencyMs) =>
+        this.noteOutcome(provider, failed, capability, cooldownMs, latencyMs),
     };
   }
 
@@ -349,9 +365,9 @@ export class SearchToolkit {
   private managementBindings(): ToolBinding[] {
     return [
       binding(STATUS_TOOL, async (args) => result(this.status(args.verbose === true))),
-      binding(AUTO_TOOL, async (args, opts) => this.callAuto(args, opts?.signal)),
+      binding(AUTO_TOOL, async (args, opts) => this.callAuto(args, opts?.signal ? { signal: opts.signal } : undefined)),
       binding(IMAGES_TOOL, async (args, opts) => this.callImageSearch(args, opts?.signal)),
-      binding(FETCH_TOOL, async (args, opts) => this.callFetch(args, opts?.signal)),
+      binding(FETCH_TOOL, async (args, opts) => this.callFetch(args, opts?.signal ? { signal: opts.signal } : undefined)),
       binding(PROBE_TOOL, async (args, opts) => this.probe(args, opts?.signal ? { signal: opts.signal } : undefined)),
       binding(GATEWAY_LIST_TOOL, async (args) => this.gatewayList(args)),
       binding(GATEWAY_CALL_TOOL, async (args, opts) => this.gatewayCall(args, opts?.signal ? { signal: opts.signal } : undefined)),
@@ -414,10 +430,17 @@ export class SearchToolkit {
     }
   }
 
-  private async callAuto(args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+  private async callAuto(args: Record<string, unknown>, callOptions?: CallToolOptions): Promise<unknown> {
+    const signal = callOptions?.signal;
     if (signal?.aborted) throw abortError(signal.reason);
+    const policy = this.effectiveRoutingPolicy(callOptions);
     const mode = autoMode(args.mode);
-    const quality: AutoQuality = args.quality === "max" ? "max" : "balanced";
+    const quality: AutoQuality = args.quality === "max" || args.quality === "balanced"
+      ? args.quality
+      : policy.defaultSearchQuality;
+    const wantsCrossCheck = typeof args.crossCheck === "boolean"
+      ? args.crossCheck
+      : policy.autoCrossCheck;
     const limit = Number(args.limit ?? 6);
     const explicitMaxChars = typeof args.maxCharsPerResult === "number" ? args.maxCharsPerResult : undefined;
     const maxCharsPerItem = explicitMaxChars
@@ -436,7 +459,7 @@ export class SearchToolkit {
       excludeDomains: excludeDomains.length ? [...new Set(excludeDomains)].sort() : undefined,
       maxCharsPerResult: explicitMaxChars,
       maximumNumberOfTokens: mode === "context" ? args.maximumNumberOfTokens : undefined,
-      crossCheck: args.crossCheck === true,
+      crossCheck: wantsCrossCheck && mode !== "context",
     });
     const hit = this.fromCache(key);
     if (hit) return hit;
@@ -445,7 +468,7 @@ export class SearchToolkit {
       const recheck = this.fromCache(key);
       if (recheck) return recheck;
       const ttl = mode === "current" ? this.cacheTtl.news : this.cacheTtl.search;
-      const candidates = autoCandidates(mode, quality, args, keylessRoutes(this.config, "search"));
+      const candidates = autoCandidates(mode, quality, args, keylessRoutes(this.config, "search"), policy.keylessPolicy);
       const hasDomainFilter = includeDomains.length > 0 || excludeDomains.length > 0;
       const phrases = mode === "exact" ? quotedPhrases(query) : [];
       const transform = (output: unknown, provider: string): unknown => {
@@ -456,7 +479,8 @@ export class SearchToolkit {
         tool: "search_auto",
         capability: "search",
         maxProviders: 3,
-        meta: { mode, quality },
+        hedgeAfterMs: policy.searchHedgeMs,
+        meta: { mode, quality, ...(policy.preset !== "balanced" ? { preset: policy.preset } : {}) },
         emptyError: `No automatic provider is available for mode ${mode}`,
         usable: mode === "context" ? hasContextContent : (output) => itemsOf(output)?.length !== 0,
         ...(hasDomainFilter || phrases.length ? { transform } : {}),
@@ -464,7 +488,7 @@ export class SearchToolkit {
       const ctx = this.routingContext();
       let remaining = candidates;
       let history: ChainHistory | undefined;
-      if (args.crossCheck === true && mode !== "context") {
+      if (wantsCrossCheck && mode !== "context") {
         const checked = await crossCheck(ctx, candidates, spec, limit, maxCharsPerItem, query, sharedSignal);
         if (checked) {
           if (checked.output) return checked.summary.status === "complete" ? this.remember(key, checked.output, ttl) : checked.output;
@@ -533,10 +557,14 @@ export class SearchToolkit {
     }, signal);
   }
 
-  private async callFetch(args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+  private async callFetch(args: Record<string, unknown>, callOptions?: CallToolOptions): Promise<unknown> {
+    const signal = callOptions?.signal;
     if (signal?.aborted) throw abortError(signal.reason);
+    const policy = this.effectiveRoutingPolicy(callOptions);
     const urls = parseFetchUrls(args);
-    const quality: AutoQuality = args.quality === "max" ? "max" : "balanced";
+    const quality: AutoQuality = args.quality === "max" || args.quality === "balanced"
+      ? args.quality
+      : policy.defaultFetchQuality;
     const maxChars = typeof args.maxChars === "number" ? args.maxChars : 12_000;
     const offset = typeof args.offset === "number" && args.offset > 0 ? Math.floor(args.offset) : 0;
     const section = typeof args.section === "string" && args.section.trim() ? args.section.trim() : undefined;
@@ -552,12 +580,13 @@ export class SearchToolkit {
       isBatch,
       (requestChars, sharedSignal) => runChain(
         this.routingContext(),
-        fetchCandidates(quality, { url, maxChars: requestChars }, keylessRoutes(this.config, "fetch")),
+        fetchCandidates(quality, { url, maxChars: requestChars }, keylessRoutes(this.config, "fetch"), policy.keylessPolicy),
         {
           tool: "fetch_auto",
           capability: "fetch",
           maxProviders: 3,
-          meta: { mode: "fetch", quality },
+          hedgeAfterMs: policy.fetchHedgeMs,
+          meta: { mode: "fetch", quality, ...(policy.preset !== "balanced" ? { preset: policy.preset } : {}) },
           emptyError: "No automatic fetch provider is available",
           usable: isUsableFetchResult,
           failover: isPageFailure,
@@ -589,9 +618,15 @@ export class SearchToolkit {
   }
 
   /** Provider health is advisory: a busy state file must not fail the call. */
-  private noteOutcome(provider: string, failed: boolean, capability?: AutoCapability, cooldownMs?: number): void {
+  private noteOutcome(
+    provider: string,
+    failed: boolean,
+    capability?: AutoCapability,
+    cooldownMs?: number,
+    latencyMs?: number,
+  ): void {
     try {
-      this.rotation.recordProviderOutcome(provider, failed, capability, cooldownMs);
+      this.rotation.recordProviderOutcome(provider, failed, capability, cooldownMs, latencyMs);
     } catch {
       // ordering falls back to the configured order
     }

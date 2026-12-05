@@ -38,8 +38,7 @@ export const AUTO_TOOL: Tool = {
       quality: {
         type: "string",
         enum: ["balanced", "max"],
-        default: "balanced",
-        description: "balanced uses fast low-cost settings; max selects deeper retrieval (Exa Auto/highlights, Parallel Advanced, DeepSeek needContent, Brave extra snippets, You.com highlights, Tavily Advanced)",
+        description: "Omit to use the server's active routing preset. balanced uses fast low-cost settings; max selects deeper retrieval (Exa Auto/highlights, Parallel Advanced, DeepSeek needContent, Brave extra snippets/8k context, You.com highlights+pro knowledge, Octen premier, Tavily Advanced)",
       },
       freshness: {
         type: "string",
@@ -80,8 +79,7 @@ export const AUTO_TOOL: Tool = {
       },
       crossCheck: {
         type: "boolean",
-        default: false,
-        description: "Run two independent indexes and merge by URL. Ignored for context mode, where results are not itemised.",
+        description: "Run two independent indexes concurrently (auto-refilling from a 3rd if one fails or is empty) and merge by URL. Omit to use the server's active routing preset. Ignored for context mode, where results are not itemised.",
       },
     },
     required: ["query"],
@@ -111,7 +109,7 @@ export const IMAGES_TOOL: Tool = {
 export const FETCH_TOOL: Tool = {
   name: "fetch_auto",
   title: "Read one or more known URLs",
-  description: "Fetch the readable content of one known URL (`url`) or up to 5 URLs concurrently (`urls`) through enabled page readers (starting with zero-cost Direct Markdown and opt-in keyless readers when enabled), falling back when a reader returns nothing usable or hits a challenge wall. Supports `offset` pagination and `section` filtering for large pages. quality=max leads with JavaScript-rendered readers (Firecrawl, TinyFish).",
+  description: "Fetch the readable content of one known URL (`url`) or up to 5 URLs concurrently (`urls`) through enabled page readers (always trying zero-cost Direct Markdown first when enabled), falling back when a reader returns nothing usable or hits a challenge wall. Supports `offset` pagination and `section` filtering for large pages. quality=max leads after Direct Markdown with JavaScript-rendered readers (Firecrawl, TinyFish).",
   inputSchema: {
     type: "object",
     properties: {
@@ -123,7 +121,7 @@ export const FETCH_TOOL: Tool = {
         items: { type: "string", minLength: 1 },
         description: "Batch of up to 5 http(s) URLs to read concurrently (provide either url or urls)",
       },
-      quality: { type: "string", enum: ["balanced", "max"], default: "balanced" },
+      quality: { type: "string", enum: ["balanced", "max"], description: "Omit to use the server's active routing preset; max prioritizes JS-rendered readers after Direct Markdown" },
       maxChars: { type: "integer", minimum: 500, maximum: 100000, default: 12000, description: "Longest content returned; divided across urls in batch mode. Longer pages are truncated with an offset marker" },
       offset: { type: "integer", minimum: 0, default: 0, description: "Character offset to start reading from on long pages" },
       section: { type: "string", description: "Optional heading or keyword filter to extract matching sections before truncating" },

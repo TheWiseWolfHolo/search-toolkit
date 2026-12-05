@@ -97,6 +97,23 @@ export interface ProviderConfig {
 
 export type ToolkitProfile = "full" | "curated" | "lean";
 
+export type RoutingPreset = "economy" | "balanced" | "quality" | "thorough";
+
+export interface RoutingConfig {
+  /** High-level routing posture: economy, balanced (default), quality, or thorough. */
+  preset?: RoutingPreset;
+  /** Default quality for search_auto when the caller omits `quality`. */
+  defaultSearchQuality?: "balanced" | "max";
+  /** Default quality for fetch_auto when the caller omits `quality`. */
+  defaultFetchQuality?: "balanced" | "max";
+  /** Default crossCheck behavior for non-context search_auto when the caller omits `crossCheck`. */
+  autoCrossCheck?: boolean;
+  /** Speculatively launch a distinct-index backup search after this many ms (0 disables). */
+  searchHedgeMs?: number;
+  /** Speculatively launch a backup fetch reader after this many ms (0 disables). */
+  fetchHedgeMs?: number;
+}
+
 export interface ShapingConfig {
   /** Longest exposed tool description; 0 keeps upstream text untouched. */
   maxDescriptionChars?: number;
@@ -126,6 +143,7 @@ export interface ToolkitConfig {
   version: 2;
   statePath: string;
   profile?: ToolkitProfile;
+  routing?: RoutingConfig;
   shaping?: ShapingConfig;
   cache?: CacheConfig;
   providers: Record<string, ProviderConfig>;
@@ -150,6 +168,8 @@ export interface CallOptions {
 
 export interface CallToolOptions {
   profile?: ToolkitProfile;
+  /** Optional per-caller routing preset override (e.g. from an HTTP token policy). */
+  routingPreset?: RoutingPreset;
   allowTool?: (tool: Tool) => boolean;
   /** Whether the caller has owner-level access (e.g. live quota refresh). Defaults to true for local stdio/CLI. */
   isOwner?: boolean;
