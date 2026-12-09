@@ -1,4 +1,5 @@
 import { loadBillingCredential } from "./config.js";
+import { abortError } from "./errors.js";
 import { slotTier } from "./keys.js";
 import { redact, registerKnownSecrets } from "./provenance.js";
 import { KNOWN_ENDPOINT_SUFFIX, readLimitedText } from "./rest/base.js";
@@ -79,13 +80,16 @@ export interface ReadQuotaOptions {
   timeoutMs?: number;
   maxAgeMs?: number;
   force?: boolean;
+  signal?: AbortSignal;
 }
 
-export interface ReadAllQuotasOptions {
+export interface ReadAllQuotasOptions extends ReadQuotaOptions {
   providers?: string[];
-  maxAgeMs?: number;
-  force?: boolean;
-  timeoutMs?: number;
+}
+
+function quotaDeadline(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 interface CachedQuotaEntry {
@@ -295,6 +299,7 @@ async function readAccountQuotas(
 
   const rows: QuotaRow[] = [];
   for (const [account, reference] of Object.entries(config.billingAccounts ?? {})) {
+    if (options.signal?.aborted) throw abortError(options.signal.reason);
     const base = { provider: name, slot: null, account, masked: "<account>" };
     const cacheKey = `${name}:account:${account}`;
     const existing = persistedByAccount.get(account);
@@ -319,9 +324,10 @@ async function readAccountQuotas(
       const response = await fetch(endpoint.url, {
         headers: { Accept: "application/json", ...endpoint.headers(key) },
         redirect: "error",
-        signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+        signal: quotaDeadline(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, options.signal),
       });
       const text = await readLimitedText(response, MAX_QUOTA_RESPONSE_BYTES);
+      if (options.signal?.aborted) throw abortError(options.signal.reason);
       if (!response.ok) throw new Error(`HTTP ${response.status}: ${redact(text).slice(0, 160)}`);
       const data = JSON.parse(text) as unknown;
       const remaining = endpoint.remaining(data);
@@ -340,6 +346,7 @@ async function readAccountQuotas(
       rotation?.saveBillingAccount(name, account, JSON.stringify(row), checkedAt);
       memCache?.set(cacheKey, { checkedAt, row });
     } catch (error) {
+      if (options.signal?.aborted) throw abortError(options.signal.reason);
       row = { ...base, ok: false, checkedAt, error: formatQuotaError(error) };
       // Preserve the last known good balance in SQLite when a live refresh fails transiently.
       if (!existing?.row.ok) {
@@ -400,6 +407,7 @@ export const QUOTA_ENDPOINTS: Record<string, QuotaEndpoint> = {
       return currency && currency !== "USD" ? { remaining: rem, unit: currency } : undefined;
     },
     exhaustOnZero: false,
+    preserveStatusOnPositive: true,
   },
   deepseek: {
     url: "https://api.deepseek.com/user/balance",
@@ -444,6 +452,7 @@ export const QUOTA_ENDPOINTS: Record<string, QuotaEndpoint> = {
     },
     // A $0 credit balance still allows $0 promo tools such as vercel_parallel_fast.
     exhaustOnZero: false,
+    preserveStatusOnPositive: false,
   },
 };
 
@@ -617,6 +626,10 @@ export async function readQuota(
   rotation?: RotationStore,
   optionsOrTimeout: number | ReadQuotaOptions = DEFAULT_TIMEOUT_MS,
 ): Promise<QuotaRow[]> {
+  const options: ReadQuotaOptions = typeof optionsOrTimeout === "number"
+    ? { timeoutMs: optionsOrTimeout, force: true }
+    : optionsOrTimeout;
+  if (options.signal?.aborted) throw abortError(options.signal.reason);
   if (!config.enabled) {
     return [{
       provider: name,
@@ -631,17 +644,13 @@ export async function readQuota(
     if (!Object.keys(config.billingAccounts ?? {}).length) {
       throw new Error(`${name} requires a separate billingAccounts credential`);
     }
-    return readAccountQuotas(name, config, accountEndpoint, rotation,
-      typeof optionsOrTimeout === "number" ? { timeoutMs: optionsOrTimeout } : optionsOrTimeout);
+    return readAccountQuotas(name, config, accountEndpoint, rotation, options);
   }
   const endpoint = quotaEndpointFor(name, config);
   if (!endpoint) {
     throw new Error(`${name} has no known balance endpoint (supported: ${supportedQuotaProviders()})`);
   }
 
-  const options: ReadQuotaOptions = typeof optionsOrTimeout === "number"
-    ? { timeoutMs: optionsOrTimeout, force: true }
-    : optionsOrTimeout;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   // Direct readQuota(name, cfg, store) defaults to live reads unless force:false or maxAgeMs is explicitly supplied.
   const force = options.force ?? (options.maxAgeMs === undefined);
@@ -653,6 +662,7 @@ export async function readQuota(
   const rows: QuotaRow[] = [];
 
   for (const [slot, key] of config.keys.entries()) {
+    if (options.signal?.aborted) throw abortError(options.signal.reason);
     const tier = slotTier(config, slot);
     const label = config.keyMeta?.[slot]?.label;
     if (UNRESOLVED_SECRET_REF.test(key.trim())) {
@@ -698,12 +708,14 @@ export async function readQuota(
     }
 
     try {
+      const readStartedAt = Date.now();
       const response = await fetch(url, {
         headers: { Accept: "application/json", ...endpoint.headers(key, config) },
         redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: quotaDeadline(timeoutMs, options.signal),
       });
       const text = await readLimitedText(response, MAX_QUOTA_RESPONSE_BYTES);
+      if (options.signal?.aborted) throw abortError(options.signal.reason);
       if (!response.ok) {
         const safeError = `HTTP ${response.status}: ${redact(text).slice(0, 160)}`;
         if (response.status === 401 || response.status === 402) {
@@ -742,7 +754,8 @@ export async function readQuota(
 
       rotation?.recordQuota(name, key, remaining, {
         exhaustOnZero: endpoint.exhaustOnZero !== false,
-        preserveStatusOnPositive: endpoint.preserveStatusOnPositive ?? endpoint.exhaustOnZero === false,
+        preserveStatusOnPositive: endpoint.preserveStatusOnPositive ?? false,
+        readStartedAt,
         ...(unit !== undefined ? { unit } : {}),
       });
 
@@ -760,6 +773,7 @@ export async function readQuota(
       memCache?.set(`${name}:${keyFingerprint(key)}`, { checkedAt: Date.now(), row });
       rows.push(row);
     } catch (error) {
+      if (options.signal?.aborted) throw abortError(options.signal.reason);
       rows.push({
         ...base,
         ok: false,
@@ -781,6 +795,7 @@ export async function readAllQuotas(
   rotation: RotationStore,
   options: ReadAllQuotasOptions = {},
 ): Promise<QuotaRow[]> {
+  if (options.signal?.aborted) throw abortError(options.signal.reason);
   const requested = options.providers !== undefined
     ? Array.from(new Set(options.providers))
     : Object.entries(configs)
@@ -792,6 +807,7 @@ export async function readAllQuotas(
     force: options.force === true,
     ...(options.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
   };
 
   const settled = await Promise.all(

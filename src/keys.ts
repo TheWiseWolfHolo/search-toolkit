@@ -1,6 +1,5 @@
 import {
-  abortError, CapabilityGateError, InvalidRequestError, isAbortError, isKeyFaultStatus, isPlanLimit, isQuotaExhausted,
-  isTimeout, PlanLimitError, shouldRetryWithNextKey, statusFromError, TargetPageError,
+  abortError, CapabilityGateError, classifyFailure, InvalidRequestError, PlanLimitError,
 } from "./errors.js";
 import type { RotationStore } from "./rotation.js";
 import type { KeySelection, KeyTier, ProviderConfig } from "./types.js";
@@ -16,6 +15,7 @@ export interface RotationCall {
   allowExhausted?: boolean;
   /** Abort signal from caller cancellation; stops retries immediately without penalizing keys. */
   signal?: AbortSignal;
+  idempotent?: boolean;
 }
 
 /** A slot's tier: its own, else the provider default, else unknown. */
@@ -72,7 +72,7 @@ export async function callWithRotation<T>(
   const maxAttempts = Math.min(Math.max(eligible?.length ?? keys.length, 1), MAX_KEY_ATTEMPTS);
   const tried = new Set<number>();
   let notFree = false;
-  let transientRetried = false;
+  let limitedRetries = 0;
   let lastError: unknown;
   for (let index = 0; index < maxAttempts; index += 1) {
     if (call.signal?.aborted) throw abortError(call.signal.reason);
@@ -93,10 +93,18 @@ export async function callWithRotation<T>(
       return await attempt(selection);
     } catch (error) {
       lastError = error;
-      if (isAbortError(error, call.signal)) throw error;
-      if (error instanceof TargetPageError || error instanceof InvalidRequestError || isTimeout(error)) throw error;
-      if (isPlanLimit(error)) {
-        const planError = new PlanLimitError(error);
+      const failure = classifyFailure(error, call);
+      if (failure.kind === "caller_abort" || error instanceof InvalidRequestError) {
+        try {
+          rotation.releaseProbeLease(selection);
+        } catch {
+          // The lease expires on its own if the state file is unavailable.
+        }
+        throw error;
+      }
+      if (!failure.retryNextKey) throw error;
+      if (failure.kind === "plan_limit") {
+        const planError = error instanceof PlanLimitError ? error : new PlanLimitError(error);
         // Only a key not known to be on the free plan can do better; with none left, let the route move on.
         const candidateLeft = keys.some((_, slot) => !tried.has(slot) && slotTier(config, slot) !== "free"
           && (!eligible || eligible.includes(slot)));
@@ -106,22 +114,17 @@ export async function callWithRotation<T>(
         continue;
       }
       if (index + 1 >= maxAttempts) throw error;
-      const status = statusFromError(error);
-      if (isQuotaExhausted(error)) continue;
-      if (!shouldRetryWithNextKey(status)) throw error;
-      if (!isKeyFaultStatus(status)) {
-        if (transientRetried) throw error;
-        transientRetried = true;
-      }
+      if (failure.maxKeyRetries === 1 && limitedRetries++ >= failure.maxKeyRetries) throw error;
     }
   }
   throw lastError;
 }
 
 /** What `record` needs to know about a failed call beyond its status code. */
-export function failureFlags(error: unknown): { exhausted?: true; planLimit?: true; nonKeyError?: true } {
-  if (error instanceof TargetPageError || error instanceof InvalidRequestError) return { nonKeyError: true };
-  if (isQuotaExhausted(error)) return { exhausted: true };
-  if (isPlanLimit(error)) return { planLimit: true };
+export function failureFlags(error: unknown, context?: Parameters<typeof classifyFailure>[1]): { exhausted?: true; planLimit?: true; nonKeyError?: true } {
+  const { kind } = classifyFailure(error, context);
+  if (kind === "target_page" || kind === "invalid_request" || kind === "policy_block") return { nonKeyError: true };
+  if (kind === "quota_exhausted") return { exhausted: true };
+  if (kind === "plan_limit") return { planLimit: true };
   return {};
 }

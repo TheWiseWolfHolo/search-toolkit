@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { clearKnownSecretsForTest, registerKnownSecrets } from "../src/provenance.js";
 import { accountQuotaStatus, QUOTA_ENDPOINTS, quotaFields, readAllQuotas, readQuota } from "../src/quota.js";
 import { RotationStore } from "../src/rotation.js";
+import { SearchToolkit } from "../src/toolkit.js";
 import type { ProviderConfig } from "../src/types.js";
 
 function restProvider(
@@ -712,6 +713,10 @@ test("Vercel AI Gateway parses token_pass fields and combined lowBalance; You.co
     const vgLow = (await readQuota("vercel_gateway", restProvider("vercel_gateway"), store))[0]!;
     assert.equal(vgLow.ok, true);
     assert.equal(vgLow.lowBalance, true);
+    const vercel = restProvider("vercel_gateway");
+    store.recordQuotaAuthError("vercel_gateway", vercel.keys[0]!, 402, "payment required");
+    await readQuota("vercel_gateway", vercel, store);
+    assert.equal(store.status("vercel_gateway", vercel.keys).keys[0]?.status.status, "healthy");
 
     // You.com preserveStatusOnPositive: key exhausted by per-key spend cap stays exhausted even when account balance > 0.
     const youCfg = restProvider("you", { keys: ["you-key-spend-cap-1234"] });
@@ -727,6 +732,40 @@ test("Vercel AI Gateway parses token_pass fields and combined lowBalance; You.co
   } finally {
     globalThis.fetch = original;
     store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cancelling status quota refresh aborts the billing request and skips remaining keys", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-quota-abort-"));
+  const configPath = join(dir, "providers.json");
+  const keys = ["quota-key-one", "quota-key-two"];
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(dir, "state.db"),
+    providers: { serper: restProvider("serper", { keys }) },
+  }));
+  const toolkit = new SearchToolkit(configPath);
+  const original = globalThis.fetch;
+  const controller = new AbortController();
+  let calls = 0;
+  try {
+    await toolkit.initialize();
+    globalThis.fetch = async (_input, init) => {
+      calls += 1;
+      assert.ok(init?.signal);
+      controller.abort("quota caller cancelled");
+      assert.equal(init.signal.aborted, true);
+      return new Response("payment required", { status: 402 });
+    };
+    await assert.rejects(toolkit.callTool("search_pool_status", { refreshQuota: true }, { signal: controller.signal }), {
+      name: "AbortError", message: "quota caller cancelled",
+    });
+    assert.equal(calls, 1);
+    assert.deepEqual(toolkit.rotation.slotStates("serper", keys), [{ state: "healthy" }, { state: "healthy" }]);
+  } finally {
+    globalThis.fetch = original;
+    await toolkit.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

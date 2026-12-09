@@ -1,10 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
-import { createServer } from "node:http";
-import { createSearchToolkitHttpApp, isLoopbackHost, parseHttpTokenPolicies, parseTrustProxy } from "./http.js";
 import { redact } from "./provenance.js";
 import { parseServerArgs } from "./server-args.js";
-import { SearchToolkit } from "./toolkit.js";
 import { PACKAGE_VERSION } from "./version.js";
 
 function strictEnvInteger(name: string, fallback: number, minimum: number, maximum: number): number {
@@ -59,6 +55,16 @@ Environment:
 try {
   const host = (process.env.SEARCH_TOOLKIT_HTTP_HOST ?? "127.0.0.1").trim() || "127.0.0.1";
   const port = strictEnvInteger("SEARCH_TOOLKIT_HTTP_PORT", 18_473, 1, 65_535);
+  const sessionTtlMs = strictEnvInteger("SEARCH_TOOLKIT_HTTP_SESSION_TTL_MS", 30 * 60_000, 1_000, 24 * 60 * 60_000);
+  const maxTotalSessions = strictEnvInteger("SEARCH_TOOLKIT_HTTP_MAX_SESSIONS", 256, 1, 10_000);
+  const { isLoopbackHost, parseTrustProxy } = await import("./http-settings.js");
+  const trustProxy = parseTrustProxy(process.env.SEARCH_TOOLKIT_HTTP_TRUST_PROXY);
+  const [{ createSearchToolkitHttpApp, parseHttpTokenPolicies }, { SearchToolkit }, { createServer }, { readFileSync }] = await Promise.all([
+    import("./http.js"),
+    import("./toolkit.js"),
+    import("node:http"),
+    import("node:fs"),
+  ]);
   const tokensFile = !process.env.SEARCH_TOOLKIT_HTTP_TOKENS && process.env.SEARCH_TOOLKIT_HTTP_TOKENS_FILE
     ? process.env.SEARCH_TOOLKIT_HTTP_TOKENS_FILE
     : undefined;
@@ -69,9 +75,6 @@ try {
   const allowedHosts = listEnv("SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS", true);
   const allowedOrigins = listEnv("SEARCH_TOOLKIT_HTTP_ALLOWED_ORIGINS");
   const stateless = /^(?:1|true|yes)$/i.test((process.env.SEARCH_TOOLKIT_HTTP_STATELESS ?? "").trim());
-  const trustProxy = parseTrustProxy(process.env.SEARCH_TOOLKIT_HTTP_TRUST_PROXY);
-  const sessionTtlMs = strictEnvInteger("SEARCH_TOOLKIT_HTTP_SESSION_TTL_MS", 30 * 60_000, 1_000, 24 * 60 * 60_000);
-  const maxTotalSessions = strictEnvInteger("SEARCH_TOOLKIT_HTTP_MAX_SESSIONS", 256, 1, 10_000);
   const loopbackOnly = isLoopbackHost(host);
   const adminEnabled = loopbackOnly && allowedHosts.every(isLoopbackHost);
 

@@ -1,4 +1,5 @@
 import type { RestAdapter } from "./base.js";
+import type { REST_ADAPTER_NAMES } from "./adapter-names.js";
 import { BraveAdapter } from "./providers/brave.js";
 import { DeepSeekAdapter } from "./providers/deepseek.js";
 import { DirectMarkdownAdapter } from "./providers/direct-markdown.js";
@@ -20,7 +21,7 @@ export {
   YouAdapter,
 };
 
-const ADAPTERS: Record<string, () => RestAdapter> = {
+const ADAPTERS = {
   querit: () => new QueritAdapter(),
   serper: () => new SerperAdapter(),
   tavily_keyless: () => new TavilyKeylessAdapter(),
@@ -35,12 +36,12 @@ const ADAPTERS: Record<string, () => RestAdapter> = {
   deepseek: () => new DeepSeekAdapter(),
   vercel_gateway: () => new VercelGatewayAdapter(),
   direct_markdown: () => new DirectMarkdownAdapter(),
-};
+} satisfies Record<(typeof REST_ADAPTER_NAMES)[number], () => RestAdapter>;
 
-export const REST_ADAPTER_NAMES = Object.keys(ADAPTERS);
+export { REST_ADAPTER_NAMES } from "./adapter-names.js";
 
 export function adapterFor(name: string): RestAdapter {
-  const factory = ADAPTERS[name];
-  if (!factory) throw new Error(`Unknown REST adapter: ${name}`);
+  if (!Object.hasOwn(ADAPTERS, name)) throw new Error(`Unknown REST adapter: ${name}`);
+  const factory = ADAPTERS[name as keyof typeof ADAPTERS];
   return factory();
 }

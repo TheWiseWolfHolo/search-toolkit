@@ -279,7 +279,7 @@ test("DirectMarkdownAdapter enforces one total deadline across DNS, redirects, a
   );
   await assert.rejects(
     slowDnsAdapter.call("direct_markdown_fetch", { url: "https://slow-dns.example.com/doc" }, "direct", directConfig(), { signal: dnsAbort.signal }),
-    (err: unknown) => err instanceof TargetPageError && /could not resolve public IP/.test(err.message),
+    { name: "AbortError" },
   );
 
   // 2. Signal aborted during redirect prevents the next hop from starting.
@@ -295,7 +295,7 @@ test("DirectMarkdownAdapter enforces one total deadline across DNS, redirects, a
   );
   await assert.rejects(
     redirectAbortAdapter.call("direct_markdown_fetch", { url: "https://first.example.com/doc" }, "direct", directConfig(), { signal: hopAbort.signal }),
-    (err: unknown) => err instanceof TargetPageError,
+    { name: "AbortError" },
   );
   assert.equal(hopTransportCalls, 1);
 
@@ -312,7 +312,7 @@ test("DirectMarkdownAdapter enforces one total deadline across DNS, redirects, a
   );
   await assert.rejects(
     bodyAbortAdapter.call("direct_markdown_fetch", { url: "https://slow-body.example.com/doc" }, "direct", directConfig(), { signal: bodyAbort.signal }),
-    (err: unknown) => err instanceof TargetPageError && /body read failed/.test(err.message),
+    { name: "AbortError" },
   );
 });
 

@@ -7,6 +7,15 @@ export const numberArg = (args: Record<string, unknown>, name: string, fallback:
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 };
 
+export function optionalIntArg(args: Record<string, unknown>, name: string, minimum: number, maximum: number): number | undefined {
+  const value = numberValue(args[name]);
+  return value === undefined ? undefined : Math.min(maximum, Math.max(minimum, Math.round(value)));
+}
+
+export function intArg(args: Record<string, unknown>, name: string, fallback: number, minimum: number, maximum: number): number {
+  return optionalIntArg(args, name, minimum, maximum) ?? fallback;
+}
+
 export const stringArg = (args: Record<string, unknown>, name: string, fallback = "") =>
   typeof args[name] === "string" ? args[name] : fallback;
 

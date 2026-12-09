@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { HttpError, isAbortError } from "../src/errors.js";
+import { abortError, HttpError, InvalidRequestError, isAbortError } from "../src/errors.js";
 import { callWithRotation } from "../src/keys.js";
+import { RestProvider, searchTool } from "../src/rest/base.js";
 import { keyFingerprint, penaltyFor, RotationStore } from "../src/rotation.js";
 import type { ProviderConfig } from "../src/types.js";
 
@@ -204,19 +205,22 @@ test("v1 slot-indexed health is adopted once and re-keyed by fingerprint", () =>
   }
 });
 
-test("strikes decay back to zero after 24 hours without errors", (t) => {
+test("strikes decay after 24 hours without a penalty regardless of later diagnostics", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-10-02T00:00:00Z") });
   withStore((store) => {
     const keys = ["decay-key-123456"];
-    // First 401 strike benches for 60m and sets last_error_at.
+    // First 401 strike benches for 60m and sets last_penalty_at.
     store.record(store.select("brave", keys, true), {
       ok: false, latencyMs: 5, httpStatus: 401, error: "HTTP 401: bad key",
     });
     assert.equal(store.status("brave", keys).keys[0]?.status.recovers_in, "60m");
     assert.equal(store.status("brave", keys).keys[0]?.status.strikes, 1);
 
-    // Advance beyond the 24h strike decay window without any intervening success.
-    t.mock.timers.tick(25 * 3_600_000);
+    t.mock.timers.tick(23 * 3_600_000);
+    store.record(store.select("brave", keys), {
+      ok: false, latencyMs: 5, httpStatus: 403, nonKeyError: true, error: "HTTP 403: safety policy",
+    });
+    t.mock.timers.tick(2 * 3_600_000);
     const recovered = store.select("brave", keys);
     store.record(recovered, {
       ok: false, latencyMs: 5, httpStatus: 401, error: "HTTP 401: bad key again",
@@ -225,6 +229,9 @@ test("strikes decay back to zero after 24 hours without errors", (t) => {
     const status = store.status("brave", keys).keys[0]?.status;
     assert.equal(status?.recovers_in, "60m");
     assert.equal(status?.strikes, 1);
+    t.mock.timers.tick(25 * 3_600_000);
+    store.recordQuotaAuthError("brave", keys[0]!, 401, "unauthorized");
+    assert.equal(store.status("brave", keys).keys[0]?.status.strikes, 1);
   });
 });
 
@@ -258,6 +265,13 @@ test("half-open recovery leases a single canary probe under drain and sticky str
     assert.equal(store.select("serper", keys, { strategy: "sticky" }).slot, 1);
     t.mock.timers.tick(31_000);
     assert.deepEqual(store.slotSummary("serper", keys).healthy, [0, 1]);
+
+    // A benched backup cannot take traffic, so a recovering primary must stay selectable.
+    store.record(store.select("serper", keys, { pin: 1 }), { ok: false, latencyMs: 5, httpStatus: 401 });
+    const sole = store.select("serper", keys, { strategy: "drain" });
+    assert.equal(sole.slot, 0);
+    assert.equal(sole.probeUntil, undefined);
+    assert.equal(store.select("serper", keys, { strategy: "drain" }).slot, 0);
   });
 });
 
@@ -362,27 +376,34 @@ test("provider_health cooldown_until clamps 5s..6h, isolates by capability, clea
   });
 });
 
-test("callWithRotation stops immediately on signal abort without rotating to next key", async () => {
+test("callWithRotation stops immediately on signal abort and releases its canary lease", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-10-02T00:00:00Z") });
   const dir = mkdtempSync(resolve(tmpdir(), "search-toolkit-rot-abort-"));
   const store = new RotationStore(resolve(dir, "state.db"));
   const cfg: ProviderConfig = {
     enabled: true,
     auto: ["search"],
     keys: ["k1-123456", "k2-123456"],
+    strategy: "drain",
     integration: { kind: "rest", adapter: "brave" },
   };
   try {
+    store.record(store.select("brave", cfg.keys, { pin: 0 }), { ok: false, latencyMs: 5, httpStatus: 429 });
+    t.mock.timers.tick(61_000);
     const controller = new AbortController();
     let attempts = 0;
     await assert.rejects(
-      callWithRotation(store, "brave", cfg, { tools: ["brave_web_search"], signal: controller.signal }, async () => {
+      callWithRotation(store, "brave", cfg, { tools: ["brave_web_search"], signal: controller.signal }, async (selection) => {
         attempts += 1;
+        assert.equal(selection.slot, 0);
+        assert.ok(selection.probeUntil);
         controller.abort("caller cancelled");
         throw new HttpError("HTTP 429: rate limit", 429);
       }),
       (err: unknown) => isAbortError(err, controller.signal),
     );
     assert.equal(attempts, 1, "aborted signal must not rotate to second key");
+    assert.equal(store.select("brave", cfg.keys, { strategy: "drain" }).slot, 0);
 
     // Pre-aborted signal never invokes attempt.
     let preCalled = false;
@@ -398,5 +419,66 @@ test("callWithRotation stops immediately on signal abort without rotating to nex
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("invalid requests and partial REST aborts release the recovering key's canary lease", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-10-02T00:00:00Z") });
+  const dir = mkdtempSync(resolve(tmpdir(), "search-toolkit-rot-validation-"));
+  const store = new RotationStore(resolve(dir, "state.db"));
+  const cfg: ProviderConfig = {
+    enabled: true,
+    auto: ["search"],
+    keys: ["recovering-key", "backup-key"],
+    strategy: "drain",
+    integration: { kind: "rest", adapter: "brave" },
+  };
+  try {
+    const recovering = store.select("brave", cfg.keys, { pin: 0 });
+    store.record(recovering, { ok: false, latencyMs: 5, httpStatus: 429 });
+    t.mock.timers.tick(61_000);
+    const probe = store.database().prepare("SELECT probe_until FROM key_state WHERE provider = ? AND fp = ?");
+    const probeUntil = () => probe.get(recovering.provider, recovering.fingerprint)?.probe_until;
+    const invalidRequest = new InvalidRequestError("missing query");
+    const [binding] = new RestProvider("brave", cfg, store, {
+      tools: () => [searchTool("brave_web_search", "Brave", "Search the web")],
+      call: async (_tool, args, key, _config, context) => {
+        assert.equal(key, recovering.key);
+        assert.ok(probeUntil(), "the recovering slot must have an active canary lease during the call");
+        if (!args.query) throw invalidRequest;
+        context?.recordFailure?.(abortError("one page was cancelled"));
+        return { items: [] };
+      },
+    }).bindings();
+
+    assert.ok(binding);
+    await assert.rejects(binding.call({}), invalidRequest);
+    assert.equal(probeUntil(), null, "local validation must release the lease immediately");
+    await binding.call({ query: "partial results" });
+    assert.equal(probeUntil(), null, "a returned partial result with an abort must release the lease immediately");
+    assert.equal(store.status("brave", cfg.keys).keys[0]?.status.requests, 1);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an older positive quota read does not restore a newly exhausted key", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-10-02T00:00:00Z") });
+  withStore((store) => {
+    const keys = ["stale-quota-key"];
+    const readStartedAt = Date.now();
+    t.mock.timers.tick(10);
+    store.record(store.select("vercel_gateway", keys), {
+      ok: false, latencyMs: 1, httpStatus: 402, error: "HTTP 402: insufficient balance",
+    });
+    store.recordQuota("vercel_gateway", keys[0]!, 10, { readStartedAt });
+    const stale = store.status("vercel_gateway", keys).keys[0]?.status;
+    assert.equal(stale?.status, "exhausted");
+    assert.equal(stale?.quota_checked_at, readStartedAt);
+    assert.equal(stale?.quota_stale, true);
+    store.recordQuota("vercel_gateway", keys[0]!, 10, { readStartedAt: Date.now() });
+    assert.equal(store.status("vercel_gateway", keys).keys[0]?.status.status, "healthy");
+    assert.equal(store.status("vercel_gateway", keys).keys[0]?.status.quota_stale, undefined);
+  });
 });
 

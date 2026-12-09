@@ -2,8 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { REST_ADAPTER_NAMES } from "./rest/adapters.js";
-import { isKeylessRestAdapter } from "./rest/base.js";
+import { isKeylessRestAdapter, REST_ADAPTER_NAMES } from "./rest/adapter-names.js";
 import type {
   AutoCapability, KeyMeta, KeyStrategy, KeyTier, ProviderConfig, RoutingConfig, RoutingPreset, ToolkitConfig,
 } from "./types.js";
@@ -19,7 +18,7 @@ const FETCH_CAPABLE = new Set([
 const STRATEGIES: readonly KeyStrategy[] = ["round_robin", "sticky", "drain"];
 const TIERS: readonly KeyTier[] = ["free", "paid"];
 const KEY_FIELDS = new Set(["key", "tier", "label", "allowTools", "denyTools"]);
-const KNOWN_REST_ADAPTERS = new Set(REST_ADAPTER_NAMES);
+const KNOWN_REST_ADAPTERS = new Set<string>(REST_ADAPTER_NAMES);
 const KNOWN_AUTH_KINDS = new Set(["header", "bearer", "query", "none"]);
 const TOP_LEVEL_FIELDS = new Set(["version", "statePath", "profile", "routing", "shaping", "cache", "providers"]);
 const ROUTING_FIELDS = new Set([
@@ -110,8 +109,8 @@ export function resolveRoutingPolicy(
 }
 const TOOL_POLICY_FIELDS = new Set(["allow", "deny", "descriptions"]);
 // Provider options that some adapter actually reads. Everything else is dead weight.
-const CONSUMED_OPTIONS: Record<string, readonly string[]> = {
-  grok: ["model", "multiAgentModel", "reasoningEffort", "systemPrompt", "customUrl"],
+export const CONSUMED_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+  grok: ["model", "multiAgentModel", "reasoningEffort", "systemPrompt", "customUrl", "store"],
   deepseek: ["localization"],
   vercel_gateway: ["model", "reasoning", "enableParallelFast", "localization", "fallbackModels", "authMethod"],
   direct_markdown: ["timeoutMs", "allowedPorts"],
@@ -154,10 +153,6 @@ export function readConfigFile(path = defaultConfigPath()): unknown {
     throw new Error(`Search Toolkit config not found: ${path}. Import or copy ${exampleConfigPath()}.`);
   }
   return JSON.parse(readFileSync(path, "utf8")) as unknown;
-}
-
-export function loadConfig(path = defaultConfigPath()): ToolkitConfig {
-  return loadConfigWithNotes(path).config;
 }
 
 export function loadConfigWithNotes(path = defaultConfigPath()): LoadedConfig {
@@ -502,6 +497,18 @@ function validateStringRecord(value: unknown, label: string, rejectNewlines = fa
   }
 }
 
+function validateTimeoutMs(value: number | undefined, field: string, maximum = 300_000): void {
+  if (value !== undefined && (!Number.isInteger(value) || value < 1_000 || value > maximum)) {
+    throw new Error(`${field} must be an integer from 1000 to ${maximum}`);
+  }
+}
+
+function validateIdleTimeoutMs(value: number | undefined, field: string): void {
+  if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 86_400_000)) {
+    throw new Error(`${field} must be an integer from 0 to 86400000`);
+  }
+}
+
 function validateIntegration(name: string, integration: ProviderConfig["integration"]): void {
   if (!integration || typeof integration !== "object" || Array.isArray(integration)) {
     throw new Error(`${name}.integration must be an object`);
@@ -513,9 +520,7 @@ function validateIntegration(name: string, integration: ProviderConfig["integrat
     if (integration.baseUrl !== undefined) {
       validateHttpUrl(integration.baseUrl, `${name}.integration.baseUrl`);
     }
-    if (integration.timeoutMs !== undefined && (!Number.isInteger(integration.timeoutMs) || integration.timeoutMs < 1_000 || integration.timeoutMs > 300_000)) {
-      throw new Error(`${name}.integration.timeoutMs must be an integer from 1000 to 300000`);
-    }
+    validateTimeoutMs(integration.timeoutMs, `${name}.integration.timeoutMs`);
     return;
   }
   if (integration.kind === "remote_mcp") {
@@ -533,12 +538,8 @@ function validateIntegration(name: string, integration: ProviderConfig["integrat
     if (integration.headers !== undefined) {
       validateStringRecord(integration.headers, `${name}.integration.headers`, true);
     }
-    if (integration.timeoutMs !== undefined && (!Number.isInteger(integration.timeoutMs) || integration.timeoutMs < 1_000 || integration.timeoutMs > 300_000)) {
-      throw new Error(`${name}.integration.timeoutMs must be an integer from 1000 to 300000`);
-    }
-    if (integration.idleTimeoutMs !== undefined && (!Number.isInteger(integration.idleTimeoutMs) || integration.idleTimeoutMs < 0 || integration.idleTimeoutMs > 86_400_000)) {
-      throw new Error(`${name}.integration.idleTimeoutMs must be an integer from 0 to 86400000`);
-    }
+    validateTimeoutMs(integration.timeoutMs, `${name}.integration.timeoutMs`);
+    validateIdleTimeoutMs(integration.idleTimeoutMs, `${name}.integration.idleTimeoutMs`);
     return;
   }
   if (integration.kind === "stdio_mcp") {
@@ -554,12 +555,8 @@ function validateIntegration(name: string, integration: ProviderConfig["integrat
     if (integration.env !== undefined) {
       validateStringRecord(integration.env, `${name}.integration.env`);
     }
-    if (integration.timeoutMs !== undefined && (!Number.isInteger(integration.timeoutMs) || integration.timeoutMs < 1_000 || integration.timeoutMs > 300_000)) {
-      throw new Error(`${name}.integration.timeoutMs must be an integer from 1000 to 300000`);
-    }
-    if (integration.idleTimeoutMs !== undefined && (!Number.isInteger(integration.idleTimeoutMs) || integration.idleTimeoutMs < 0 || integration.idleTimeoutMs > 86_400_000)) {
-      throw new Error(`${name}.integration.idleTimeoutMs must be an integer from 0 to 86400000`);
-    }
+    validateTimeoutMs(integration.timeoutMs, `${name}.integration.timeoutMs`);
+    validateIdleTimeoutMs(integration.idleTimeoutMs, `${name}.integration.idleTimeoutMs`);
     return;
   }
   throw new Error(`${name}.integration.kind must be "remote_mcp", "stdio_mcp", or "rest"`);
@@ -595,10 +592,7 @@ function validateProvider(name: string, provider: ProviderConfig): void {
     throw new Error(`${name}.keyMeta must match keys`);
   }
   if (provider.integration.kind === "rest" && provider.integration.adapter === "direct_markdown") {
-    const timeoutMs = provider.options?.timeoutMs;
-    if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || (timeoutMs as number) < 1_000 || (timeoutMs as number) > 15_000)) {
-      throw new Error(`${name}.options.timeoutMs must be an integer from 1000 to 15000`);
-    }
+    validateTimeoutMs(provider.options?.timeoutMs as number | undefined, `${name}.options.timeoutMs`, 15_000);
     const allowedPorts = provider.options?.allowedPorts;
     if (allowedPorts !== undefined) {
       if (!Array.isArray(allowedPorts) || allowedPorts.some((port) => !Number.isInteger(port) || (port as number) < 1 || (port as number) > 65_535)) {

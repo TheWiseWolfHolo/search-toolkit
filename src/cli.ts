@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 import { copyFileSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { defaultConfigPath, migrateConfig, normalizeConfig, readConfigFile, sanitizedConfig } from "./config.js";
-import { redact } from "./provenance.js";
-import { readAllQuotas, type QuotaRow } from "./quota.js";
-import { SearchToolkit } from "./toolkit.js";
+import { defaultConfigPath, loadConfigWithNotes, migrateConfig, normalizeConfig, readConfigFile, sanitizedConfig } from "./config.js";
+import { redact, registerKnownSecrets } from "./provenance.js";
+import type { QuotaRow } from "./quota.js";
 import type { ToolkitProfile } from "./types.js";
 import { PACKAGE_VERSION } from "./version.js";
 
@@ -65,6 +64,10 @@ const COMMAND_SPECS: Record<string, CommandFlagSpec> = {
 try {
   const rawArgv = process.argv.slice(2);
   const { command, explicitCommand, positional, flags } = parseCliArgv(rawArgv);
+  const profile = flags.string("profile");
+  if (profile !== undefined && profile !== "full" && profile !== "curated" && profile !== "lean") {
+    throw new Error(`--profile must be "full", "curated", or "lean", got "${profile}"`);
+  }
   if (flags.has("help")) {
     const topic = explicitCommand ? command : positional[0];
     console.log(topic && topic !== "help" && COMMAND_SPECS[topic] ? commandHelp(topic) : helpText());
@@ -78,35 +81,25 @@ try {
   } else if (command === "migrate-config") {
     migrate(flags);
   } else {
-    await run(command, positional, flags);
+    await run(command, positional, flags, profile);
   }
 } catch (error) {
   console.error(redact(error instanceof Error ? error.message : String(error)));
   process.exitCode = 1;
 }
 
-async function run(name: string, args: string[], options: Flags): Promise<void> {
-  if (!Object.hasOwn(COMMAND_SPECS, name)) {
-    console.error(`Unknown command: ${name}\n\n${helpText()}`);
-    process.exitCode = 1;
-    return;
+async function runStateCommand(name: "reset" | "quota" | "cache-clear", args: string[], options: Flags): Promise<void> {
+  const { config: toolkitConfig } = loadConfigWithNotes(options.string("config"));
+  for (const provider of Object.values(toolkitConfig.providers)) {
+    if (provider.enabled) registerKnownSecrets(provider.keys);
   }
-  const profile = options.string("profile");
-  if (profile !== undefined && profile !== "full" && profile !== "curated" && profile !== "lean") {
-    throw new Error(`--profile must be "full", "curated", or "lean", got "${profile}"`);
-  }
-  const toolkit = new SearchToolkit(options.string("config"), {
-    ...(profile ? { profile: profile as ToolkitProfile } : {}),
-    ...(options.has("no-cache") ? { cache: false } : {}),
-  });
+  const { RotationStore } = await import("./rotation.js");
+  const rotation = new RotationStore(toolkitConfig.statePath);
   try {
-    if (name === "config") {
-      console.log(JSON.stringify(sanitizedConfig(toolkit.config), null, 2));
-      return;
-    }
+    rotation.adoptLegacyState(Object.fromEntries(Object.entries(toolkitConfig.providers).map(([provider, config]) => [provider, config.keys])));
     if (name === "reset") {
       const provider = args.shift();
-      const config = provider ? toolkit.config.providers[provider] : undefined;
+      const config = provider ? toolkitConfig.providers[provider] : undefined;
       if (!provider || !config) throw new Error(`Usage: ${COMMAND_SPECS.reset!.usage}`);
       let slot: number | undefined;
       if (args.length) {
@@ -118,7 +111,7 @@ async function run(name: string, args: string[], options: Flags): Promise<void> 
             : `${provider} has no configured keys`);
         }
       }
-      const cleared = toolkit.rotation.reset(provider, config.keys, slot);
+      const cleared = rotation.reset(provider, config.keys, slot);
       if (options.has("json")) {
         console.log(JSON.stringify({ ok: true, provider, ...(slot !== undefined ? { slot } : {}), cleared }, null, 2));
       } else {
@@ -127,8 +120,9 @@ async function run(name: string, args: string[], options: Flags): Promise<void> 
       return;
     }
     if (name === "quota") {
+      const { readAllQuotas } = await import("./quota.js");
       const wanted = args.shift();
-      const rows = await readAllQuotas(toolkit.config.providers, toolkit.rotation, {
+      const rows = await readAllQuotas(toolkitConfig.providers, rotation, {
         ...(wanted ? { providers: [wanted] } : {}),
         ...(options.has("force") ? { force: true } : {}),
       });
@@ -148,7 +142,16 @@ async function run(name: string, args: string[], options: Flags): Promise<void> 
       return;
     }
     if (name === "cache-clear") {
-      const cleared = toolkit.cache?.clear() ?? 0;
+      let cleared = 0;
+      if (!options.has("no-cache") && process.env.SEARCH_TOOLKIT_CACHE !== "off" && toolkitConfig.cache?.enabled !== false) {
+        const { ResultCache } = await import("./cache.js");
+        const cache = new ResultCache(rotation.database());
+        try {
+          cleared = cache.clear();
+        } finally {
+          cache.close();
+        }
+      }
       if (options.has("json")) {
         console.log(JSON.stringify({ ok: true, cleared }, null, 2));
       } else {
@@ -156,6 +159,30 @@ async function run(name: string, args: string[], options: Flags): Promise<void> 
       }
       return;
     }
+  } finally {
+    rotation.close();
+  }
+}
+
+async function run(name: string, args: string[], options: Flags, profile?: ToolkitProfile): Promise<void> {
+  if (!Object.hasOwn(COMMAND_SPECS, name)) {
+    console.error(`Unknown command: ${name}\n\n${helpText()}`);
+    process.exitCode = 1;
+    return;
+  }
+  if (name === "config") {
+    console.log(JSON.stringify(sanitizedConfig(loadConfigWithNotes(options.string("config")).config), null, 2));
+    return;
+  }
+  if (name === "reset" || name === "quota" || name === "cache-clear") {
+    return runStateCommand(name, args, options);
+  }
+  const { SearchToolkit } = await import("./toolkit.js");
+  const toolkit = new SearchToolkit(options.string("config"), {
+    ...(profile ? { profile } : {}),
+    ...(options.has("no-cache") ? { cache: false } : {}),
+  });
+  try {
     await toolkit.initialize();
     if (name === "tools") {
       const describe = options.string("describe");

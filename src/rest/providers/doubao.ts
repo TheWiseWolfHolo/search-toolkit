@@ -3,14 +3,15 @@ import { HttpError } from "../../errors.js";
 import { redact } from "../../provenance.js";
 import type { ProviderConfig } from "../../types.js";
 import {
-  baseUrlOf, cleanHosts, requestJson, searchTool, timeoutOf,
+  baseUrlOf, cleanHosts, postJson, searchTool, timeoutOf,
   type RestAdapter, type RestAdapterContext,
 } from "../base.js";
 import {
-  arrayArg, DEFAULT_ITEM_TEXT_CHARS, formatEpochDate, normalizeItem, numberArg, objectRecord, objectValue, stringArg,
+  arrayArg, DEFAULT_ITEM_TEXT_CHARS, formatEpochDate, intArg, normalizeItem, objectRecord, objectValue, optionalIntArg, stringArg,
 } from "../normalize.js";
 
 const NEED_CONTENT_MAX_CHARS = 32_000;
+const MAX_RESULTS = 50;
 const INDUSTRIES = new Set(["finance", "game", "health", "gov"]);
 
 const DOUBAO_CODE_STATUS: Record<number, number> = {
@@ -35,6 +36,7 @@ export class DoubaoAdapter implements RestAdapter {
       "Doubao Web Search (manual only)",
       "Search the Chinese web through Doubao Search Custom Edition (Volcengine). Manual-only to preserve the monthly free quota (500 calls/month).",
       {
+        limit: { type: "integer", minimum: 1, maximum: MAX_RESULTS, default: 6 },
         timeRange: { type: "string", description: "Time window: OneDay, OneWeek, OneMonth, OneYear, or YYYY-MM-DD..YYYY-MM-DD" },
         sites: { type: "array", maxItems: 20, items: { type: "string" }, description: "Restrict to up to 20 hostnames" },
         blockHosts: { type: "array", maxItems: 5, items: { type: "string" }, description: "Exclude up to 5 hostnames" },
@@ -67,7 +69,7 @@ export class DoubaoAdapter implements RestAdapter {
     if (args.authInfoLevel === 0 || args.authInfoLevel === 1) filter.AuthInfoLevel = args.authInfoLevel;
     if (args.icpHostOnly === true) filter.IcpHostOnly = true;
 
-    const limit = Math.min(50, Math.max(1, Math.round(numberArg(args, "limit", 6))));
+    const limit = intArg(args, "limit", 6, 1, MAX_RESULTS);
     const body: Record<string, unknown> = {
       Query: stringArg(args, "query"),
       SearchType: "web",
@@ -82,20 +84,15 @@ export class DoubaoAdapter implements RestAdapter {
     if (INDUSTRIES.has(industry)) body.Industry = industry;
     if (args.queryRewrite === true) body.QueryControl = { QueryRewrite: true };
     const enableWaiting = args.enableWaiting === true;
-    const maxWaitTime = typeof args.maxWaitTime === "number" && Number.isFinite(args.maxWaitTime)
-      ? Math.min(10_000, Math.max(100, Math.round(args.maxWaitTime)))
-      : undefined;
+    const maxWaitTime = optionalIntArg(args, "maxWaitTime", 100, 10_000);
     if (enableWaiting) body.EnableWaiting = true;
     if (maxWaitTime !== undefined) body.MaxWaitTime = maxWaitTime;
 
     const defaultTimeoutMs = enableWaiting ? 15_000 + (maxWaitTime ?? 5_000) : 15_000;
-    const data = await requestJson(baseUrlOf(config, "https://open.feedcoopapi.com/search_api/web_search"), {
-      method: "POST",
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json; charset=utf-8" },
-      body: JSON.stringify(body),
-    }, {
+    const data = await postJson(baseUrlOf(config, "https://open.feedcoopapi.com/search_api/web_search"),
+      { Authorization: `Bearer ${key}`, "Content-Type": "application/json; charset=utf-8" }, body, {
       timeoutMs: timeoutOf(config, defaultTimeoutMs),
-      ...(context?.signal ? { signal: context.signal } : {}),
+      signal: context?.signal,
     });
     const metaError = objectRecord(objectRecord(data.ResponseMetadata).Error);
     if (metaError.Code || metaError.CodeN || metaError.Message) {

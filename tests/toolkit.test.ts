@@ -549,6 +549,11 @@ test("vercel_deepseek_search 402 on a 1-key pool still allows $0 vercel_parallel
     };
     assert.equal(directPromo.structuredContent.tool, "vercel_parallel_fast");
     assert.equal(toolkit.rotation.status("vercel", keys).keys[0]?.status.status, "exhausted");
+    const probe = await toolkit.callTool("search_rotation_probe", {
+      provider: "vercel", tool: "vercel_parallel_fast", query: "promo probe",
+    }) as { structuredContent: { attempts: Array<{ ok: boolean }> } };
+    assert.equal(probe.structuredContent.attempts[0]?.ok, true);
+    assert.equal(toolkit.rotation.status("vercel", keys).keys[0]?.status.status, "exhausted");
 
     // 3. 429 cooldown and 401 disabled still block BOTH paid and $0 promo tools.
     toolkit.rotation.reset("vercel", keys);

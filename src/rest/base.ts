@@ -8,6 +8,11 @@ import { cleanError, redact, routeBlock } from "../provenance.js";
 import { renderPayload } from "../render.js";
 import type { RotationStore } from "../rotation.js";
 import type { CallOptions, KeySelection, MonthlyRequestQuota, ProviderConfig, SearchItem, ToolBinding } from "../types.js";
+import { cleanDomains } from "../url-utils.js";
+import { isKeylessRestAdapter } from "./adapter-names.js";
+
+export { isKeylessRestAdapter } from "./adapter-names.js";
+export { cleanDomains } from "../url-utils.js";
 
 export const READ_ONLY_OPEN = {
   readOnlyHint: true,
@@ -20,10 +25,6 @@ export const KNOWN_ENDPOINT_SUFFIX = /\/(?:(?:res\/)?v\d+\/(?:web\/search|news\/
 
 export const DEFAULT_MAX_JSON_BYTES = 10 * 1024 * 1024;
 export const MAX_FETCH_URL_LENGTH = 8_192;
-
-export function isKeylessRestAdapter(adapter: string): boolean {
-  return adapter === "direct_markdown" || adapter === "tavily_keyless";
-}
 
 export interface RestAdapterContext {
   signal?: AbortSignal;
@@ -134,20 +135,27 @@ export class RestProvider {
     }
     try {
       const rawPayload = await this.adapter.call(tool, args, selection.key, this.config, context);
+      if (signal?.aborted) throw abortError(signal.reason);
       const payload = rawPayload && typeof rawPayload === "object" && Array.isArray((rawPayload as { items?: unknown }).items)
         ? { ...(rawPayload as Record<string, unknown>), items: dedupeItems((rawPayload as { items: SearchItem[] }).items) }
         : rawPayload;
       const latencyMs = Math.round(performance.now() - started);
       if (trackRotation) {
-        if (partialFatalError !== undefined) {
-          this.recordError(selection, partialFatalError, latencyMs);
-        } else {
+        if (partialFatalError === undefined) {
           this.safeRecord(selection, {
             ok: true,
             latencyMs,
             httpStatus: 200,
             ...(preserveExhausted ? { preserveExhausted: true } : {}),
           });
+        } else if (isAbortError(partialFatalError, signal)) {
+          try {
+            this.rotation.releaseProbeLease(selection);
+          } catch {
+            // The lease expires on its own if the state file is unavailable.
+          }
+        } else {
+          this.recordError(selection, partialFatalError, latencyMs);
         }
       }
       const route = { provider: this.name, tool, upstreamTool: tool };
@@ -269,30 +277,6 @@ export function collectValidatedUrls(args: Record<string, unknown>, toolName: st
     }
   }
   return valid;
-}
-
-/** Strip scheme, query, fragment, and trailing slashes from domain/path rules; lowercase host only, preserving path case. */
-export function cleanDomains(values: readonly string[]): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of values) {
-    const stripped = raw
-      .trim()
-      .replace(/^https?:\/\//i, "")
-      .replace(/[?#].*$/, "")
-      .replace(/\/+$/, "")
-      .replace(/\s+/g, "");
-    if (!stripped) continue;
-    const slash = stripped.indexOf("/");
-    const cleaned = slash >= 0
-      ? `${stripped.slice(0, slash).toLowerCase()}${stripped.slice(slash)}`
-      : stripped.toLowerCase();
-    if (cleaned && !seen.has(cleaned)) {
-      seen.add(cleaned);
-      out.push(cleaned);
-    }
-  }
-  return out;
 }
 
 /** Strip scheme, path, query, fragment, and trailing slashes to bare hostnames. */
@@ -467,10 +451,22 @@ export function rateLimitWindows(value: string | null): Array<number | undefined
 
 export interface RequestJsonOptions {
   timeoutMs?: number;
-  signal?: AbortSignal;
+  signal?: AbortSignal | undefined;
   maxBytes?: number;
   onHeaders?: (headers: Headers) => void;
   allowArray?: boolean;
+}
+
+export function postJson(url: string, headers: Record<string, string>, body: unknown, options: RequestJsonOptions): Promise<Record<string, unknown>> {
+  return requestJson(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  }, options);
+}
+
+export function getJson(url: string, headers: Record<string, string>, options: RequestJsonOptions): Promise<Record<string, unknown>> {
+  return requestJson(url, { headers }, options);
 }
 
 export async function requestJson(

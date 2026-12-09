@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   boundedInteger, createSearchToolkitHttpApp, isLoopbackHost, parseHttpTokenPolicies, parseTrustProxy,
 } from "../src/http.js";
@@ -252,6 +254,14 @@ test("HTTP numeric settings, loopback helper, and token policy parsing validate 
     () => parseHttpTokenPolicies(JSON.stringify([{ hash: "a".repeat(64), allowedToolArguments: { "grok_*": { depth: "fast" } } }])),
     /must map tool patterns to argument allowlists/,
   );
+  for (const pattern of ["grok_*_search", "*search", "grok_**"]) {
+    assert.throws(() => parseHttpTokenPolicies(JSON.stringify([
+      { hash: "a".repeat(64), allowedToolArguments: { [pattern]: { depth: ["fast"] } } },
+    ])), /allowedToolArguments/);
+  }
+  assert.throws(() => parseHttpTokenPolicies(JSON.stringify([
+    { hash: "a".repeat(64) }, { hash: "A".repeat(64) },
+  ])), /Duplicate HTTP token hash/);
 });
 
 test("HTTP token policies enforce allowedArgumentValues, tool-scoped allowedToolArguments, and search_rotation_probe ACLs", async () => {
@@ -270,13 +280,21 @@ test("HTTP token policies enforce allowedArgumentValues, tool-scoped allowedTool
   const probeRestrictedToken = "probe-restricted-token";
   const toolkit = new SearchToolkit(configPath, { profile: "curated" });
   await toolkit.initialize();
+  const duplicateHash = sha256(friendToken);
+  assert.throws(() => createSearchToolkitHttpApp(toolkit, {
+    tokens: [{ hash: duplicateHash }, { hash: duplicateHash.toUpperCase() }],
+  }), /Duplicate HTTP token hash/);
+  assert.throws(() => createSearchToolkitHttpApp(toolkit, {
+    tokens: [{ hash: duplicateHash, allowedToolArguments: { "grok_*_search": { depth: ["fast"] } } }],
+  }), /single trailing \*/);
   const runtime = createSearchToolkitHttpApp(toolkit, {
     tokens: parseHttpTokenPolicies(JSON.stringify([
       {
         hash: sha256(friendToken),
         role: "client",
+        routingPreset: "thorough",
         allowedArgumentValues: { quality: ["balanced"] },
-        allowedToolArguments: { "grok_*": { depth: ["fast", "deep"] } },
+        allowedToolArguments: { "grok_*": { depth: ["fast", "deep"] }, "search_auto": { crossCheck: ["false"] } },
       },
       {
         hash: sha256(probeRestrictedToken),
@@ -315,6 +333,14 @@ test("HTTP token policies enforce allowedArgumentValues, tool-scoped allowedTool
     assert.match(String((deniedQuality.content as Array<{ text?: string }>)[0]?.text), /quality=max is not allowed for this token \(allowed: balanced\)/);
     assert.equal(providerCalls, 0);
 
+    const omittedQuality = await friend.callTool({ name: "fetch_auto", arguments: { url: "https://example.com" } });
+    assert.equal(omittedQuality.isError, true);
+    assert.match(String((omittedQuality.content as Array<{ text?: string }>)[0]?.text), /quality=max is not allowed/);
+    const omittedCrossCheck = await friend.callTool({ name: "search_auto", arguments: { query: "example", quality: "balanced" } });
+    assert.equal(omittedCrossCheck.isError, true);
+    assert.match(String((omittedCrossCheck.content as Array<{ text?: string }>)[0]?.text), /crossCheck=true is not allowed/);
+    assert.equal(providerCalls, 0);
+
     // Tool-scoped allowedToolArguments blocks grok_* depth=max directly AND via provider_call.
     const deniedGrokDirect = await friend.callTool({ name: "grok_x_search", arguments: { query: "x", depth: "max" } });
     assert.equal(deniedGrokDirect.isError, true);
@@ -334,7 +360,7 @@ test("HTTP token policies enforce allowedArgumentValues, tool-scoped allowedTool
     assert.equal(providerCalls, 1);
 
     // Non-matching tool (search_auto) is unaffected by grok_* rule.
-    const okSearch = await friend.callTool({ name: "search_auto", arguments: { query: "example", quality: "balanced" } });
+    const okSearch = await friend.callTool({ name: "search_auto", arguments: { query: "example", quality: "balanced", crossCheck: false } });
     assert.equal(okSearch.isError, undefined);
     assert.equal(providerCalls, 2);
 
@@ -392,10 +418,12 @@ test("Stateless Streamable HTTP supports per-token profiles, fast 405 on GET/PUT
     ])),
     onReload: async () => {
       reloads += 1;
-      reloadEntered.resolve();
-      await reloadRelease.promise;
       const next = new SearchToolkit(configPath, { profile: "full" });
       await next.initialize();
+      if (reloads === 1) {
+        reloadEntered.resolve();
+        await reloadRelease.promise;
+      }
       return next;
     },
   });
@@ -458,20 +486,32 @@ test("Stateless Streamable HTTP supports per-token profiles, fast 405 on GET/PUT
     });
     assert.equal(deniedReload.status, 403);
 
-    // Deterministic concurrent reload coalescing: hold A inside onReload until B reaches the server, then release.
+    // The first generation has already read the old config when the update is written.
     const reloadA = fetch(`${baseUrl}/admin/reload`, { method: "POST", headers: { Authorization: `Bearer ${fullToken}` } });
     await reloadEntered.promise;
+    writeFileSync(configPath, JSON.stringify({ version: 2, statePath: join(directory, "state.db"), providers: {} }));
+    const trailingArrived = deferred();
+    let trailingRequests = 0;
+    listener.on("request", (request) => {
+      if (request.url === "/admin/reload" && ++trailingRequests === 2) trailingArrived.resolve();
+    });
     const reloadB = fetch(`${baseUrl}/admin/reload`, { method: "POST", headers: { Authorization: `Bearer ${fullToken}` } });
-    // Give reloadB's local TCP request time to reach Express and attach to reloadInFlight while A is parked.
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    const reloadC = fetch(`${baseUrl}/admin/reload`, { method: "POST", headers: { Authorization: `Bearer ${fullToken}` } });
+    await trailingArrived.promise;
     reloadRelease.resolve();
-    const [okReloadA, okReloadB] = await Promise.all([reloadA, reloadB]);
+    const [okReloadA, okReloadB, okReloadC] = await Promise.all([reloadA, reloadB, reloadC]);
     assert.equal(okReloadA.status, 200);
     assert.equal(okReloadB.status, 200);
-    assert.equal(reloads, 1);
+    assert.equal(okReloadC.status, 200);
+    const [first, second, third] = await Promise.all([okReloadA.json(), okReloadB.json(), okReloadC.json()]) as Array<{ tools: number }>;
+    assert.equal(reloads, 2);
+    assert.ok(first!.tools > second!.tools, "trailing generation must reflect the new config");
+    assert.deepEqual(second, third);
+    assert.equal(second!.tools, runtime.currentToolkit().listTools().length);
 
     await Promise.all([fullClient.close(), leanClient.close()]);
   } finally {
+    reloadRelease.resolve();
     await new Promise<void>((resolve) => listener.close(() => resolve()));
     await runtime.close();
     await runtime.currentToolkit().close();
@@ -594,7 +634,7 @@ test("Origin/CORS preflight, allowedHosts case-insensitivity, explicit owner vs 
   let shutdownCalled = false;
   const shutdownFired = deferred();
   const runtime = createSearchToolkitHttpApp(toolkit, {
-    allowedHosts: ["127.0.0.1", "Example.COM", "::1"],
+    allowedHosts: ["127.0.0.1", "Example.COM:8787", "::1"],
     allowedOrigins: ["https://allowed.example"],
     tokens: [
       { hash: sha256(restrictedOwnerToken), role: "owner", requestsPerMinute: 60, maxSessions: 8 },
@@ -1217,6 +1257,51 @@ test("non-owner search_pool_status redacts last_error, key labels, warnings, and
   }
 });
 
+test("stateless HTTP aborts a pre-closed response without retaining it for shutdown", { timeout: 5_000 }, async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-http-preclosed-"));
+  const configPath = join(directory, "providers.json");
+  writeFileSync(configPath, JSON.stringify({ version: 2, statePath: join(directory, "state.db"), providers: {} }));
+  const toolkit = new SearchToolkit(configPath);
+  await toolkit.initialize();
+  const token = "preclosed-http-token";
+  const runtime = createSearchToolkitHttpApp(toolkit, {
+    stateless: true,
+    tokens: [{ hash: sha256(token), role: "owner" }],
+  });
+  const entered = deferred<boolean>();
+  const finish = deferred();
+  const closeTransport = t.mock.method(StreamableHTTPServerTransport.prototype, "close");
+  const abort = t.mock.method(AbortController.prototype, "abort");
+  t.mock.method(StreamableHTTPServerTransport.prototype, "handleRequest", async (_request: IncomingMessage, response: ServerResponse) => {
+    entered.resolve(response.closed && !response.writableEnded);
+    await finish.promise;
+  });
+  const listener = createServer((request, response) => {
+    // Dispatch into the app only after the real socket close event has already fired.
+    response.once("close", () => runtime.app(request, response));
+    response.destroy();
+  }).listen(0, "127.0.0.1");
+  try {
+    await new Promise<void>((resolve) => listener.once("listening", resolve));
+    const { port } = listener.address() as AddressInfo;
+    const disconnected = assert.rejects(fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    }));
+    const [preClosed] = await Promise.all([entered.promise, disconnected]);
+    assert.equal(preClosed, true);
+    assert.ok(abort.mock.calls.some(({ arguments: [reason] }) => reason === "HTTP client disconnected"));
+    await runtime.close();
+    assert.equal(closeTransport.mock.callCount(), 0, "shutdown must not find the detached transport");
+  } finally {
+    finish.resolve();
+    await runtime.close();
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await toolkit.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("Stateful reload + shutdown closes retired sessions and toolkits idempotently, and stateless aborts clean up without throwing", async () => {
   const directory = mkdtempSync(join(tmpdir(), "search-toolkit-http-drain-"));
   const configPath = join(directory, "providers.json");
@@ -1251,6 +1336,7 @@ test("Stateful reload + shutdown closes retired sessions and toolkits idempotent
   const originalFetch = globalThis.fetch;
   const entered = deferred();
   const release = deferred();
+  const upstreamAborted = deferred();
   const client = new Client({ name: "drain-shutdown-client", version: "1.0.0" });
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
@@ -1259,6 +1345,7 @@ test("Stateful reload + shutdown closes retired sessions and toolkits idempotent
 
     globalThis.fetch = async (input, init) => {
       if (String(input).startsWith(baseUrl)) return originalFetch(input, init);
+      init?.signal?.addEventListener("abort", () => upstreamAborted.resolve(), { once: true });
       entered.resolve();
       await release.promise;
       return Response.json({ web: { results: [{ url: "https://ex.com", title: "Ex", description: "ok" }] } });
@@ -1277,8 +1364,13 @@ test("Stateful reload + shutdown closes retired sessions and toolkits idempotent
     await runtime.close();
     assert.equal(closeCalls, 1, "retired toolkit closed on shutdown");
 
+    const deadline = AbortSignal.timeout(500);
+    const notSettled = new Promise<never>((_, reject) => {
+      deadline.addEventListener("abort", () => reject(new Error("HTTP call did not settle within 500 ms of shutdown")), { once: true });
+    });
+    await assert.rejects(Promise.race([inflight, notSettled]), /Server is shutting down/);
+    await Promise.race([upstreamAborted.promise, notSettled]);
     release.resolve();
-    await Promise.allSettled([inflight]);
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(closeCalls, 1, "completing in-flight call after shutdown must not double-close retired toolkit");
   } finally {
@@ -1289,5 +1381,71 @@ test("Stateful reload + shutdown closes retired sessions and toolkits idempotent
     await runtime.close();
     await runtime.currentToolkit().close();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a disconnected HTTP POST aborts its upstream call in both transport modes", async () => {
+  for (const stateless of [false, true]) {
+    const directory = mkdtempSync(join(tmpdir(), "search-toolkit-http-disconnect-"));
+    const configPath = join(directory, "providers.json");
+    writeFileSync(configPath, JSON.stringify({
+      version: 2,
+      statePath: join(directory, "state.db"),
+      providers: {
+        brave: { enabled: true, auto: ["search"], keys: ["k1"], integration: { kind: "rest", adapter: "brave" } },
+      },
+    }));
+    const toolkit = new SearchToolkit(configPath, { cache: false });
+    await toolkit.initialize();
+    const token = "disconnect-client-token";
+    const runtime = createSearchToolkitHttpApp(toolkit, { stateless, tokens: [{ hash: sha256(token), role: "client" }] });
+    const listener = runtime.app.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => listener.once("listening", resolve));
+    const url = new URL(`http://127.0.0.1:${(listener.address() as AddressInfo).port}/mcp`);
+    const client = new Client({ name: "disconnect-client", version: "1.0.0" });
+    const headers = { Authorization: `Bearer ${token}`, Accept: "application/json, text/event-stream" };
+    const transport = new StreamableHTTPClientTransport(url, { requestInit: { headers } });
+    const originalFetch = globalThis.fetch;
+    const disconnect = new AbortController();
+    const aborted = deferred();
+    const release = deferred();
+    try {
+      await client.connect(transport);
+      globalThis.fetch = async (input, init) => {
+        if (String(input).startsWith(url.origin)) return originalFetch(input, init);
+        init?.signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+        await release.promise;
+        return Response.json({ web: { results: [] } });
+      };
+      const pending = await originalFetch(url, {
+        method: "POST",
+        headers: {
+          ...headers,
+          "Content-Type": "application/json",
+          ...(transport.sessionId ? { "MCP-Session-Id": transport.sessionId } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 50, method: "tools/call", params: {
+          name: "search_auto", arguments: { query: "cancel the upstream fetch" },
+        } }),
+        signal: disconnect.signal,
+      });
+      assert.equal(pending.status, 200);
+      disconnect.abort();
+      const deadline = AbortSignal.timeout(1_000);
+      await Promise.race([aborted.promise, new Promise<never>((_, reject) => {
+        deadline.addEventListener("abort", () => reject(new Error(`Upstream was not aborted (stateless=${stateless})`)), { once: true });
+      })]);
+      assert.ok((await client.listTools()).tools.some((tool) => tool.name === "search_auto"));
+    } finally {
+      disconnect.abort();
+      release.resolve();
+      globalThis.fetch = originalFetch;
+      await client.close().catch(() => undefined);
+      await runtime.close();
+      listener.closeAllConnections();
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+      await toolkit.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
   }
 });

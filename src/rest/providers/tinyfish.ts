@@ -38,8 +38,7 @@ const FETCH_TOOL: Tool = {
 };
 
 function resolveTinyfishUrl(config: ProviderConfig | undefined, kind: "search" | "fetch"): string {
-  const optionKey = kind === "search" ? "searchBaseUrl" : "fetchBaseUrl";
-  const rawOption = config?.options?.[optionKey];
+  const rawOption = kind === "search" ? config?.options?.searchBaseUrl : config?.options?.fetchBaseUrl;
   if (typeof rawOption === "string" && rawOption.trim()) {
     validateFetchTargetUrl(rawOption.trim(), `tinyfish_${kind}`);
     return rawOption.trim();
@@ -184,7 +183,6 @@ export class TinyfishAdapter implements RestAdapter {
       const values = arrayArg(args, source);
       if (values.length) body[target] = values;
     }
-    const requestedValidators = args.includeValidators === true || hasConditional;
     const fetchUrl = resolveTinyfishUrl(config, "fetch");
     const defaultClientTimeoutMs = urls.length > 1
       ? Math.max(150_000, perUrlTimeoutMs + 30_000)
@@ -233,7 +231,7 @@ export class TinyfishAdapter implements RestAdapter {
         ...(notModified ? { notModified } : {}),
       }] : [];
     });
-    const appendValidatorText = requestedValidators && validators.length > 0 && format === "markdown";
+    const appendValidatorText = validators.length > 0 && (args.includeValidators === true || (hasConditional && format === "markdown"));
     const validatorText = appendValidatorText ? `\n\nCache validators\n${JSON.stringify(validators)}` : "";
     if (!readable.length && validators.some((page) => page.notModified)) {
       const notModifiedSuffix = validators.length ? `\n\nCache validators\n${JSON.stringify(validators)}` : "";

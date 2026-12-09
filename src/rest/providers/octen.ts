@@ -3,11 +3,11 @@ import { HttpError, TargetPageError } from "../../errors.js";
 import { redact } from "../../provenance.js";
 import type { ProviderConfig } from "../../types.js";
 import {
-  cleanHosts, collectValidatedUrls, endpointOf, formatExtractedPage, READ_ONLY_OPEN, requestJson, searchTool, timeoutOf,
+  cleanHosts, collectValidatedUrls, endpointOf, formatExtractedPage, postJson, READ_ONLY_OPEN, searchTool, timeoutOf,
   type RestAdapter, type RestAdapterContext,
 } from "../base.js";
 import {
-  arrayArg, DEFAULT_ITEM_TEXT_CHARS, normalizeItem, numberArg, objectRecord, stringArg, stringValue,
+  arrayArg, DEFAULT_ITEM_TEXT_CHARS, intArg, normalizeItem, objectRecord, optionalIntArg, stringArg, stringValue,
 } from "../normalize.js";
 
 const FRESHNESS = ["day", "week", "month", "year"];
@@ -17,6 +17,8 @@ const FORMATS = new Set(["text", "markdown"]);
 const SAFESEARCH = new Set(["strict", "off"]);
 const LINK_SCOPES = new Set(["prefer_internal", "prefer_external"]);
 const FULL_CONTENT_MAX_CHARS = 32_000;
+const MAX_RESULTS = 100;
+const SEARCH_LIMIT = { type: "integer", minimum: 1, maximum: MAX_RESULTS, default: 6 };
 
 const SENTENCE_STARTERS = new Set([
   "The", "It", "Its", "In", "He", "She", "They", "We", "This", "That", "These", "Those",
@@ -89,6 +91,7 @@ export class OctenAdapter implements RestAdapter {
       "Octen Search",
       "Search Octen's live web index; each result carries a query-relevant highlight. Fast per call.",
       {
+        limit: SEARCH_LIMIT,
         includeDomains: { type: "array", items: { type: "string" }, maxItems: 1200 },
         excludeDomains: { type: "array", items: { type: "string" }, maxItems: 1200 },
         includeText: { type: "array", maxItems: 5, items: { type: "string", maxLength: 30 }, description: "Strings that must appear in result page text" },
@@ -110,6 +113,7 @@ export class OctenAdapter implements RestAdapter {
     const news = searchTool("octen_news_search", "Octen News Search",
       "Search live news articles by publication time with optional subject grouping and full content.", {
         query: { type: "string", minLength: 1, maxLength: 500 },
+        limit: SEARCH_LIMIT,
         includeDomains: { type: "array", items: { type: "string", maxLength: 60 }, maxItems: 1200 },
         excludeDomains: { type: "array", items: { type: "string", maxLength: 60 }, maxItems: 1200 },
         freshness: { type: "string", enum: FRESHNESS },
@@ -135,7 +139,7 @@ export class OctenAdapter implements RestAdapter {
   ): Promise<unknown> {
     if (tool === "octen_extract") return this.extract(args, key, config, context);
     const news = tool === "octen_news_search";
-    const limit = Math.min(100, Math.max(1, Math.round(numberArg(args, "limit", 6))));
+    const limit = intArg(args, "limit", 6, 1, MAX_RESULTS);
     const body: Record<string, unknown> = { query: stringArg(args, "query"), count: limit };
     const includeDomains = cleanHosts(arrayArg(args, "includeDomains"));
     const excludeDomains = cleanHosts(arrayArg(args, "excludeDomains"));
@@ -167,10 +171,11 @@ export class OctenAdapter implements RestAdapter {
     if (!news && FORMATS.has(format)) body.format = format;
     const safesearch = stringArg(args, "safesearch").trim().toLowerCase();
     if (!news && SAFESEARCH.has(safesearch)) body.safesearch = safesearch;
-    if (typeof args.highlightMaxTokens === "number" && Number.isFinite(args.highlightMaxTokens)) {
+    const highlightMaxTokens = optionalIntArg(args, "highlightMaxTokens", 100, 20_000);
+    if (highlightMaxTokens !== undefined) {
       body.highlight = {
         enable: true,
-        max_tokens: Math.min(20_000, Math.max(100, Math.round(args.highlightMaxTokens))),
+        max_tokens: highlightMaxTokens,
       };
     }
     const fullContent = args.fullContent === true;
@@ -200,13 +205,9 @@ export class OctenAdapter implements RestAdapter {
       };
     }
     const path = news ? "/news-search" : premier ? "/search-premier" : "/search";
-    const data = checked(await requestJson(endpointOf(config, "https://api.octen.ai", path), {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Api-Key": key },
-      body: JSON.stringify(body),
-    }, {
+    const data = checked(await postJson(endpointOf(config, "https://api.octen.ai", path), { "X-Api-Key": key }, body, {
       timeoutMs: timeoutOf(config, fullContent || premier ? 35_000 : 15_000),
-      ...(context?.signal ? { signal: context.signal } : {}),
+      signal: context?.signal,
     }));
     const payload = objectRecord(data.data);
     const results = payload.results;
@@ -251,13 +252,9 @@ export class OctenAdapter implements RestAdapter {
       };
     }
     const defaultTimeoutMs = Math.max(70_000, (perUrlTimeout ?? 30) * 1000 + 15_000);
-    const data = checked(await requestJson(endpointOf(config, "https://api.octen.ai", "/extract"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Api-Key": key },
-      body: JSON.stringify(body),
-    }, {
+    const data = checked(await postJson(endpointOf(config, "https://api.octen.ai", "/extract"), { "X-Api-Key": key }, body, {
       timeoutMs: timeoutOf(config, defaultTimeoutMs),
-      ...(context?.signal ? { signal: context.signal } : {}),
+      signal: context?.signal,
     }));
     const rows = ((data.data as { results?: unknown } | undefined)?.results ?? []) as unknown[];
     const pages = Array.isArray(rows) ? rows.map(objectRecord) : [];

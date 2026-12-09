@@ -88,7 +88,7 @@ test("migration drops options no adapter reads and keeps Grok's", () => {
       serper: { enabled: true, automatic: true, keys: ["k"], integration: { kind: "rest", adapter: "serper" }, options: { gl: "", page: 1 } },
       grok: {
         enabled: true, automatic: false, keys: ["k"], integration: { kind: "rest", adapter: "grok" },
-        options: { model: "grok-x", systemPrompt: "be brief", legacy: true },
+        options: { model: "grok-x", systemPrompt: "be brief", store: true, legacy: true },
       },
       bogus: { enabled: false, automatic: false, keys: [], integration: { kind: "rest", adapter: "jina" }, extra: 1 },
     },
@@ -98,6 +98,7 @@ test("migration drops options no adapter reads and keeps Grok's", () => {
   assert.equal(document.version, 2);
   assert.equal("options" in (providers.serper ?? {}), false);
   assert.deepEqual((providers.grok?.options as Record<string, unknown>).model, "grok-x");
+  assert.equal((providers.grok?.options as Record<string, unknown>).store, true);
   assert.equal("extra" in (providers.bogus ?? {}), false);
   assert.ok(changes.some((change) => change.includes("serper.options")));
   assert.ok(changes.some((change) => change.includes("bogus.extra")));

@@ -150,6 +150,7 @@ export interface ToolkitConfig {
 }
 
 export interface KeySelection {
+  probeUntil?: number;
   provider: string;
   slot: number;
   key: string;
@@ -171,6 +172,7 @@ export interface CallToolOptions {
   /** Optional per-caller routing preset override (e.g. from an HTTP token policy). */
   routingPreset?: RoutingPreset;
   allowTool?: (tool: Tool) => boolean;
+  assertEffectiveArguments?: (toolName: string, effectiveArgs: Record<string, unknown>) => void;
   /** Whether the caller has owner-level access (e.g. live quota refresh). Defaults to true for local stdio/CLI. */
   isOwner?: boolean;
   /** Abort signal propagated from MCP client cancellation (`notifications/cancelled`). */

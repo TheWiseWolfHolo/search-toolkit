@@ -1,5 +1,5 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { HttpError } from "../../errors.js";
+import { abortError, HttpError } from "../../errors.js";
 import type { ProviderConfig } from "../../types.js";
 import {
   baseUrlOf, cleanHosts, READ_ONLY_OPEN, requestJson, timeoutOf, validateFetchTargetUrl,
@@ -30,11 +30,11 @@ async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, ms));
     return;
   }
-  if (signal.aborted) throw signal.reason ?? new Error("Aborted");
+  if (signal.aborted) throw abortError(signal.reason);
   await new Promise<void>((resolve, reject) => {
     const onAbort = () => {
       clearTimeout(timer);
-      reject(signal.reason ?? new Error("Aborted"));
+      reject(abortError(signal.reason));
     };
     const timer = setTimeout(() => {
       signal.removeEventListener("abort", onAbort);
@@ -246,11 +246,11 @@ export class GrokAdapter implements RestAdapter {
         ...common,
         ...webProps,
       }),
-      grokTool("grok_x_search", "Grok X Search", "Grok answers from xAI's native x_search over X posts, users, and threads. Set depth=deep or max for multi-agent research.", {
+      grokTool("grok_x_search", "Grok X Search", "Grok answers from xAI's native x_search over X posts, users, and threads. Prefer allowedXHandles (e.g. ['vercel']) over putting @handle in query. Default to depth='fast' for quick checks; deep/max burn multi-agent credits.", {
         ...common,
         ...xProps,
       }),
-      grokTool("grok_web_x_search", "Grok Web + X Search", "Grok answers from both web_search and x_search in one request. depth=max runs 16 agents for deep, multi-faceted research.", {
+      grokTool("grok_web_x_search", "Grok Web + X Search", "Grok answers from both web_search and x_search in one request. Prefer allowedXHandles (e.g. ['vercel']) over putting @handle in query. Default to depth='fast' for quick checks; deep/max burn multi-agent credits.", {
         ...common,
         ...webProps,
         ...xProps,

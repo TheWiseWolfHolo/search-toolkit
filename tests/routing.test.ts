@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { InvalidRequestError } from "../src/errors.js";
 import { parseFetchUrls } from "../src/fetching.js";
 import { chineseScript, cleanDomains } from "../src/routes.js";
 import { autoCandidates, fetchCandidates, imageCandidates, SearchToolkit } from "../src/toolkit.js";
@@ -290,6 +291,7 @@ test("crossCheck with a single eligible provider returns results and reports tha
       const output = await toolkit.callTool("search_auto", { query: "q", crossCheck: true });
       assert.equal((autoMeta(output).crossCheck as Json).status, "unavailable");
       assert.match(text(output), /X/);
+      assert.equal(toolkit.cache?.entries(), 0, "an uncorroborated answer must not be cached");
     });
   } finally { restore(); }
 });
@@ -594,6 +596,9 @@ test("imageCandidates filters out providers whose query length or word limits ar
 });
 
 test("parseFetchUrls strips non-SPA fragments for dedupe while preserving SPA hash routes", () => {
+  for (const url of ["/relative", "file:///path", "https://user:pass@example.com/"]) {
+    assert.throws(() => parseFetchUrls({ url }), InvalidRequestError);
+  }
   assert.deepEqual(
     parseFetchUrls({
       urls: [

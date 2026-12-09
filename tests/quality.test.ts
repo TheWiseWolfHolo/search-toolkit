@@ -9,8 +9,8 @@ import { TargetPageError } from "../src/errors.js";
 import { cleanExcerpt, focusExcerpt, queryTerms } from "../src/excerpt.js";
 import { FetchCoordinator } from "../src/fetch-cache.js";
 import { isUsableFetchText, readableFetchOutput, truncateBody } from "../src/fetching.js";
-import { dedupeItems, nearDuplicateKey } from "../src/merge.js";
-import { filterExactQuotedPhrases, filterOutputByDomains } from "../src/result-postprocess.js";
+import { canonicalUrl, dedupeItems, nearDuplicateKey } from "../src/merge.js";
+import { filterExactQuotedPhrases, filterOutputByDomains, hasContextContent } from "../src/result-postprocess.js";
 import { extractUpstreamSearchItems } from "../src/rest/normalize.js";
 import { autoCandidates } from "../src/routes.js";
 import { safeSlice } from "../src/shape.js";
@@ -33,6 +33,18 @@ test("excerpts lose page furniture but keep their words", () => {
 test("query terms cover Latin words and Chinese character pairs, without operators", () => {
   assert.deepEqual(queryTerms('"database is locked" sqlite site:stackoverflow.com'), ["database", "locked", "sqlite"]);
   assert.deepEqual(queryTerms("地铁开通"), ["地铁", "铁开", "开通"]);
+});
+
+test("context rejects empty grounding and excerpt and URL identity preserve their boundaries", () => {
+  assert.equal(hasContextContent({ content: [{ type: "text", text: "" }] }), false);
+  assert.equal(hasContextContent({ content: [{ type: "text", text: "An answer" }] }), true);
+  assert.equal(hasContextContent({ structuredContent: { data: { grounding: { generic: [null, {}] } } } }), false);
+  assert.equal(hasContextContent({ structuredContent: { data: { grounding: { generic: [{ url: "https://example.com" }] } } } }), true);
+  assert.notEqual(canonicalUrl("https://example.com/?a=1%26b%3D2"), canonicalUrl("https://example.com/?a=1&b=2"));
+  for (let max = 1; max <= 50; max += 1) {
+    const excerpt = focusExcerpt(`Intro. ${"words ".repeat(12)} keyword ${"extras ".repeat(12)}. End.`, "keyword", max);
+    assert.ok(excerpt.length <= max, `excerpt exceeded ${max} characters`);
+  }
 });
 
 test("a long excerpt keeps the sentences that mention the query", () => {
@@ -126,6 +138,25 @@ test("a repeated search is answered from the cache and says how old it is", asyn
   });
 });
 
+test("search singleflight separates keyless policies and cached answers use the caller's preset", async () => {
+  await withRest({ brave: "brave" }, braveOk, async (toolkit, hits) => {
+    const args = { query: "shared question", quality: "balanced", crossCheck: false };
+    const run = async (routingPreset: "economy" | "balanced" | "quality" | "thorough") => {
+      const output = await toolkit.callTool("search_auto", args, { routingPreset }) as { structuredContent: { searchAuto: Json } };
+      return output.structuredContent.searchAuto;
+    };
+    const [economy, balanced] = await Promise.all([run("economy"), run("balanced")]);
+    assert.equal(hits["api.search.brave.com"], 2);
+    assert.equal(economy.preset, "economy");
+    assert.equal(Object.hasOwn(balanced, "preset"), false);
+    assert.equal((await run("quality")).preset, "quality");
+    const thorough = await run("thorough");
+    assert.equal(thorough.preset, "thorough");
+    assert.match(String(thorough.cached), /^\d+s$/);
+    assert.equal(hits["api.search.brave.com"], 3);
+  });
+});
+
 test("the cache can be turned off in config", async () => {
   await withRest({ brave: "brave" }, braveOk, async (toolkit, hits) => {
     await toolkit.callTool("search_auto", { query: "q" });
@@ -212,13 +243,17 @@ test("search_images searches by image through Google Lens and explains an empty 
   };
   try {
     const adapter = new SerperAdapter();
-    assert.ok(adapter.tools().some((tool) => tool.name === "serper_lens"));
+    const lens = adapter.tools().find((tool) => tool.name === "serper_lens");
+    assert.equal((lens?.inputSchema.properties?.limit as { maximum: number } | undefined)?.maximum, 50);
     const found = await adapter.call("serper_lens", { url: "https://example.com/a.jpg", limit: 5 }, "k") as { items: Array<{ url: string; imageUrl: string; source?: string }> };
     assert.deepEqual(sent[0], { url: "https://google.serper.dev/lens", body: { url: "https://example.com/a.jpg" } });
     assert.deepEqual(found.items.map((item) => [item.url, item.imageUrl, item.source]), [
       ["https://news.example/pier", "https://gstatic.example/t.jpg", "Example News"],
       ["https://photos.example/p", "https://photos.example/p.jpg", "Photos"],
     ]);
+    organic = Array.from({ length: 51 }, (_, index) => ({ link: `https://example.com/result/${index}` }));
+    const capped = await adapter.call("serper_lens", { url: "https://example.com/a.jpg", limit: 50 }, "k") as { items: unknown[] };
+    assert.equal(capped.items.length, 50);
     organic = [];
     assert.deepEqual(await adapter.call("serper_lens", { url: "https://example.com/b.jpg" }, "k"), { items: [], warnings: [LENS_NO_MATCHES] });
   } finally {
@@ -426,6 +461,8 @@ test("ResultCache enforces maxEntries and maxTotalBytes eviction, deletes corrup
       const checkDb = new DatabaseSync(dbPath);
       try {
         assert.equal(checkDb.prepare("SELECT key FROM result_cache WHERE key = ?").get("corrupt"), undefined);
+        const warmed = checkDb.prepare("SELECT bytes FROM result_cache WHERE key = ?").get("future");
+        assert.equal(warmed?.bytes, null, "a warm reopen must not scan and backfill rows");
       } finally {
         checkDb.close();
       }
@@ -527,6 +564,15 @@ test("ResultCache persists bytes column, backfills legacy null rows, and evicts 
     db.prepare("INSERT INTO result_cache(key, value, created_at, expires_at) VALUES (?, ?, ?, ?)")
       .run("legacy-key", legacyValue, now - 2_000, now + 60_000);
 
+    const readOnlyDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const readOnlyCache = new ResultCache(readOnlyDb);
+      assert.deepEqual(readOnlyCache.get("legacy-key")?.value, { text: "legacy-row-payload" });
+      readOnlyCache.close();
+    } finally {
+      readOnlyDb.close();
+    }
+
     const cache = new ResultCache(db, { maxEntries: 10, maxTotalBytes: 200 });
     const row = db.prepare("SELECT bytes FROM result_cache WHERE key = ?").get("legacy-key") as { bytes: number };
     assert.equal(row.bytes, Buffer.byteLength(legacyValue, "utf8"));
@@ -539,9 +585,38 @@ test("ResultCache persists bytes column, backfills legacy null rows, and evicts 
     assert.equal(cache.get("legacy-key"), undefined, "oldest row should be evicted when total bytes exceed maxTotalBytes");
     assert.ok(cache.get("new-key"));
     cache.close();
+    const covering = db.prepare("EXPLAIN QUERY PLAN SELECT SUM(bytes) FROM result_cache INDEXED BY result_cache_created_bytes").get();
+    assert.match(String(covering?.detail), /COVERING INDEX result_cache_created_bytes/);
+
+    const oneEntry = new ResultCache(db, { maxEntries: 1 });
+    db.prepare("UPDATE result_cache SET created_at = ? WHERE key = 'new-key'").run(now + 5_000);
+    oneEntry.set("new-write", { text: "inserted after clock moved back" }, 60_000);
+    assert.ok(oneEntry.get("new-write"));
+    assert.equal(oneEntry.get("new-key"), undefined);
+    oneEntry.close();
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ResultCache reports the migration error when SQLite already rolled back", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`
+      CREATE TABLE result_cache (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      INSERT INTO result_cache VALUES ('legacy', '{}', 0, 1000);
+      CREATE TRIGGER reject_cache_backfill BEFORE UPDATE ON result_cache
+      BEGIN SELECT RAISE(ROLLBACK, 'cache backfill failed'); END;
+    `);
+    assert.throws(() => new ResultCache(db), /cache backfill failed/);
+  } finally {
+    db.close();
   }
 });
 
@@ -571,7 +646,7 @@ test("FetchCoordinator never overwrites wider or uncapped cache entries with nar
       false,
       async () => makeOutput("you", fullBody),
     );
-    const key = cacheKey("fetch_auto:v2", { url: "https://guard.example/doc", quality: "balanced" });
+    const key = cacheKey("fetch_auto:v3", { url: "https://guard.example/doc", quality: "balanced", keylessPolicy: "standard" });
     const uncappedEntry = cache.get(key)?.value as { providerCapped?: boolean };
     assert.equal(uncappedEntry.providerCapped, false);
 
@@ -590,6 +665,16 @@ test("FetchCoordinator never overwrites wider or uncapped cache entries with nar
     ) as { content: Array<{ text: string }> };
     assert.equal(called, 0);
     assert.match(hit.content[0]?.text ?? "", /"cached":"/);
+    const scoped = await coordinator.fetchSingleUrl(
+      "https://guard.example/doc", "balanced", 800, {}, false,
+      async () => {
+        called += 1;
+        return makeOutput("you", fullBody);
+      },
+      undefined, { keylessPolicy: "prefer", preset: "economy" },
+    ) as { structuredContent: { searchAuto: Json } };
+    assert.equal(called, 1, "fetch must not share entries across keyless policies");
+    assert.equal(scoped.structuredContent.searchAuto.preset, "economy");
 
     // 2. Concurrent capped fetches: narrower request finishes AFTER wider request and must not clobber wider cache entry.
     let resolveNarrow!: (val: unknown) => void;
@@ -610,12 +695,13 @@ test("FetchCoordinator never overwrites wider or uncapped cache entries with nar
       false,
       () => new Promise((resolve) => { resolveWide = resolve; }),
     );
+    await Promise.resolve();
     resolveWide(makeOutput("parallel", "W".repeat(3_200)));
     await widePromise;
     resolveNarrow(makeOutput("parallel", "N".repeat(650)));
     await narrowPromise;
 
-    const raceKey = cacheKey("fetch_auto:v2", { url: "https://guard.example/race", quality: "balanced" });
+    const raceKey = cacheKey("fetch_auto:v3", { url: "https://guard.example/race", quality: "balanced", keylessPolicy: "standard" });
     const stored = cache.get(raceKey)?.value as { requestChars?: number; providerCapped?: boolean };
     assert.ok((stored.requestChars ?? 0) >= 3_001, "wider capped cache entry must survive a slower narrower finish");
   } finally {
@@ -641,7 +727,7 @@ test("filterExactQuotedPhrases ignores missing title/text without matching liter
       },
     },
   };
-  const filteredExact = filterExactQuotedPhrases(exactOutput, ["undefined"]) as {
+  const filteredExact = filterExactQuotedPhrases(exactOutput, ["UNDEFINED"]) as {
     structuredContent: { data: { items: Array<{ url: string }> } };
   };
   assert.deepEqual(filteredExact.structuredContent.data.items.map((item) => item.url), ["https://b.example/real"]);

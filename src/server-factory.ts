@@ -1,18 +1,22 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { redact } from "./provenance.js";
-import { SearchToolkit } from "./toolkit.js";
+import type { SearchToolkit } from "./toolkit.js";
 import { GATEWAY_CALL_TOOL, MANAGEMENT_TOOL_NAMES, PROBE_TOOL } from "./tools.js";
 import type { RoutingPreset, ToolkitProfile } from "./types.js";
 import { PACKAGE_VERSION } from "./version.js";
 
 const DEFAULT_MAX_INPUT_DEPTH = 64;
+const instructionCache = new WeakMap<SearchToolkit, Map<ToolkitProfile, { generation: number; text: string }>>();
 
 export interface CreateProtocolServerOptions {
   profile?: ToolkitProfile;
   routingPreset?: RoutingPreset;
   allowTool?: (tool: Tool) => boolean;
   beforeCall?: (toolName: string, arguments_: Record<string, unknown>) => void;
+  assertEffectiveArguments?: (toolName: string, effectiveArgs: Record<string, unknown>) => void;
+  requestSignal?: () => AbortSignal | undefined;
+  includeInstructions?: boolean;
   maxToolInputElements?: number;
   maxToolInputDepth?: number;
   /** Advertise tools/listChanged capability and forward catalog updates (default true; set false for stateless HTTP). */
@@ -99,24 +103,37 @@ function forModel(output: unknown): unknown {
 export function createProtocolServer(toolkit: SearchToolkit, options: CreateProtocolServerOptions = {}): Server {
   const activeProfile = options.profile ?? toolkit.profile;
   const listChanged = options.listChanged !== false;
-  const visibleTools = () => toolkit.listTools(activeProfile).filter((tool) => options.allowTool?.(tool) ?? true);
-  const initialVisible = visibleTools();
-  const initialAccessible = initialVisible.some((tool) => tool.name === GATEWAY_CALL_TOOL.name)
-    ? toolkit.listTools("full").filter((tool) => options.allowTool?.(tool) ?? true)
-    : initialVisible;
-  const instructions = buildInstructions(initialVisible, initialAccessible);
+  const listVisibleTools = () => toolkit.listTools(activeProfile).filter((tool) => options.allowTool?.(tool) ?? true);
+  let instructions: string | undefined;
+  if (options.includeInstructions !== false) {
+    const cached = options.allowTool ? undefined : instructionCache.get(toolkit)?.get(activeProfile);
+    if (cached?.generation === toolkit.toolsGeneration) {
+      instructions = cached?.text;
+    } else {
+      const visible = listVisibleTools();
+      const accessible = visible.some((tool) => tool.name === GATEWAY_CALL_TOOL.name)
+        ? toolkit.listTools("full").filter((tool) => options.allowTool?.(tool) ?? true)
+        : visible;
+      instructions = buildInstructions(visible, accessible);
+      if (!options.allowTool) {
+        const profiles = instructionCache.get(toolkit) ?? new Map();
+        profiles.set(activeProfile, { generation: toolkit.toolsGeneration, text: instructions });
+        instructionCache.set(toolkit, profiles);
+      }
+    }
+  }
 
   const server = new Server(
     { name: "search-toolkit", version: PACKAGE_VERSION },
-    { capabilities: { tools: { listChanged } }, instructions },
+    { capabilities: { tools: { listChanged } }, ...(instructions !== undefined ? { instructions } : {}) },
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: visibleTools() }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: listVisibleTools() }));
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     options.onCallStart?.();
     try {
-      const tool = visibleTools().find((candidate) => candidate.name === request.params.name);
-      if (!tool) {
+      const tool = toolkit.getTool(request.params.name, activeProfile);
+      if (!tool || (options.allowTool && !options.allowTool(tool))) {
         if (options.allowTool) throw new Error("Tool is not available for this token");
         if (activeProfile === "full") {
           throw new Error(
@@ -136,13 +153,16 @@ export function createProtocolServer(toolkit: SearchToolkit, options: CreateProt
         );
       }
       options.beforeCall?.(tool.name, arguments_);
+      const requestSignal = options.requestSignal?.();
+      const signal = requestSignal && extra?.signal ? AbortSignal.any([requestSignal, extra.signal]) : requestSignal ?? extra?.signal;
       return forModel(
         await toolkit.callTool(tool.name, arguments_, {
           profile: activeProfile,
           ...(options.routingPreset ? { routingPreset: options.routingPreset } : {}),
           ...(options.allowTool ? { allowTool: options.allowTool } : {}),
           ...(options.isOwner !== undefined ? { isOwner: options.isOwner } : {}),
-          ...(extra?.signal ? { signal: extra.signal } : {}),
+          ...(signal ? { signal } : {}),
+          ...(options.assertEffectiveArguments ? { assertEffectiveArguments: options.assertEffectiveArguments } : {}),
         }),
       ) as never;
     } catch (error) {

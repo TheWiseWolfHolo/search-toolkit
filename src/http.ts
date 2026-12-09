@@ -1,18 +1,17 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { isIP } from "node:net";
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { ROUTING_PRESETS } from "./config.js";
+import { isLoopbackHost, normalizeAllowedHostname, type TrustProxySetting } from "./http-settings.js";
 import { redact } from "./provenance.js";
 import { createProtocolServer } from "./server-factory.js";
-import { SearchToolkit } from "./toolkit.js";
+import type { SearchToolkit } from "./toolkit.js";
 import type { RoutingPreset, ToolkitProfile } from "./types.js";
 
-export type TrustProxySetting = boolean | number | string;
-
-const TRUST_PROXY_PRESETS = new Set(["loopback", "linklocal", "uniquelocal"]);
+export { isLoopbackHost, parseTrustProxy, type TrustProxySetting } from "./http-settings.js";
 
 const MAX_HTTP_REQUEST_BYTES = 100 * 1024;
 const MAX_HTTP_TOOL_INPUT_ELEMENTS = 10_000;
@@ -73,6 +72,13 @@ interface Session {
   inFlight: number;
   retired?: boolean;
   closePromise?: Promise<void>;
+}
+
+interface ActiveRequest {
+  response: Response;
+  controller: AbortController;
+  ids: Array<string | number>;
+  closeProtocol?: () => Promise<void>;
 }
 
 interface ScopedArgumentRule {
@@ -143,8 +149,11 @@ class SlidingWindowLimiter<K> {
 }
 
 export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: HttpOptions) {
-  let activeTokens = options.tokens.map(parseTokenPolicy);
+  let activeTokens = parseDistinctTokens(options.tokens);
   if (!activeTokens.length) throw new Error("At least one Search Toolkit HTTP token policy is required");
+  if (activeTokens.some((policy) => policy.role === undefined && isOwnerPolicy(policy))) {
+    console.warn("Warning: HTTP token policy grants implicit owner access. Set role explicitly.");
+  }
   const host = options.host ?? "127.0.0.1";
   const normalizedAllowedHosts = options.allowedHosts
     ? options.allowedHosts.map((item) => item.trim().toLowerCase()).filter(Boolean)
@@ -171,6 +180,8 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
   const allowedOrigins = new Set((options.allowedOrigins ?? []).map((item) => item.trim()).filter(Boolean));
   const sessions = new Map<string, Session>();
   const retiredSessions = new Set<Session>();
+  const activeRequests = new Set<ActiveRequest>();
+  const requestSignal = new AsyncLocalStorage<AbortSignal>();
   const pendingInits = new Map<string, number>();
   const sessionTtlMs = boundedInteger(options.sessionTtlMs, 30 * 60_000, 1_000, 24 * 60 * 60_000);
   const maxTotalSessions = boundedInteger(options.maxTotalSessions, DEFAULT_MAX_TOTAL_SESSIONS, 1, 10_000);
@@ -188,6 +199,32 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
   const activeCalls = new WeakMap<SearchToolkit, number>();
   const retiredToolkits = new Set<SearchToolkit>();
   let reloadInFlight: Promise<{ tools: number; warnings: string[] }> | undefined;
+  let trailingReload: typeof reloadInFlight;
+  let closePromise: Promise<void> | undefined;
+
+  const handleTransport = (transport: StreamableHTTPServerTransport, request: Request, response: Response, tracked?: ActiveRequest) =>
+    tracked
+      ? requestSignal.run(tracked.controller.signal, () => transport.handleRequest(request, response, request.body))
+      : transport.handleRequest(request, response, request.body);
+
+  const trackRequest = (request: Request, response: Response): ActiveRequest => {
+    const messages: unknown[] = Array.isArray(request.body) ? request.body : [request.body];
+    const ids = messages.flatMap((message) => {
+      if (!message || typeof message !== "object" || !("id" in message) || !("method" in message)) return [];
+      return typeof message.id === "string" || typeof message.id === "number" ? [message.id] : [];
+    });
+    const tracked = { response, ids, controller: new AbortController() };
+    if (response.closed || response.destroyed) {
+      if (!response.writableEnded) tracked.controller.abort("HTTP client disconnected");
+      return tracked;
+    }
+    activeRequests.add(tracked);
+    response.once("close", () => {
+      activeRequests.delete(tracked);
+      if (!response.writableEnded) tracked.controller.abort("HTTP client disconnected");
+    });
+    return tracked;
+  };
 
   const acquireToolkitInstance = (tk: SearchToolkit): SearchToolkit => {
     activeCalls.set(tk, (activeCalls.get(tk) ?? 0) + 1);
@@ -240,29 +277,26 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
     }
   };
 
-  const isOwnerPolicy = (policy: ParsedTokenPolicy | undefined): boolean => {
-    if (!policy) return false;
-    if (policy.role !== undefined) return policy.role === "owner";
-    return !policy.tools
-      && !policy.allowedArgumentValues
-      && !policy.allowedToolArguments
-      && policy.requestsPerMinute === undefined
-      && policy.maxSessions === undefined;
-  };
-
   const protocolOptionsFor = (
     policy: ParsedTokenPolicy,
-    extra: { listChanged?: boolean; onCallStart?: () => void; onCallEnd?: () => void } = {},
+    extra: { listChanged?: boolean; includeInstructions?: boolean; onCallStart?: () => void; onCallEnd?: () => void } = {},
   ) => ({
+    ...extra,
+    requestSignal: () => requestSignal.getStore(),
     maxToolInputElements: MAX_HTTP_TOOL_INPUT_ELEMENTS,
     isOwner: isOwnerPolicy(policy),
-    ...(extra.listChanged !== undefined ? { listChanged: extra.listChanged } : {}),
-    ...(extra.onCallStart ? { onCallStart: extra.onCallStart } : {}),
-    ...(extra.onCallEnd ? { onCallEnd: extra.onCallEnd } : {}),
     ...(policy.profile ? { profile: policy.profile } : {}),
     ...(policy.routingPreset ? { routingPreset: policy.routingPreset } : {}),
     ...(policy.tools ? { allowTool: (tool: { name: string }) => policy.tools?.has(tool.name) === true } : {}),
-    ...(policy.tools || policy.requestsPerMinute || policy.allowedArgumentValues || policy.allowedToolArguments
+    ...(policy.allowedArgumentValues || policy.allowedToolArguments
+      ? {
+        assertEffectiveArguments: (toolName: string, arguments_: Record<string, unknown>) => {
+          if (policy.allowedArgumentValues) enforceArgumentValues(toolName, arguments_, policy.allowedArgumentValues);
+          if (policy.allowedToolArguments) enforceScopedArgumentValues(toolName, arguments_, policy.allowedToolArguments);
+        },
+      }
+      : {}),
+    ...(policy.tools || policy.requestsPerMinute
       ? {
         beforeCall: (toolName: string, arguments_: Record<string, unknown>) => {
           if (policy.requestsPerMinute) {
@@ -276,17 +310,10 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
             if (policy.tools && !policy.tools.has(target)) {
               throw new Error(`Tool ${target || "(missing)"} is not available for this token`);
             }
-            if (arguments_.arguments && typeof arguments_.arguments === "object" && !Array.isArray(arguments_.arguments)) {
-              const innerArgs = arguments_.arguments as Record<string, unknown>;
-              if (policy.allowedArgumentValues) enforceArgumentValues(target || toolName, innerArgs, policy.allowedArgumentValues);
-              if (policy.allowedToolArguments) enforceScopedArgumentValues(target || toolName, innerArgs, policy.allowedToolArguments);
-            }
           }
           if (toolName === "search_rotation_probe" && policy.tools && typeof arguments_.tool === "string" && !policy.tools.has(arguments_.tool)) {
             throw new Error(`Tool ${arguments_.tool} is not available for this token`);
           }
-          if (policy.allowedArgumentValues) enforceArgumentValues(toolName, arguments_, policy.allowedArgumentValues);
-          if (policy.allowedToolArguments) enforceScopedArgumentValues(toolName, arguments_, policy.allowedToolArguments);
         },
       }
       : {}),
@@ -344,6 +371,29 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
   if (options.onReload) {
     const reloadHandler = options.onReload;
     const reloadTokensHandler = options.onReloadTokens;
+    const reload = async () => {
+      if (appClosed) throw new Error("Server is shutting down");
+      const nextTokens = reloadTokensHandler ? parseDistinctTokens(await reloadTokensHandler()) : undefined;
+      if (nextTokens?.length === 0) throw new Error("At least one Search Toolkit HTTP token policy is required");
+      const nextToolkit = await reloadHandler();
+      if (appClosed) {
+        if (nextToolkit !== currentToolkit) await nextToolkit.close().catch(() => undefined);
+        throw new Error("Server is shutting down");
+      }
+      const previous = currentToolkit;
+      if (nextTokens) activeTokens = nextTokens;
+      currentToolkit = nextToolkit;
+      reloadEpoch += 1;
+      const oldSessions = Array.from(sessions.values());
+      sessions.clear();
+      await Promise.allSettled(oldSessions.map(drainAndCloseSession));
+      if (previous !== nextToolkit) retireToolkit(previous);
+      return { tools: currentToolkit.listTools().length, warnings: [...currentToolkit.warnings] };
+    };
+    const startReload = () => {
+      reloadInFlight = reload().finally(() => { reloadInFlight = undefined; });
+      return reloadInFlight;
+    };
     app.all("/admin/reload", async (request: Request, response: Response) => {
       if (!handleOriginAndCors(request, response, "POST, OPTIONS")) return;
       if (request.method !== "POST") {
@@ -358,36 +408,14 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         return;
       }
       try {
-        if (!reloadInFlight) {
-          reloadInFlight = (async () => {
-            let nextTokens: ParsedTokenPolicy[] | undefined;
-            if (reloadTokensHandler) {
-              const reloaded = (await reloadTokensHandler()).map(parseTokenPolicy);
-              if (!reloaded.length) {
-                throw new Error("At least one Search Toolkit HTTP token policy is required");
-              }
-              nextTokens = reloaded;
-            }
-            const nextToolkit = await reloadHandler();
-            if (appClosed) {
-              await nextToolkit.close().catch(() => undefined);
-              throw new Error("Server is shutting down");
-            }
-            const previous = currentToolkit;
-            if (nextTokens) activeTokens = nextTokens;
-            currentToolkit = nextToolkit;
-            reloadEpoch += 1;
-            const oldSessions = Array.from(sessions.values());
-            sessions.clear();
-            await Promise.allSettled(oldSessions.map((session) => drainAndCloseSession(session)));
-            if (previous !== nextToolkit) retireToolkit(previous);
-            return {
-              tools: currentToolkit.listTools().length,
-              warnings: [...currentToolkit.warnings],
-            };
-          })().finally(() => { reloadInFlight = undefined; });
-        }
-        const summary = await reloadInFlight;
+        // Requests that overlap the same run share one follow-up generation.
+        const generation = reloadInFlight
+          ? trailingReload ??= reloadInFlight.then(() => undefined, () => undefined).then(() => {
+            trailingReload = undefined;
+            return startReload();
+          })
+          : startReload();
+        const summary = await generation;
         response.json({ ok: true, ...summary });
       } catch (error) {
         response.status(500).json({ ok: false, error: redact(error instanceof Error ? error.message : String(error)) });
@@ -429,6 +457,10 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
     }
     next();
   }, async (request: Request, response: Response) => {
+    if (appClosed) {
+      response.status(503).json(protocolError(-32_001, "Server is shutting down"));
+      return;
+    }
     const policy = response.locals.tokenPolicy as ParsedTokenPolicy | undefined;
     if (!policy) {
       response.status(401).json(protocolError(-32_001, "Unauthorized"));
@@ -450,9 +482,11 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         response.status(405).json(protocolError(-32_000, "Method Not Allowed"));
         return;
       }
+      const tracked = trackRequest(request, response);
       const active = acquireToolkit();
       const server = createProtocolServer(active, protocolOptionsFor(policy, {
         listChanged: false,
+        includeInstructions: isInitializeRequest(request.body),
         onCallStart: () => { acquireToolkitInstance(active); },
         onCallEnd: () => { releaseToolkit(active); },
       }));
@@ -464,15 +498,17 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         await transport.close().catch(() => undefined);
         await server.close().catch(() => undefined);
       })();
+      tracked.closeProtocol = closeProtocol;
       const onClose = (): void => { void closeProtocol(); };
       response.once("close", onClose);
       try {
         await server.connect(transport);
-        await transport.handleRequest(request, response, request.body);
+        await handleTransport(transport, request, response, tracked);
       } catch (error) {
         console.error("Search Toolkit stateless HTTP request failed", error);
         if (!response.headersSent) response.status(500).json(protocolError(-32_603, "Internal server error"));
       } finally {
+        activeRequests.delete(tracked);
         response.off("close", onClose);
         await closeProtocol();
         releaseToolkit(active);
@@ -489,17 +525,19 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       }
       // Passive standalone GET SSE streams stay open while idle and must not block TTL eviction or toolkit retirement.
       const isPassiveStream = request.method === "GET";
+      const tracked = request.method === "POST" ? trackRequest(request, response) : undefined;
       existing.lastSeenAt = Date.now();
       if (!isPassiveStream) {
         existing.inFlight += 1;
         acquireToolkitInstance(existing.toolkit);
       }
       try {
-        await existing.transport.handleRequest(request, response, request.body);
+        await handleTransport(existing.transport, request, response, tracked);
       } catch (error) {
         console.error("Search Toolkit HTTP session request failed", error);
         if (!response.headersSent) response.status(500).json(protocolError(-32_603, "Internal server error"));
       } finally {
+        if (tracked) activeRequests.delete(tracked);
         if (!isPassiveStream) {
           finishSessionActivity(existing);
           releaseToolkit(existing.toolkit);
@@ -582,9 +620,15 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       const id = transport.sessionId;
       if (id) sessions.delete(id);
     };
+    const tracked = trackRequest(request, response);
+    let closePending: Promise<void> | undefined;
+    tracked.closeProtocol = () => {
+      if (registeredSession) return closeSession(registeredSession);
+      return closePending ??= server.close().catch(() => undefined);
+    };
     try {
       await server.connect(transport);
-      await transport.handleRequest(request, response, request.body);
+      await handleTransport(transport, request, response, tracked);
       if (!transport.sessionId || appClosed || initEpoch !== reloadEpoch) {
         if (registeredSession) {
           await closeSession(registeredSession);
@@ -603,6 +647,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       }
       if (!response.headersSent) response.status(500).json(protocolError(-32_603, "Internal server error"));
     } finally {
+      activeRequests.delete(tracked);
       if (registeredSession) {
         finishSessionActivity(registeredSession);
       }
@@ -646,67 +691,40 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
   return {
     app,
     currentToolkit: () => currentToolkit,
-    close: async () => {
+    close: () => closePromise ??= (async () => {
       appClosed = true;
       reloadEpoch += 1;
       if (cleanupTimer) clearInterval(cleanupTimer);
-      if (reloadInFlight) await reloadInFlight.catch(() => undefined);
+      const requests = Array.from(activeRequests);
+      for (const { controller, ids, response } of requests) {
+        controller.abort("Server is shutting down");
+        if (response.writableEnded || response.destroyed) continue;
+        const error = protocolError(-32_001, "Server is shutting down");
+        if (!response.headersSent) {
+          response.status(503).json({ ...error, id: ids[0] ?? null });
+        } else if (ids.length) {
+          // The MCP transport streams unfinished POST responses. Closing without an RPC response
+          // leaves the client waiting for its RPC timeout.
+          response.end(ids.map((id) => `event: message\ndata: ${JSON.stringify({ ...error, id })}\n\n`).join(""));
+        } else {
+          response.destroy();
+        }
+      }
       const activeSessionsList = Array.from(sessions.values());
       sessions.clear();
       const drainingSessions = Array.from(retiredSessions);
       retiredSessions.clear();
-      await Promise.allSettled([...activeSessionsList, ...drainingSessions].map((session) => closeSession(session)));
+      await Promise.allSettled([
+        ...[...activeSessionsList, ...drainingSessions].map(closeSession),
+        ...requests.map((request) => request.closeProtocol?.()),
+        reloadInFlight,
+        trailingReload,
+      ]);
       const retired = Array.from(retiredToolkits);
       retiredToolkits.clear();
       await Promise.allSettled(retired.map((tk) => tk.close()));
-    },
+    })(),
   };
-}
-
-export function isLoopbackHost(value: string): boolean {
-  const normalized = value.trim().toLowerCase();
-  return normalized === "127.0.0.1" || normalized === "::1" || normalized === "[::1]" || normalized === "localhost";
-}
-
-function isValidTrustProxyToken(token: string): boolean {
-  if (TRUST_PROXY_PRESETS.has(token)) return true;
-  const slash = token.indexOf("/");
-  if (slash < 0) return isIP(token) !== 0;
-  const host = token.slice(0, slash);
-  const prefixRaw = token.slice(slash + 1);
-  const ipVersion = isIP(host);
-  if (ipVersion === 0 || !/^\d+$/.test(prefixRaw)) return false;
-  const prefix = Number(prefixRaw);
-  return ipVersion === 4 ? prefix >= 0 && prefix <= 32 : prefix >= 0 && prefix <= 128;
-}
-
-export function parseTrustProxy(raw: string | undefined): TrustProxySetting | undefined {
-  if (raw === undefined) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  const lower = trimmed.toLowerCase();
-  if (lower === "0" || lower === "false" || lower === "off" || lower === "no") return false;
-  if (lower === "true" || lower === "on" || lower === "yes") return true;
-  if (/^\d+$/.test(lower)) {
-    const hops = Number(lower);
-    if (!Number.isSafeInteger(hops) || hops < 1 || hops > 16) {
-      throw new Error(`SEARCH_TOOLKIT_HTTP_TRUST_PROXY hop count must be an integer from 1 to 16, got "${raw}"`);
-    }
-    return hops;
-  }
-  const items = lower.split(",").map((item) => item.trim()).filter(Boolean);
-  if (items.length > 0 && items.every(isValidTrustProxyToken)) {
-    return items.join(", ");
-  }
-  throw new Error(
-    `SEARCH_TOOLKIT_HTTP_TRUST_PROXY must be boolean, hop count (1-16), loopback/linklocal/uniquelocal, or IP/CIDR list, got "${raw}"`,
-  );
-}
-
-function normalizeAllowedHostname(value: string): string {
-  const trimmed = value.trim().toLowerCase();
-  if (trimmed.includes(":") && !trimmed.startsWith("[")) return `[${trimmed}]`;
-  return trimmed;
 }
 
 function hostHeaderValidationMiddleware(allowedHostnames: string[]) {
@@ -774,7 +792,7 @@ function parseTokenPolicy(policy: HttpTokenPolicy): ParsedTokenPolicy {
   const allowedToolArguments = policy.allowedToolArguments
     ? Object.entries(policy.allowedToolArguments).map(([pattern, rules]): ScopedArgumentRule => {
       const trimmed = pattern.trim();
-      if (!trimmed) throw new Error("HTTP token allowedToolArguments pattern must be non-empty");
+      if (!isToolPattern(trimmed)) throw new Error("HTTP token allowedToolArguments patterns require a name or a single trailing *");
       const prefix = trimmed.endsWith("*") ? trimmed.slice(0, -1) : undefined;
       return {
         pattern: trimmed,
@@ -824,6 +842,26 @@ function parseTokenHash(value: string): Buffer {
   return Buffer.from(value, "hex");
 }
 
+function isToolPattern(pattern: string): boolean {
+  return /^[^*]+\*?$/.test(pattern.trim());
+}
+
+function parseDistinctTokens(tokens: HttpTokenPolicy[]): ParsedTokenPolicy[] {
+  const hashes = new Set<string>();
+  return tokens.map((token) => {
+    const parsed = parseTokenPolicy(token);
+    if (hashes.has(parsed.hashHex)) throw new Error("Duplicate HTTP token hash");
+    hashes.add(parsed.hashHex);
+    return parsed;
+  });
+}
+
+function isOwnerPolicy(policy: ParsedTokenPolicy): boolean {
+  if (policy.role !== undefined) return policy.role === "owner";
+  return !policy.tools && !policy.allowedArgumentValues && !policy.allowedToolArguments
+    && policy.requestsPerMinute === undefined && policy.maxSessions === undefined;
+}
+
 function isStringArrayMap(value: unknown): value is Record<string, string[]> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   return Object.values(value).every((items) => Array.isArray(items) && items.every((item) => typeof item === "string"));
@@ -835,7 +873,7 @@ export function parseHttpTokenPolicies(value: string | undefined): HttpTokenPoli
   if (!Array.isArray(parsed) || parsed.length === 0) {
     throw new Error("SEARCH_TOOLKIT_HTTP_TOKENS must be a non-empty JSON array");
   }
-  return parsed.map((value_, index) => {
+  const policies: HttpTokenPolicy[] = parsed.map((value_, index) => {
     if (!value_ || typeof value_ !== "object" || Array.isArray(value_)) {
       throw new Error(`HTTP token policy ${index} must be an object`);
     }
@@ -867,7 +905,7 @@ export function parseHttpTokenPolicies(value: string | undefined): HttpTokenPoli
     if (toolArguments !== undefined) {
       if (
         !toolArguments || typeof toolArguments !== "object" || Array.isArray(toolArguments)
-        || Object.entries(toolArguments).some(([pattern, map]) => !pattern.trim() || !isStringArrayMap(map))
+        || Object.entries(toolArguments).some(([pattern, map]) => !isToolPattern(pattern) || !isStringArrayMap(map))
       ) {
         throw new Error(`HTTP token policy ${index} allowedToolArguments must map tool patterns to argument allowlists`);
       }
@@ -884,6 +922,8 @@ export function parseHttpTokenPolicies(value: string | undefined): HttpTokenPoli
       ...(toolArguments !== undefined ? { allowedToolArguments: toolArguments as Record<string, Record<string, readonly string[]>> } : {}),
     };
   });
+  parseDistinctTokens(policies);
+  return policies;
 }
 
 export function boundedInteger(value: number | undefined, fallback: number, minimum: number, maximum: number): number {

@@ -487,6 +487,10 @@ test("VercelGatewayAdapter enforces total SSE byte cap, JSON-escapes parallel pr
     parseGatewaySseStream(hugeSse, "deepseek_search"),
     (err: unknown) => err instanceof HttpError && err.status === 502 && /total size limit/.test(err.message),
   );
+  const event = `data: ${JSON.stringify({ type: "response-metadata", modelId: "within-line-limit" })}`;
+  const multiLine = `${`: ${"a".repeat(1_100_000)}\r\n`.repeat(2)}${event}\n`;
+  assert.equal((await parseGatewaySseStream(new Response(multiLine), "deepseek_search")).modelId, "within-line-limit");
+  await assert.rejects(parseGatewaySseStream(new Response("界".repeat(700_000)), "deepseek_search"), /line size limit/);
 
   // 2. Prompt JSON-escaping + error code preservation + target-page fetch error classification.
   const originalFetch = globalThis.fetch;
@@ -649,7 +653,7 @@ test("TinyFish covers Cache validators gating, conditional headers, HTTP 304, ac
     assert.match(defaultFetch.text, /Iframe links:\n- https:\/\/embed\.example\/frame/);
     assert.ok(defaultFetch.warnings?.some((w) => /unmatched selectors on https:\/\/doc\.example\/a: \.missing-box/.test(w)));
 
-    // 3. Fetch: includeValidators=true appends Cache validators for markdown, NOT for json or html.
+    // 3. Fetch: includeValidators=true appends Cache validators in all formats.
     const mdValidators = await adapter.call("tinyfish_fetch", {
       url: "https://doc.example/a",
       includeValidators: true,
@@ -662,7 +666,7 @@ test("TinyFish covers Cache validators gating, conditional headers, HTTP 304, ac
       includeValidators: true,
       imageLinks: true,
     }, "tf-key", cfg) as { text: string; validators?: Array<{ etag?: string }> };
-    assert.doesNotMatch(jsonValidators.text, /Cache validators/);
+    assert.match(jsonValidators.text, /Cache validators/);
     assert.doesNotMatch(jsonValidators.text, /Image links:/);
     assert.equal(jsonValidators.validators?.[0]?.etag, '"v1"');
 
@@ -671,7 +675,7 @@ test("TinyFish covers Cache validators gating, conditional headers, HTTP 304, ac
       format: "html",
       includeValidators: true,
     }, "tf-key", cfg) as { text: string };
-    assert.doesNotMatch(htmlValidators.text, /Cache validators/);
+    assert.match(htmlValidators.text, /Cache validators/);
 
     // 4. Conditional validation errors: multi-URL conditional & blank trimmed headers.
     await assert.rejects(

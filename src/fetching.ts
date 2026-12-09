@@ -1,5 +1,6 @@
-import { TargetPageError, textOfContent } from "./errors.js";
+import { InvalidRequestError, TargetPageError, textOfContent } from "./errors.js";
 import { bodyBlocks, cleanError, isRouteContentBlock, routeBlock, updateAutoMetadata, type Route } from "./provenance.js";
+import { escapeRegExp } from "./regex.js";
 import type { AutoQuality } from "./routes.js";
 import { safeSlice } from "./shape.js";
 
@@ -236,20 +237,20 @@ export function parseFetchUrls(args: Record<string, unknown>): string[] {
       if (trimmed) raw.push(trimmed);
     }
   }
-  if (raw.length === 0) throw new Error("fetch_auto requires an absolute http(s) URL");
+  if (raw.length === 0) throw new InvalidRequestError("fetch_auto requires an absolute http(s) URL");
   const normalized: string[] = [];
   for (const candidate of raw) {
     let parsed: URL;
     try {
       parsed = new URL(candidate);
     } catch {
-      throw new Error("fetch_auto requires an absolute http(s) URL");
+      throw new InvalidRequestError("fetch_auto requires an absolute http(s) URL");
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error("fetch_auto requires an http(s) URL");
+      throw new InvalidRequestError("fetch_auto requires an http(s) URL");
     }
     if (parsed.username || parsed.password) {
-      throw new Error("fetch_auto rejects URLs with embedded credentials");
+      throw new InvalidRequestError("fetch_auto rejects URLs with embedded credentials");
     }
     // Strip non-SPA #fragments (preserve #/ and #!) so url#a and url#b dedupe and hit cache cleanly.
     if (!parsed.hash.startsWith("#/") && !parsed.hash.startsWith("#!")) {
@@ -302,10 +303,6 @@ export function combineBatchFetch(
     structuredContent: { route: primaryRoute, searchAuto: auto, result: { urls, routes, pages, failed } },
     _meta: { searchToolkit: { route: primaryRoute, auto } },
   };
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function normalizeHeadingTitle(raw: string): string {

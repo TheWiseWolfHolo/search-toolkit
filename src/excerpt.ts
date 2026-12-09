@@ -1,3 +1,4 @@
+import { escapeRegExp } from "./regex.js";
 import { safeSlice, trimText } from "./shape.js";
 
 // Lines that are page furniture rather than content: copy buttons, anchors, table rules, TOC labels.
@@ -107,10 +108,6 @@ interface TermMatcher {
   regex: RegExp;
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function buildTermMatchers(terms: string[]): TermMatcher[] {
   const latinCount = terms.filter((term) => !IS_CJK_TERM.test(term)).length;
   const cjkCount = terms.length - latinCount;
@@ -157,6 +154,10 @@ interface Segment {
   index: number;
 }
 
+function trimExcerpt(text: string, max: number): string {
+  return max <= 2 ? safeSlice(text.trim(), 0, max) : trimText(text, max - 2);
+}
+
 /**
  * Fit an excerpt into `max` characters. When it is too long, keep the
  * sentences that mention the query (plus the opening one, which usually says
@@ -164,9 +165,11 @@ interface Segment {
  * original order, instead of only the head.
  */
 export function focusExcerpt(text: string, query: string | undefined, max: number): string {
+  if (max <= 0) return "";
   if (text.length <= max) return text;
+  if (max <= 4) return trimExcerpt(text, max);
   const terms = query ? queryTerms(query) : [];
-  if (!terms.length) return trimText(text, max);
+  if (!terms.length) return trimExcerpt(text, max);
   const matchers = buildTermMatchers(terms);
 
   const segments: Segment[] = [];
@@ -179,7 +182,7 @@ export function focusExcerpt(text: string, query: string | undefined, max: numbe
     const matchScore = matchScoreForText(segment.text, matchers);
     return { segment, matchScore };
   });
-  if (!scored.some((entry) => entry.matchScore > 0)) return trimText(text, max);
+  if (!scored.some((entry) => entry.matchScore > 0)) return trimExcerpt(text, max);
 
   const ranked = [...scored].sort((a, b) => {
     // Any matching segment strictly outranks a 0-hit opening segment.
@@ -193,7 +196,8 @@ export function focusExcerpt(text: string, query: string | undefined, max: numbe
   });
 
   const picked: Segment[] = [];
-  let used = 0;
+  // Each segment budgets three separator characters; the outer ellipses may use four.
+  let used = 1;
   let pickedMatches = 0;
   for (const entry of ranked) {
     if (entry.matchScore <= 0) {
@@ -212,7 +216,7 @@ export function focusExcerpt(text: string, query: string | undefined, max: numbe
     : 0;
   if (pickedMatches === 0 || (best && best.matchScore > pickedScore + 1e-9)) {
     if (best) return windowAroundMatch(best.segment.text, matchers, max);
-    return trimText(text, max);
+    return trimExcerpt(text, max);
   }
   picked.sort((a, b) => a.index - b.index);
   let output = "";
@@ -251,10 +255,10 @@ function windowAroundMatch(segment: string, matchers: TermMatcher[], max: number
       });
     }
   }
-  if (!occurrences.length) return trimText(segment, max);
+  if (!occurrences.length) return trimExcerpt(segment, max);
   occurrences.sort((a, b) => a.pos - b.pos || a.end - b.end);
 
-  const budget = Math.max(40, max - 4);
+  const budget = max - 4;
   const termCounts = new Map<number, number>();
   let distinctWeight = 0;
   let totalWeight = 0;

@@ -1,7 +1,7 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import {
-  abortError, CapabilityGateError, HttpError, InvalidRequestError, isAbortError, isPageFailure, isQuotaExhausted,
-  isTimeout, PlanLimitError, shouldFailoverProvider, statusFromError, textOfContent, ToolResultError,
+  abortError, classifyFailure, HttpError, InvalidRequestError, isQuotaExhausted,
+  shouldFailoverProvider, statusFromError, textOfContent, ToolResultError,
 } from "./errors.js";
 import { bodyText, isUsableFetchText } from "./fetching.js";
 import { eligibleSlots } from "./keys.js";
@@ -71,6 +71,7 @@ export interface RoutingContext {
     cooldownMs?: number,
     latencyMs?: number,
   ) => void;
+  noteLatency: (provider: string, elapsedMs: number, capability: AutoCapability) => void;
 }
 
 const KEYLESS_PROVIDER_NAMES = ["parallel_mcp", "you_mcp", "tavily_keyless", "firecrawl_mcp"] as const;
@@ -159,9 +160,7 @@ export function eligibleBuckets(
     });
   // Healthy providers first, then ones failing repeatedly or running persistently slow right now,
   // then ones left only with exhausted keys (worth one last try); cooling providers are kept separate.
-  const scores = ctx.rotation.providerFailureScores(capability);
-  const cooldowns = ctx.rotation.providerCooldowns(capability);
-  const latencies = ctx.rotation.providerLatencies(capability);
+  const { failureScores: scores, cooldowns, latencies } = ctx.rotation.providerHealthSnapshot(capability);
   const slowThreshold = SLOW_LATENCY_MS[capability];
   const ready: RoutedCandidate[] = [];
   const flaky: RoutedCandidate[] = [];
@@ -290,29 +289,31 @@ export async function runChain(
       return {};
     }
     const { error } = outcome;
-    if (isAbortError(error, signal)) throw error;
+    const failure = classifyFailure(error, signal ? { signal } : undefined);
+    if (failure.kind === "caller_abort") throw error;
+    if (error instanceof InvalidRequestError || failure.kind === "policy_block") throw error;
     lastError = error;
-    const status = statusFromError(error);
+    const status = failure.status;
     const isZeroCostProbe = toolName === "direct_markdown_fetch";
-    const skippedProbe = isZeroCostProbe && shouldFailoverProvider(error);
+    const skippedProbe = isZeroCostProbe && failure.failoverProvider;
+    const failover = failure.failoverProvider || spec.failover?.(error) === true;
     attempts.push({
       ...base,
       outcome: skippedProbe ? "skipped" : "error",
       ...(status ? { status } : {}),
     });
     if (!skippedProbe) {
-      const failover = shouldFailoverProvider(error) || spec.failover?.(error) === true;
       if (!failover || !consumeFetchProbeBudget(toolName)) realAttempts += 1;
-      if (shouldPenalizeProvider(error)) {
+      if (failure.penalizeProvider) {
         ctx.noteOutcome(provider, true, spec.capability, keylessCooldownMs(error, isKeyless));
       }
-      if (isQuotaExhausted(error)) {
+      if (failure.kind === "quota_exhausted") {
         providerExhausted.add(provider);
-      } else if (isProviderWideFault(error, status)) {
+      } else if (failure.providerWide) {
         providerWideFailed.add(provider);
       }
     }
-    if (!shouldFailoverProvider(error) && !spec.failover?.(error)) {
+    if (!failover) {
       return { fatal: autoFailure(error, attempts, spec.tool) };
     }
     return {};
@@ -383,6 +384,7 @@ export async function runChain(
     }
 
     const primaryLink = linkAbortController(signal);
+    const primaryStartedAt = Date.now();
     const primaryPromise = executeLeg(entry, primaryLink.controller.signal);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const hedgeTrigger = new Promise<"hedge">((resolve) => {
@@ -406,6 +408,10 @@ export async function runChain(
       continue;
     }
 
+    if (signal?.aborted) {
+      primaryLink.detach();
+      throw abortError(signal.reason);
+    }
     // Primary exceeded hedgeAfterMs; launch a speculative backup from a distinct source if one is still eligible.
     const backupIdx = findHedgeBackupIndex(idx, entry);
     if (backupIdx < 0) {
@@ -437,7 +443,9 @@ export async function runChain(
           backupLink.controller.abort(new Error("hedged primary won"));
           return finishSuccess(winner.res, { hedged: true });
         }
+        const elapsedMs = Date.now() - primaryStartedAt;
         primaryLink.controller.abort(new Error("hedged backup won"));
+        ctx.noteLatency(entry.binding.provider, elapsedMs, spec.capability);
         return finishSuccess(winner.res, { hedged: true, hedgedAgainst: entry.binding.provider });
       }
 
@@ -452,6 +460,10 @@ export async function runChain(
       const secondFatal = secondOutcome.kind !== "aborted_hedge" ? recordNonSuccess(secondOutcome).fatal : undefined;
       // Only stop early with a non-failover error if neither leg produced a failover-eligible fault.
       if (firstFatal && secondFatal) throw secondFatal;
+    } catch (error) {
+      primaryLink.controller.abort(error);
+      backupLink.controller.abort(error);
+      throw error;
     } finally {
       primaryLink.detach();
       backupLink.detach();
@@ -497,11 +509,11 @@ export async function crossCheck(
 
   const callTimed = async (entry: RoutedCandidate) => {
     const startedAt = Date.now();
-    const value = await entry.binding.call(
+    const raw = await entry.binding.call(
       adaptCandidateArguments(entry.binding.exposed, entry.candidate.nativeArguments ?? {}),
       routeCallOptions(ctx.config, entry.binding, signal),
     );
-    return { value, latencyMs: Math.max(0, Date.now() - startedAt) };
+    return { value: raw, latencyMs: Math.max(0, Date.now() - startedAt) };
   };
 
   const settled = await Promise.allSettled(pair.map((entry) => callTimed(entry)));
@@ -521,30 +533,33 @@ export async function crossCheck(
     const { provider, upstreamName, exposed } = entry.binding;
     const isKeyless = (ctx.config.providers[provider]?.keys.length ?? 0) === 0;
     const base = { provider, tool: exposed.name, candidateRank: entry.candidateRank };
-    if (outcome.status === "rejected") {
-      history.lastError = outcome.reason;
-      errors.push(outcome.reason);
-      const status = statusFromError(outcome.reason);
+    const recordFailure = (error: unknown): void => {
+      history.lastError = error;
+      errors.push(error);
+      const failure = classifyFailure(error, signal ? { signal } : undefined);
+      const status = failure.status;
       history.attempts.push({ ...base, outcome: "error", ...(status ? { status } : {}) });
       failed.push(provider);
-      if (shouldPenalizeProvider(outcome.reason)) {
-        ctx.noteOutcome(provider, true, spec.capability, keylessCooldownMs(outcome.reason, isKeyless));
+      if (failure.penalizeProvider) {
+        ctx.noteOutcome(provider, true, spec.capability, keylessCooldownMs(error, isKeyless));
       }
+    };
+    if (outcome.status === "rejected") {
+      recordFailure(outcome.reason);
       return;
     }
     const { value, latencyMs } = outcome.value;
     if (isToolErrorResult(value)) {
-      const toolErr = new ToolResultError(textOfContent(bodyBlocks(value)).slice(0, 500), bodyBlocks(value));
-      history.lastError = toolErr;
-      errors.push(toolErr);
-      history.attempts.push({ ...base, outcome: "error" });
-      failed.push(provider);
-      if (shouldPenalizeProvider(toolErr)) {
-        ctx.noteOutcome(provider, true, spec.capability, keylessCooldownMs(toolErr, isKeyless));
-      }
+      recordFailure(new ToolResultError(textOfContent(bodyBlocks(value)).slice(0, 500), bodyBlocks(value)));
       return;
     }
-    const filtered = spec.transform ? spec.transform(value, provider) : value;
+    let filtered: unknown;
+    try {
+      filtered = spec.transform ? spec.transform(value, provider) : value;
+    } catch (error) {
+      recordFailure(error);
+      return;
+    }
     const items = itemsOf(filtered) as SearchItem[] | undefined;
     if (!items) {
       const shapeErr = new Error(`${exposed.name} returned no structured search results`);
@@ -610,24 +625,6 @@ export async function crossCheck(
       _meta: { searchToolkit: { route, auto } },
     },
   };
-}
-
-export function isLocalNoHealthySlotsError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error);
-  return /has no healthy key slots available/i.test(msg);
-}
-
-export function shouldPenalizeProvider(error: unknown): boolean {
-  if (error instanceof PlanLimitError || error instanceof CapabilityGateError || error instanceof InvalidRequestError) return false;
-  if (isLocalNoHealthySlotsError(error)) return false;
-  return shouldFailoverProvider(error) && !isPageFailure(error);
-}
-
-export function isProviderWideFault(error: unknown, status: number | undefined): boolean {
-  if (isPageFailure(error) || error instanceof PlanLimitError || error instanceof CapabilityGateError) return false;
-  if (isTimeout(error)) return true;
-  if (status !== undefined) return status === 401 || status === 429 || status === 434 || status >= 500;
-  return shouldFailoverProvider(error);
 }
 
 export function isBetterFallback(candidate: unknown, current: unknown): boolean {

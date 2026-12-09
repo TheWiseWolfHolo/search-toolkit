@@ -2,7 +2,7 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { HttpError } from "../../errors.js";
 import type { ProviderConfig } from "../../types.js";
 import {
-  endpointOf, rateLimitWindows, READ_ONLY_OPEN, requestJson, searchTool, timeoutOf,
+  endpointOf, getJson, rateLimitWindows, READ_ONLY_OPEN, requestJson, searchTool, timeoutOf,
   type RestAdapter, type RestAdapterContext,
 } from "../base.js";
 import { normalizeBraveImage, normalizeItem, numberArg, stringArg } from "../normalize.js";
@@ -142,11 +142,9 @@ export class BraveAdapter implements RestAdapter {
         if (typeof goggle === "string" && goggle) url.searchParams.append("goggles", goggle);
       }
     }
-    const data = await requestJson(url.toString(), {
-      headers: { Accept: "application/json", "X-Subscription-Token": key },
-    }, {
+    const data = await getJson(url.toString(), { Accept: "application/json", "X-Subscription-Token": key }, {
       timeoutMs: timeoutOf(config, 15_000),
-      ...(context?.signal ? { signal: context.signal } : {}),
+      signal: context?.signal,
       onHeaders: (headers) => observeBraveQuota(headers, context),
     });
     const container = data[kind] as Record<string, unknown> | undefined;
@@ -174,11 +172,9 @@ export class BraveAdapter implements RestAdapter {
       if (value) url.searchParams.set(target, value);
     }
     if (typeof args.spellcheck === "boolean") url.searchParams.set("spellcheck", String(args.spellcheck));
-    const data = await requestJson(url.toString(), {
-      headers: { Accept: "application/json", "X-Subscription-Token": key },
-    }, {
+    const data = await getJson(url.toString(), { Accept: "application/json", "X-Subscription-Token": key }, {
       timeoutMs: timeoutOf(config, 15_000),
-      ...(context?.signal ? { signal: context.signal } : {}),
+      signal: context?.signal,
       onHeaders: (headers) => observeBraveQuota(headers, context),
     });
     return { items: Array.isArray(data.results) ? data.results.slice(0, limit).map(normalizeBraveImage) : [] };

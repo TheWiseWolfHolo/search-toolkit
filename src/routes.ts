@@ -1,4 +1,7 @@
 import type { KeylessPolicy } from "./config.js";
+import { cleanDomains } from "./url-utils.js";
+
+export { cleanDomains } from "./url-utils.js";
 
 export type AutoMode = "general" | "exact" | "current" | "official" | "context" | "scholar" | "code";
 export type AutoQuality = "balanced" | "max";
@@ -22,26 +25,6 @@ function autoFreshness(value: unknown): AutoFreshness {
 
 function explicitFreshness(value: unknown): AutoFreshness | undefined {
   return value === "day" || value === "week" || value === "month" || value === "year" ? value : undefined;
-}
-
-/**
- * Domains as given, minus scheme, query, and trailing slashes. A path prefix
- * ("github.com/modelcontextprotocol") is kept: site: operators and path-aware
- * native filters honour it.
- */
-export function cleanDomains(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value
-    .map((item) => {
-      const stripped = String(item ?? "").trim().replace(/^https?:\/\//i, "").replace(/[?#].*$/, "").replace(/\/+$/, "");
-      if (!stripped) return "";
-      const slash = stripped.indexOf("/");
-      // Preserve path case (e.g. reddit.com/r/LocalLLaMA); only hostnames are case-insensitive.
-      return slash >= 0
-        ? `${stripped.slice(0, slash).toLowerCase()}${stripped.slice(slash)}`
-        : stripped.toLowerCase();
-    })
-    .filter(Boolean);
 }
 
 /** Native domain filters take hosts; a path prefix there would match nothing. */
@@ -638,6 +621,15 @@ export function fetchCandidates(
       ...(keyless?.has("firecrawl_mcp") ? [firecrawlMcp] : []),
       ...(keyless?.has("tavily_keyless") ? [tavilyKeyless] : []),
       ...(keyless?.has("you_mcp") ? [youMcp] : []),
+    ];
+  }
+  if (keylessPolicy === "prefer") {
+    return [
+      directMarkdown, ...(keyless?.has("parallel_mcp") ? [parallelMcp] : []),
+      ...(keyless?.has("firecrawl_mcp") ? [firecrawlMcp] : []),
+      ...(keyless?.has("tavily_keyless") ? [tavilyKeyless] : []),
+      ...(keyless?.has("you_mcp") ? [youMcp] : []),
+      exa, deepseek, vercelDeepseek, tavily, parallel, tinyfish, you, octen, firecrawl, linkup, querit, anysearch,
     ];
   }
   return [

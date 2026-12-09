@@ -18,12 +18,12 @@
 
 | 模式 | 适用 | 英文查询 | 中文查询 |
 | --- | --- | --- | --- |
-| `general` | 日常查询 | (Parallel MCP*) -> Parallel -> Serper -> Exa Lite -> You.com -> (You.com MCP*) -> Octen -> Brave -> (Tavily Keyless*) -> Tavily -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel -> Vercel Parallel Fast -> Tavily |
+| `general` | 日常查询 | (Parallel MCP*) -> Parallel -> Serper -> Exa Lite -> You.com -> (You.com MCP*) -> Octen -> Brave -> (Tavily Keyless*) -> Tavily -> DeepSeek -> Vercel DeepSeek -> Querit -> Vercel Parallel Fast | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel -> Vercel Parallel Fast -> Tavily -> Querit |
 | `exact` | 带引号的原文、报错信息 | Parallel -> Brave -> Exa Auto（仅限带引号短语并逐条核验）-> Serper -> You.com -> Tavily -> DeepSeek -> Vercel DeepSeek | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel |
 | `official` | 厂商、产品、政府官网 | Exa Lite -> Brave -> Serper -> You.com -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Exa Lite -> Serper -> DeepSeek -> Vercel DeepSeek -> Parallel -> Brave |
 | `current` | 新闻 | You.com（`preferNews`）-> Exa 新闻 -> Octen News（`octen_news_search`）-> Serper News -> Brave News -> Tavily 新闻 -> DeepSeek -> Vercel DeepSeek | Exa 新闻 -> You.com（`preferNews`）-> Octen News（`octen_news_search`）-> Serper News -> Brave News -> Tavily 新闻 -> DeepSeek -> Vercel DeepSeek |
 | `scholar` | 论文、预印本、综述 | Exa Lite（`category: publication`）-> Parallel -> You.com -> Serper Scholar -> Vercel Parallel Fast | 同左 |
-| `code` | 代码仓库、示例、API 用法 | Exa Lite（`includeDomains: github.com`）-> Parallel -> Serper -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | 同左 |
+| `code` | 代码仓库、示例、API 用法 | Exa Lite（`includeDomains: github.com`）-> Parallel -> Serper -> Querit -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | 同左 |
 | `context` | 限定 token 预算的 grounding 片段 | Brave LLM Context -> Parallel -> You.com -> Tavily -> DeepSeek -> Vercel DeepSeek | 同左 |
 
 \* 已启用的免 Key 渠道（`parallel_mcp`、`you_mcp`、`tavily_keyless`）仅在 balanced 英文 `general` 下参与无域名/无时间过滤、`limit <= 10` 的 3 到 6 词短查询（不超过 200 字符）。

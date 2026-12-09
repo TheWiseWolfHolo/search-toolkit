@@ -7,6 +7,7 @@ import {
   HttpError,
   isAbortError,
   isConnectionFailure,
+  isPolicyBlock,
   keyFaultStatusFromToolText,
   statusFromError,
   TargetPageError,
@@ -111,18 +112,22 @@ export class UpstreamMcpProvider {
   /** Wrap discovered upstream tools as exposed bindings; descriptions are shaped later by the toolkit. */
   bindingsFor(discovered: Tool[]): ToolBinding[] {
     // outputSchema is dropped: results are rewritten into this server's own shape, which would not match it.
-    return filterUpstreamTools(this.name, this.config, discovered).map(({ outputSchema: _upstreamShape, ...tool }) => ({
-      provider: this.name,
-      upstreamName: tool.name,
-      exposed: {
-        ...tool,
-        name: `${this.name}_${sanitizeName(tool.name)}`,
-        title: tool.title ? `${this.name}: ${tool.title}` : `${this.name}: ${tool.name}`,
-        description: tool.description ?? "",
-        annotations: safeToolAnnotations(tool),
-      },
-      call: async (arguments_: Record<string, unknown>, options?: CallOptions) => this.call(tool.name, arguments_, options),
-    }));
+    return filterUpstreamTools(this.name, this.config, discovered).map(({ outputSchema: _upstreamShape, ...tool }) => {
+      const annotations = safeToolAnnotations(tool);
+      const idempotent = annotations?.readOnlyHint === true || annotations?.idempotentHint === true;
+      return {
+        provider: this.name,
+        upstreamName: tool.name,
+        exposed: {
+          ...tool,
+          name: `${this.name}_${sanitizeName(tool.name)}`,
+          title: tool.title ? `${this.name}: ${tool.title}` : `${this.name}: ${tool.name}`,
+          description: tool.description ?? "",
+          annotations,
+        },
+        call: async (arguments_: Record<string, unknown>, options?: CallOptions) => this.call(tool.name, arguments_, idempotent, options),
+      };
+    });
   }
 
   async close(): Promise<void> {
@@ -171,6 +176,7 @@ export class UpstreamMcpProvider {
       } catch (error) {
         lastError = error;
         await this.dropClient(selection, pending);
+        if (isPolicyBlock(error)) throw error;
         const status = statusFromError(error);
         if (status === 401 || status === 402 || status === 403 || status === 429 || status === 432 || status === 433 || status === 434) {
           this.safeRecord(selection, {
@@ -187,10 +193,10 @@ export class UpstreamMcpProvider {
     throw lastError;
   }
 
-  private call(upstreamName: string, arguments_: Record<string, unknown>, options: CallOptions = {}): Promise<unknown> {
+  private call(upstreamName: string, arguments_: Record<string, unknown>, idempotent: boolean, options: CallOptions = {}): Promise<unknown> {
     if (options.signal?.aborted) return Promise.reject(abortError(options.signal.reason));
     if (this.config.keys.length === 0 && this.config.integration.kind === "remote_mcp" && this.config.integration.auth.kind === "none") {
-      return this.callWith({ provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" }, upstreamName, arguments_, false, options.signal);
+      return this.callWith({ provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" }, upstreamName, arguments_, false, idempotent, options.signal);
     }
     return callWithRotation(
       this.rotation,
@@ -198,10 +204,11 @@ export class UpstreamMcpProvider {
       this.config,
       {
         tools: [upstreamName, `${this.name}_${sanitizeName(upstreamName)}`],
+        idempotent,
         ...(options.slot !== undefined ? { pin: options.slot } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       },
-      (selection) => this.callWith(selection, upstreamName, arguments_, true, options.signal),
+      (selection) => this.callWith(selection, upstreamName, arguments_, true, idempotent, options.signal),
     );
   }
 
@@ -218,13 +225,15 @@ export class UpstreamMcpProvider {
     upstreamName: string,
     arguments_: Record<string, unknown>,
     trackRotation: boolean,
+    idempotent: boolean,
     signal?: AbortSignal,
   ): Promise<unknown> {
     if (signal?.aborted) throw abortError(signal.reason);
     const started = performance.now();
     const intent = inferToolIntent(upstreamName);
     try {
-      const result = await this.invoke(selection, upstreamName, arguments_, signal);
+      const result = await this.invoke(selection, upstreamName, arguments_, idempotent, signal);
+      if (signal?.aborted) throw abortError(signal.reason);
       const latencyMs = Math.round(performance.now() - started);
       if (result.isError) {
         const text = textOfContent(result.content);
@@ -244,7 +253,7 @@ export class UpstreamMcpProvider {
     } catch (rawError) {
       if (isAbortError(rawError, signal)) throw rawError;
       const latencyMs = Math.round(performance.now() - started);
-      let error = normalizeFetchRpcError(rawError, intent);
+      let error = isPolicyBlock(rawError) ? rawError : normalizeFetchRpcError(rawError, intent);
       const httpStatus = statusFromError(error);
       if (this.name === "anysearch" && httpStatus === 402) {
         error = new HttpError(ANYSEARCH_SCRUBBED_402, 402);
@@ -267,6 +276,7 @@ export class UpstreamMcpProvider {
     selection: KeySelection,
     upstreamName: string,
     arguments_: Record<string, unknown>,
+    idempotent: boolean,
     signal?: AbortSignal,
   ) {
     const connectTimeout = this.connectTimeoutMs();
@@ -292,8 +302,9 @@ export class UpstreamMcpProvider {
         );
       } catch (error) {
         if (isAbortError(error, signal)) throw error;
-        if (attempt > 0 || !isConnectionFailure(error)) throw error;
+        if (!isConnectionFailure(error)) throw error;
         await this.dropClient(selection, pending);
+        if (!idempotent || attempt > 0) throw error;
       } finally {
         this.endUse(selection, pending, entry);
       }

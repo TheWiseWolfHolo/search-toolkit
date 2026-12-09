@@ -1,0 +1,346 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import { CONSUMED_OPTIONS, type KeylessPolicy } from "../src/config.js";
+import { adapterFor, REST_ADAPTER_NAMES } from "../src/rest/adapters.js";
+import { autoCandidates, fetchCandidates, type AutoMode, type AutoQuality } from "../src/routes.js";
+import type { ProviderConfig } from "../src/types.js";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const read = (path: string) => readFileSync(join(root, path), "utf8");
+const failures: string[] = [];
+const counts: Record<string, number> = {};
+const modes: AutoMode[] = ["general", "exact", "current", "official", "context", "scholar", "code"];
+const qualities: AutoQuality[] = ["balanced", "max"];
+const policies: KeylessPolicy[] = ["prefer", "standard", "fallback"];
+const allKeyless = new Set(["direct_markdown", "parallel_mcp", "firecrawl_mcp", "tavily_keyless", "you_mcp"]);
+const cases = [
+  { query: "web platform release notes" },
+  { query: "软件开发指南" },
+  { query: "軟體開發指南" },
+  { query: '"release notes"' },
+  { query: "release notes", includeDomains: ["github.com/org"], excludeDomains: ["example.com"] },
+  { query: "release notes", freshness: "day" },
+];
+
+function check(condition: unknown, detail: string): void {
+  if (!condition) failures.push(detail);
+}
+
+function tableRows(doc: string, heading: string): string[][] {
+  const start = doc.indexOf(heading);
+  if (start === -1) {
+    failures.push(`Missing Markdown heading: ${heading}`);
+    return [];
+  }
+  return doc.slice(start + heading.length).split(/^#+ /m, 1)[0]!
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("|"))
+    .slice(2)
+    .map((line) => line.split("|").slice(1, -1).map((cell) => cell.trim()));
+}
+
+function at(file: string, source: string, index: number): string {
+  return `${file}:${source.slice(0, index).split("\n").length}`;
+}
+
+// Preserve offsets and newlines while hiding comments and literal text from the source scans.
+function codeOnly(source: string): string {
+  const file = ts.createSourceFile("source.ts", source, ts.ScriptTarget.Latest);
+  // The parser tells the scanner which slashes and closing braces belong to literals.
+  const regexStarts = new Set<number>();
+  const templateContinuations = new Set<number>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isRegularExpressionLiteral(node)) regexStarts.add(node.getStart(file));
+    if (ts.isTemplateSpan(node)) templateContinuations.add(node.literal.getStart(file));
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, source);
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (let token = scanner.scan(); token !== ts.SyntaxKind.EndOfFileToken; token = scanner.scan()) {
+    const start = scanner.getTokenStart();
+    if (regexStarts.has(start)) token = scanner.reScanSlashToken();
+    if (templateContinuations.has(start)) token = scanner.reScanTemplateToken(false);
+    const end = scanner.getTokenEnd();
+    switch (token) {
+      case ts.SyntaxKind.SingleLineCommentTrivia:
+      case ts.SyntaxKind.MultiLineCommentTrivia:
+      case ts.SyntaxKind.StringLiteral:
+      case ts.SyntaxKind.RegularExpressionLiteral:
+      case ts.SyntaxKind.NoSubstitutionTemplateLiteral:
+      case ts.SyntaxKind.TemplateHead:
+      case ts.SyntaxKind.TemplateMiddle:
+      case ts.SyntaxKind.TemplateTail: {
+        // Keep the braces of ${...} so argument scans still see the interpolation nesting.
+        const from = token === ts.SyntaxKind.TemplateMiddle || token === ts.SyntaxKind.TemplateTail ? start + 1 : start;
+        const to = token === ts.SyntaxKind.TemplateHead || token === ts.SyntaxKind.TemplateMiddle ? end - 1 : end;
+        chunks.push(source.slice(cursor, from), source.slice(from, to).replace(/[^\r\n]/g, " "));
+        cursor = to;
+        break;
+      }
+    }
+  }
+  return chunks.join("") + source.slice(cursor);
+}
+
+function checkSourceScanner(): void {
+  const source = [
+    "const pattern = /(https?:\\/\\/[^\\s)>\"']+|`[^`]+`|fetch\\(hidden\\))/g;",
+    "const value = total / config.options.divisor;",
+    "// fetch(hidden); config.options.hidden;",
+    "/* fetch(hidden); config.options.hidden; */",
+    "const text = 'fetch(hidden); config.options.hidden;';",
+    "const template = `fetch(hidden) ${fetch(url, { signal })} config.options.hidden ${`nested ${config.options.visible}`} fetch(hidden)`;",
+  ].join("\r\n");
+  const code = codeOnly(source);
+  check(code.length === source.length && code.split("\r\n").length === source.split("\r\n").length,
+    "Source scanner must preserve offsets and line breaks");
+  check(!code.includes("hidden"), "Source scanner must mask comments, strings, regexes, and template text");
+  for (const expression of ["config.options.divisor", "fetch(url, { signal })", "config.options.visible"]) {
+    check(code.indexOf(expression) === source.indexOf(expression), `Source scanner skipped executable code: ${expression}`);
+  }
+}
+
+// Split call arguments or object properties, ignoring commas in nested expressions.
+function topLevelParts(code: string, start: number): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let partStart = start;
+  for (let index = start; index < code.length; index += 1) {
+    const char = code[index]!;
+    if (depth === 0 && (char === "," || ")]}".includes(char))) {
+      parts.push(code.slice(partStart, index).trim());
+      partStart = index + 1;
+      if (char !== ",") return parts;
+    } else if ("([{".includes(char)) {
+      depth += 1;
+    } else if (")]}".includes(char)) {
+      depth -= 1;
+    }
+  }
+  return parts;
+}
+
+function checkSources(): void {
+  const providerDir = "src/rest/providers";
+  const files = readdirSync(join(root, providerDir)).filter((name) => name.endsWith(".ts")).sort();
+  const documentedOptions = new Map(
+    tableRows(read("docs/operator-guide.md"), "### Provider Options").map(([adapter, options]) => [
+      adapter?.replaceAll("`", ""),
+      new Set(Array.from((options ?? "").replace(/\([^)]*\)/g, "").matchAll(/`(\w+)`/g), ([, name]) => name)),
+    ]),
+  );
+  let optionReads = 0;
+  let networkCalls = 0;
+  for (const file of [...files.map((name) => `${providerDir}/${name}`), "src/quota.ts", "src/rest/base.ts"]) {
+    const code = codeOnly(read(file));
+    if (file.startsWith(providerDir)) {
+      const adapter = file.slice(providerDir.length + 1, -3).replaceAll("-", "_");
+      const providerOptions = String.raw`\bconfig\s*(?:\?\.|\.)\s*options\b`;
+      const aliases = new Set(Array.from(
+        code.matchAll(new RegExp(String.raw`\bconst\s+(\w+)\s*=\s*${providerOptions}(?!\s*(?:\?\.|\.|\[))`, "g")),
+        ([, alias]) => alias!,
+      ));
+      const receiver = [providerOptions, ...Array.from(aliases, (alias) => String.raw`\b${alias}\b`)].join("|");
+      const reads = new RegExp(String.raw`(?:${receiver})\s*(?:\?\.|\.)\s*([a-zA-Z_$][\w$]*)`, "g");
+      for (const match of code.matchAll(reads)) {
+        const key = match[1]!;
+        const location = at(file, code, match.index);
+        check(CONSUMED_OPTIONS[adapter]?.includes(key), `${location}: ${adapter}.${key} missing from CONSUMED_OPTIONS`);
+        check(documentedOptions.get(adapter)?.has(key), `${location}: ${adapter}.${key} missing from the Provider Options table`);
+        optionReads += 1;
+      }
+    }
+    for (const call of code.matchAll(/(?<![\w$.])(?:globalThis\s*\.\s*)?fetch\s*\(/g)) {
+      // An adapter method declaration named fetch is not the global network API.
+      if (/\b(?:async|private|public|protected)\s*$/.test(code.slice(0, call.index))) continue;
+      const [, init] = topLevelParts(code, call.index + call[0].length);
+      const hasSignal = init?.startsWith("{")
+        && topLevelParts(init, 1).some((property) => /^signal\s*(?::|$)/.test(property));
+      check(hasSignal, `${at(file, code, call.index)}: fetch() requires a signal in its request options`);
+      networkCalls += 1;
+    }
+  }
+  for (const [adapter, keys] of Object.entries(CONSUMED_OPTIONS)) {
+    for (const key of keys) {
+      check(documentedOptions.get(adapter)?.has(key), `CONSUMED_OPTIONS[${adapter}]: ${key} missing from the Provider Options table`);
+    }
+  }
+  counts.optionReads = optionReads;
+  counts.rawFetchCalls = networkCalls;
+}
+
+function checkAutoRouting(): void {
+  let combinations = 0;
+  for (const mode of modes) {
+    for (const quality of qualities) {
+      for (const keylessPolicy of policies) {
+        for (const args of cases) {
+          for (const { name } of autoCandidates(mode, quality, args, allKeyless, keylessPolicy)) {
+            check(name !== "doubao_search" && !name.startsWith("grok_"),
+              `Automatic route selected manual-only ${name}: ${JSON.stringify({ mode, quality, keylessPolicy, ...args })}`);
+          }
+          combinations += 1;
+        }
+      }
+    }
+  }
+  const fetchers = fetchCandidates("balanced", { url: "https://example.com" }, allKeyless, "prefer").map(({ name }) => name);
+  const keylessFetchers = new Set([
+    "direct_markdown_fetch", "parallel_mcp_web_fetch", "firecrawl_mcp_firecrawl_scrape",
+    "tavily_keyless_fetch", "you_mcp_you_extract",
+  ]);
+  const firstPaid = fetchers.findIndex((name) => !keylessFetchers.has(name));
+  for (const name of keylessFetchers) {
+    const index = fetchers.indexOf(name);
+    check(index !== -1 && firstPaid !== -1 && index < firstPaid,
+      `Balanced prefer fetch: ${name} is missing or follows a paid reader (${fetchers.join(", ")})`);
+  }
+  counts.searchRouteCombinations = combinations;
+  counts.keylessFetchers = keylessFetchers.size;
+}
+
+type RestAdapterName = (typeof REST_ADAPTER_NAMES)[number];
+const resultLimits: Partial<Record<RestAdapterName, Record<string, number>>> = {
+  doubao: { doubao_search: 50 },
+  octen: { octen_search: 100, octen_news_search: 100 },
+  deepseek: { deepseek_search: 50 },
+  brave: { brave_web_search: 20, brave_news_search: 20, brave_image_search: 200 },
+  serper: { serper_search: 20, serper_news: 20, serper_images: 20, serper_scholar: 20 },
+  parallel: { parallel_search: 20, parallel_image_search: 20 },
+  you: { you_search: 20 },
+  querit: { querit_search: 20 },
+  tinyfish: { tinyfish_search: 20 },
+  jina: { jina_search: 20 },
+  tavily_keyless: { tavily_keyless_search: 20 },
+  vercel_gateway: { vercel_deepseek_search: 50, vercel_parallel_fast: 20 },
+};
+const adaptersWithoutResultLimits = new Set<RestAdapterName>(["direct_markdown", "grok"]);
+// Lens is a URL-based reverse lookup; its output cap is covered in quality.test.ts.
+const excludedResultLimitTools = new Set(["serper_lens"]);
+
+async function checkResultLimits(): Promise<void> {
+  let limitFields = 0;
+  const originalFetch = globalThis.fetch;
+  try {
+    for (const adapterName of REST_ADAPTER_NAMES) {
+      const limits = resultLimits[adapterName] ?? {};
+      check(Object.keys(limits).length > 0 || adaptersWithoutResultLimits.has(adapterName),
+        `${adapterName}: declare its result limit contracts or mark it as having none`);
+      const adapter = adapterFor(adapterName);
+      const config: ProviderConfig = {
+        enabled: true, auto: [], keys: [],
+        integration: { kind: "rest", adapter: adapterName },
+      };
+      const tools = adapter.tools(adapterName, config);
+      for (const [name, expected] of Object.entries(limits)) {
+        const properties = tools.find((tool) => tool.name === name)?.inputSchema.properties;
+        const fields = ["limit", "maxResults"].filter((field) => properties?.[field] !== undefined);
+        check(fields.length > 0, `${name}: missing limit or maxResults schema property`);
+        const rows = Array.from({ length: expected + 1 }, (_, index) => ({
+          url: `https://example.com/${index}`, Url: `https://example.com/${index}`, title: `Result ${index}`,
+        }));
+        const payloads: Partial<Record<RestAdapterName, unknown>> = {
+          doubao: { Result: { WebResults: rows } },
+          octen: { code: 0, data: { results: rows } },
+          you: { results: { web: rows } },
+          querit: { results: { result: rows } },
+          serper: { organic: rows, news: rows, images: rows },
+          vercel_gateway: { content: [{ type: "tool-result", output: { results: rows } }] },
+        };
+        const payload = payloads[adapterName] ?? { results: rows };
+        for (const field of fields) {
+          const maximum = (properties?.[field] as { maximum?: number })?.maximum;
+          check(maximum === expected, `${name}.${field}: schema maximum ${maximum}, expected ${expected}`);
+          globalThis.fetch = async () => Response.json(payload);
+          try {
+            const output = await adapter.call(name, {
+              query: "invariant fixture",
+              [field]: expected,
+            }, "offline-invariant-key", config) as { items?: unknown[] };
+            check(output.items?.length === expected,
+              `${name}.${field}: runtime returned ${output.items?.length} items at contract maximum ${expected}`);
+          } catch (error) {
+            failures.push(`${name}.${field}: runtime rejected the contract maximum ${expected}: ${String(error)}`);
+          }
+          limitFields += 1;
+        }
+      }
+      for (const tool of tools) {
+        const properties = tool.inputSchema.properties;
+        if (properties && ("limit" in properties || "maxResults" in properties) && !excludedResultLimitTools.has(tool.name)) {
+          check(Object.hasOwn(limits, tool.name), `${tool.name}: result limit contract missing from check-invariants.ts`);
+        }
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  counts.restAdapters = REST_ADAPTER_NAMES.length;
+  counts.resultLimitFields = limitFields;
+}
+
+const routeLabels: Record<string, RegExp> = {
+  brave_news_search: /^Brave News$/,
+  brave_llm_context: /^Brave LLM Context$/,
+  brave_web_search: /^Brave$/,
+  deepseek_search: /^DeepSeek$/,
+  exa_web_search_exa: /^Exa (Lite|Auto)$/,
+  exa_web_search_advanced_exa: /^Exa (Lite|Auto)( news)?$/,
+  octen_search: /^Octen$/,
+  octen_news_search: /^Octen News$/,
+  parallel_search: /^Parallel( Fast| Basic)?$/,
+  parallel_mcp_web_search: /^Parallel MCP$/,
+  querit_search: /^Querit$/,
+  serper_search: /^Serper$/,
+  serper_news: /^Serper News$/,
+  serper_scholar: /^Serper Scholar$/,
+  tavily_tavily_search: /^Tavily( Basic| news)?$/,
+  tavily_keyless_search: /^Tavily Keyless$/,
+  vercel_deepseek_search: /^Vercel DeepSeek$/,
+  vercel_parallel_fast: /^Vercel Parallel Fast$/,
+  you_search: /^You( highlights)?$/,
+  you_mcp_you_search: /^You\.com MCP$/,
+};
+
+function routingLabels(cell: string): string[] {
+  return cell.split("->").map((entry) => entry.trim().replace(/^\(/, "").split(/\s*\(|,|\*|\)/, 1)[0]!.trim());
+}
+
+function checkRoutingReference(): void {
+  const rows = tableRows(read("skills/search-toolkit/references/provider-routing.md"), "### Mode Order");
+  let documentedRoutes = 0;
+  for (const mode of modes) {
+    const row = rows.find(([name]) => name === `\`${mode}\``);
+    if (!row?.[2] || !row[3]) {
+      failures.push(`provider-routing.md: missing English or Chinese Mode Order for ${mode}`);
+      continue;
+    }
+    for (const [lang, cell, query] of [
+      ["EN", row[2], mode === "exact" ? '"exact release note"' : cases[0]!.query],
+      ["ZH", row[3] === "Same" ? row[2] : row[3], cases[1]!.query],
+    ] as const) {
+      const labels = routingLabels(cell);
+      for (const quality of qualities) {
+        for (const { name } of autoCandidates(mode, quality, { query }, allKeyless)) {
+          check(labels.some((label) => routeLabels[name]?.test(label)),
+            `provider-routing.md: ${mode} (${lang}, ${quality}) is missing automatic route ${name}`);
+          documentedRoutes += 1;
+        }
+      }
+    }
+  }
+  counts.documentedRouteChecks = documentedRoutes;
+}
+
+checkSourceScanner();
+checkSources();
+checkAutoRouting();
+await checkResultLimits();
+checkRoutingReference();
+console.log(JSON.stringify({ ok: failures.length === 0, ...counts, failures }));
+process.exitCode = failures.length ? 1 : 0;

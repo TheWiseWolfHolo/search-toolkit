@@ -1,4 +1,5 @@
 import { dedupeItems } from "./merge.js";
+import { bodyText } from "./fetching.js";
 import { isRouteContentBlock, isToolErrorResult } from "./provenance.js";
 import { renderPayload } from "./render.js";
 import { objectRecord, stringValue } from "./rest/normalize.js";
@@ -64,7 +65,7 @@ export function filterItemsByDomains<T extends SearchItem>(items: T[], includeDo
  * Replace structured items AND rebuild rendered text content when content blocks are present,
  * so fallback evaluators (e.g. `isBetterFallback`) never inspect stale unfiltered text.
  */
-export function replaceStructuredItems(output: unknown, nextItems: SearchItem[]): unknown {
+export function replaceStructuredItems(output: unknown, nextItems: SearchItem[], options: { renderContent?: boolean } = {}): unknown {
   if (!output || typeof output !== "object") return output;
   const record = output as Record<string, unknown>;
   const structured = record.structuredContent && typeof record.structuredContent === "object"
@@ -92,7 +93,7 @@ export function replaceStructuredItems(output: unknown, nextItems: SearchItem[])
   }
   if (!nextStructured) return output;
 
-  if (!Array.isArray(record.content)) {
+  if (options.renderContent === false || !Array.isArray(record.content)) {
     return { ...record, structuredContent: nextStructured };
   }
   const route = isRouteContentBlock(record.content[0]) ? [record.content[0]] : [];
@@ -156,7 +157,7 @@ export function filterExactQuotedPhrases(output: unknown, phrases: readonly stri
   if (!phrases.length) return output;
   const items = itemsOf(output) as SearchItem[] | undefined;
   if (!items) return output;
-  const normalizedPhrases = phrases.map((phrase) => phrase.replace(/\s+/g, " "));
+  const normalizedPhrases = phrases.map((phrase) => phrase.toLowerCase().replace(/\s+/g, " "));
   return replaceStructuredItems(output, items.filter((item) => {
     const body = `${item.title ?? ""}\n${item.text ?? ""}`.toLowerCase().replace(/\s+/g, " ");
     return normalizedPhrases.every((phrase) => body.includes(phrase));
@@ -166,18 +167,19 @@ export function filterExactQuotedPhrases(output: unknown, phrases: readonly stri
 export function hasContextContent(output: unknown): boolean {
   const items = itemsOf(output);
   if (items !== undefined) return items.length > 0;
-  const structured = (output as {
-    structuredContent?: {
-      data?: { grounding?: { generic?: unknown[]; map?: unknown[]; poi?: unknown } };
-      result?: { data?: { grounding?: { generic?: unknown[]; map?: unknown[]; poi?: unknown } } };
+  const payload = payloadRecordOf(output);
+  if (payload && Object.hasOwn(payload, "grounding")) {
+    const grounding = objectRecord(payload.grounding);
+    const usableSource = (source: unknown) => {
+      const group = objectRecord(source);
+      return Boolean(stringValue(group.url)?.trim())
+        || (Array.isArray(group.snippets) && group.snippets.some((snippet) => Boolean(stringValue(snippet)?.trim())));
     };
-  } | undefined)?.structuredContent;
-  const grounding = structured?.data?.grounding ?? structured?.result?.data?.grounding;
-  if (!grounding || typeof grounding !== "object") return true;
-  const genericCount = Array.isArray(grounding.generic) ? grounding.generic.length : 0;
-  const mapCount = Array.isArray(grounding.map) ? grounding.map.length : 0;
-  const hasPoi = Boolean(grounding.poi && typeof grounding.poi === "object");
-  return genericCount + mapCount + (hasPoi ? 1 : 0) > 0;
+    return (Array.isArray(grounding.generic) && grounding.generic.some(usableSource))
+      || (Array.isArray(grounding.map) && grounding.map.some(usableSource))
+      || usableSource(grounding.poi);
+  }
+  return bodyText(output).trim().length > 0 || Boolean(stringValue(payload?.answer)?.trim());
 }
 
 export function capSearchOutput(output: unknown, maxCharsPerItem: number | undefined, limit: number, query: string): unknown {
@@ -186,7 +188,7 @@ export function capSearchOutput(output: unknown, maxCharsPerItem: number | undef
   const record = output as { content?: unknown };
   if (!Array.isArray(record.content)) return output;
   const deduped = dedupeItems(items as SearchItem[], limit);
-  const updated = replaceStructuredItems(output, deduped) as Record<string, unknown>;
+  const updated = replaceStructuredItems(output, deduped, { renderContent: false }) as Record<string, unknown>;
   const payload = payloadRecordOf(updated);
   const renderTarget = payload ? { ...payload, items: deduped } : { items: deduped };
   const route = isRouteContentBlock(record.content[0]) ? [record.content[0]] : [];

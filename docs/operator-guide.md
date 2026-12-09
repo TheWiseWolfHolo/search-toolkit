@@ -21,7 +21,7 @@ Only these `options` keys are read by adapters (unrecognized option keys produce
 
 | Adapter | Supported `options` |
 | --- | --- |
-| `grok` | `model` (default `grok-4.20-0309-non-reasoning`; `grok-4.7*` defaults `reasoningEffort` to `"low"`), `multiAgentModel` (default `grok-4.20-multi-agent-0309`), `reasoningEffort`, `systemPrompt`, `customUrl` |
+| `grok` | `model` (default `grok-4.20-0309-non-reasoning`; `grok-4.7*` defaults `reasoningEffort` to `"low"`), `multiAgentModel` (default `grok-4.20-multi-agent-0309`), `reasoningEffort`, `systemPrompt`, `customUrl`, `store` (optional response-storage override) |
 | `deepseek` | `localization` (optional IPv4/IPv6 for regional localization) |
 | `vercel_gateway` | `model` (default `nvidia/nemotron-3.5-lightning-free`), `reasoning` (default `"none"`), `enableParallelFast` (default `true`), `localization`, `fallbackModels`, `authMethod` (`"api-key"` or `"oidc"`) |
 | `direct_markdown` | `timeoutMs` (1000-15000, default 4000), `allowedPorts` (optional array of integer ports 1-65535) |
@@ -56,11 +56,12 @@ For a primary and backup key, put the primary first and set `strategy: "drain"`.
 | Success | Clears strikes; restores exhausted key | - | - |
 | Out of credit (`402`, Tavily `432`/`433`, or out-of-credit text such as `Insufficient balance`, `spend_cap_exceeded`, `free_allowance_exhausted`, `index_daily_limit` under statusless/400/401/403/429) | `exhausted`: benched 30m, 6h, 24h; afterwards waits behind healthy keys (`drain` retries once per window) | Up to 3 keys | Yes |
 | Plan limit (`not allowed for free accounts`, `Payment method required`) | Not benched | Up to 3 keys not marked `free` | Yes |
-| `401` / `403` (auth/key) | `disabled`: benched 1h, 6h, 24h | Up to 3 keys | Yes (non-policy 403) |
+| `401` / `403` (auth/key) | `disabled`: benched 1h, 6h, 24h | Up to 3 keys | Yes |
+| Policy or safety `403` | Never benched | None | No |
 | `429` / Tavily `434` (Flex Tier Capacity) | `cooldown`: benched 1m, 5m, 15m, or `Retry-After` / `X-RateLimit-Reset` | Up to 3 keys | Yes |
-| `5xx` or dropped connection | Not benched | 1 more key | Yes |
+| `5xx` or dropped connection | Not benched | 1 more key for idempotent calls | Yes |
 | Timeout | Not benched | None | Yes |
-| `400` / `404` / `422`, upstream tool error, policy block, or `TargetPageError` (page status) | Not benched | None | Only `TargetPageError` (excluding 404/410; HTTP 451 geo-blocks fail over) in `fetch_auto` |
+| `400` / `404` / `422`, upstream tool error, or `TargetPageError` (page status) | Not benched | None | Only `TargetPageError` (excluding 404/410; HTTP 451 geo-blocks fail over) in `fetch_auto` |
 
 Strike counts decay after 24 hours without errors, and half-open probe leasing prevents thundering-herd retries when a benched key's cooldown expires.
 
@@ -81,7 +82,7 @@ Automatic-route failures update a per-capability (`search`, `images`, `fetch`) E
 | You.com | `GET /v1/billing/account_balance` | `cents` | Converts to `displayRemaining` in `USD` while keeping raw cents; sets `preserveStatusOnPositive: true` so a positive account balance does not prematurely clear a key-specific spending cap |
 | TinyFish | `GET /v1/wallet` | `USD` | `exhaustOnZero: false` and `preserveStatusOnPositive: true`: a `$0` paid wallet never benches the separate free 1,000 URLs/day Fetch tier, and a `$10` wallet does not clear `free_allowance_exhausted` |
 | DeepSeek | `GET /user/balance` | `USD` / currency | Preserves per-currency fields without summing different currencies |
-| Vercel AI Gateway | `GET /v1/credits` | `USD` | `exhaustOnZero: false`: a `$0` credit balance still allows `$0` promo tools such as `vercel_parallel_fast` (hosted DeepSeek tools draw `$0.75/1k` from gateway credits on the `$0` default host model `nvidia/nemotron-3.5-lightning-free`; also parses `token_pass` remaining/reset metadata when present) |
+| Vercel AI Gateway | `GET /v1/credits` | `USD` | `exhaustOnZero: false`: a `$0` balance still allows `$0` promo tools such as `vercel_parallel_fast`. A fresh positive balance restores `exhausted` keys to healthy. Hosted DeepSeek draws `$0.75/1k` from gateway credits on the default `$0` host model; quota reads also report `token_pass` remaining/reset metadata when present. |
 | Exa | `GET /team-management/credits` | `USD` | Team Management service key |
 | Parallel | `GET /account/service/v1/balance` | `cents` | Account API OAuth access token. Invoice organizations are shown as invoiced. |
 | Brave | Passive header tracking | requests | Shows monthly request limits separately from balances. A zero monthly limit is displayed as unlimited. |
@@ -118,6 +119,7 @@ Token policies live in `SEARCH_TOOLKIT_HTTP_TOKENS` or `SEARCH_TOOLKIT_HTTP_TOKE
 - Prefer explicit `role: "owner" | "client"` (legacy tokens omitting `role` are treated as owner only when `tools`, `allowedArgumentValues`, `allowedToolArguments`, `requestsPerMinute`, and `maxSessions` are all unset).
 - Prefer `allowedToolArguments` (keyed by exact tool name or `"prefix_*"` glob) over global `allowedArgumentValues` so restricting `grok_*` `depth` does not block unrelated tools such as `linkup_linkup_search` (`depth: "standard"`).
 - `POST /admin/reload` and `POST /admin/shutdown` are enabled only when listening on loopback (`127.0.0.1`, `::1`, `localhost`) and `SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS` is unset or contains only loopback hosts, and require an owner token. When `SEARCH_TOOLKIT_HTTP_TOKENS_FILE` is used (without `SEARCH_TOOLKIT_HTTP_TOKENS` overriding it), `POST /admin/reload` atomically reloads token policies alongside `providers.json`, keeping the previous token policies and toolkit intact if the token file is unreadable or invalid.
+- Reload requests that arrive during an active reload share one follow-up reload that rereads the files. An HTTP client disconnect cancels its in-flight MCP request and propagates cancellation to upstream work.
 - Set `SEARCH_TOOLKIT_HTTP_TRUST_PROXY` (`0`/`false`/`off`, `true`, hop count `1`-`16`, `loopback`/`linklocal`/`uniquelocal`, or comma-separated IP/CIDR list) when deployed behind a reverse proxy such as Caddy or nginx so per-IP authentication failure rate limiting tracks the real caller IP rather than the proxy address. Default is disabled.
 
 ## Historical Provider Notes

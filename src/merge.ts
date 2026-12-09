@@ -1,4 +1,5 @@
 import type { SearchItem } from "./types.js";
+import { isMarkdownUrl } from "./url-utils.js";
 
 export interface MergedItem extends SearchItem {
   foundBy: string[];
@@ -19,7 +20,7 @@ export function canonicalUrl(value: string): string {
     const url = new URL(value);
     const params = Array.from(url.searchParams.entries()).filter(([key]) => !TRACKING_PARAM.test(key));
     params.sort(([ak, av], [bk, bv]) => (ak < bk ? -1 : ak > bk ? 1 : av < bv ? -1 : av > bv ? 1 : 0));
-    const query = params.length ? `?${params.map(([key, val]) => `${key}=${val}`).join("&")}` : "";
+    const query = params.length ? `?${params.map(([key, val]) => `${encodeURIComponent(key)}=${encodeURIComponent(val)}`).join("&")}` : "";
     const path = url.pathname
       .replace(/\/+$/, "")
       .replace(/\/index\.(?:html?|md)$/i, "")
@@ -96,10 +97,6 @@ export function nearDuplicateKey(item: { title?: string | undefined; url?: strin
   // If the title omits a version string, preserve a major-version path segment (/v1/ vs /v2/).
   const pathVersion = !TITLE_HAS_VERSION.test(title) ? parsed.pathname.match(PATH_MAJOR_VERSION)?.[1]?.toLowerCase() : undefined;
   return pathVersion ? `${host}|${title}|${pathVersion}` : `${host}|${title}`;
-}
-
-function isMarkdownUrl(url: string | undefined): boolean {
-  return Boolean(url && /\.md(?:$|[?#])/i.test(url));
 }
 
 function mergeItemFields<T extends SearchItem>(target: T, incoming: T): void {

@@ -189,7 +189,7 @@ export function abortError(reason?: unknown): Error {
 
 /** True when an error represents an explicit caller abort (or the provided AbortSignal is aborted). */
 export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) return true;
+  if (signal) return signal.aborted;
   return error instanceof Error && error.name === "AbortError";
 }
 
@@ -201,23 +201,85 @@ export function isTimeout(error: unknown): boolean {
   return /timed out|timeout/i.test(text);
 }
 
-export function shouldFailoverProvider(error: unknown): boolean {
+export function isPolicyBlock(error: unknown): boolean {
+  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
+  return statusFromError(error) === 403 && /policy|safety|legal|robots|content block|blocked by|restricted content/i.test(text);
+}
+
+function canFailoverProvider(error: unknown, status: number | undefined): boolean {
   // Another reader may get past a block, geo-fence (451), or render the page; a page that is gone stays gone.
   if (error instanceof TargetPageError) return ![404, 410].includes(error.pageStatus ?? 0);
   // This provider cannot serve the request with the keys it has; the next one may.
   if (error instanceof PlanLimitError || error instanceof CapabilityGateError || isQuotaExhausted(error)) return true;
-  const status = statusFromError(error);
   const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
   if (status !== undefined) {
     if ([400, 404, 405, 409, 415, 422].includes(status)) return false;
-    if (status === 403) {
-      if (/policy|safety|legal|robots|content block|blocked by|restricted content/i.test(text)) return false;
-      return true;
-    }
+    if (status === 403) return true;
     return status === 401 || status === 402 || status === 408 || status === 425 || status === 429 || status === 432 || status === 433 || status === 434 || status === 451 || status >= 500;
   }
   if (REQUEST_SHAPE_PATTERN.test(text)) return false;
   return /abort|timeout|timed out|fetch failed|econnreset|econnrefused|enotfound|connection reset|connection closed|rate limit|too many requests|temporar(?:y|ily) unavailable|service unavailable|overloaded|please retry|try again|no healthy key slots|crawl_not_found|crawl_failed|extract_failed|scrape_failed/i.test(text);
+}
+
+type FailureKind = "caller_abort" | "invalid_request" | "policy_block" | "target_page" | "plan_limit"
+  | "quota_exhausted" | "key_auth" | "rate_limit" | "timeout" | "transient_upstream" | "tool_error";
+
+export function classifyFailure(error: unknown, ctx?: { intent?: ToolIntent; signal?: AbortSignal; idempotent?: boolean }): {
+  kind: FailureKind;
+  status?: number;
+  retryNextKey: boolean;
+  maxKeyRetries: number;
+  benchKey: boolean;
+  failoverProvider: boolean;
+  penalizeProvider: boolean;
+  providerWide: boolean;
+} {
+  const status = statusFromError(error)
+    ?? (ctx?.intent && error instanceof ToolResultError ? keyFaultStatusFromToolText(error.message, ctx.intent) : undefined);
+  let kind: FailureKind;
+  if (isAbortError(error, ctx?.signal)) kind = "caller_abort";
+  else if (isQuotaExhausted(error)) kind = "quota_exhausted";
+  else if (error instanceof CapabilityGateError || isPlanLimit(error)) kind = "plan_limit";
+  else if (isPolicyBlock(error)) kind = "policy_block";
+  else if (error instanceof TargetPageError || (isPageFailure(error) && status === undefined)) kind = "target_page";
+  else if (status === 402) kind = "quota_exhausted";
+  else if (status === 401 || status === 403) kind = "key_auth";
+  else if (status === 429 || status === 434) kind = "rate_limit";
+  else if ([400, 404, 405, 409, 415, 422].includes(status ?? 0) && !isConnectionFailure(error)) kind = "invalid_request";
+  else if (status === 408 || isTimeout(error)) kind = "timeout";
+  else if (!(error instanceof ToolResultError) || (status !== undefined && status >= 500)) kind = "transient_upstream";
+  else kind = "tool_error";
+
+  const benchKey = kind === "quota_exhausted" || kind === "key_auth" || kind === "rate_limit";
+  let maxKeyRetries = 0;
+  if ((benchKey && status !== 434) || (kind === "plan_limit" && !(error instanceof CapabilityGateError))) {
+    maxKeyRetries = 2;
+  } else if (kind === "rate_limit" || (kind === "transient_upstream" && ctx?.idempotent !== false
+    && (shouldRetryWithNextKey(status) || isConnectionFailure(error)))) {
+    maxKeyRetries = 1;
+  }
+  const failoverProvider = kind !== "caller_abort" && kind !== "invalid_request" && kind !== "policy_block"
+    && (kind === "timeout" || canFailoverProvider(error, status) || isConnectionFailure(error));
+  const penalizeProvider = failoverProvider && kind !== "plan_limit" && kind !== "target_page" && !isLocalNoHealthySlotsError(error);
+  return {
+    kind,
+    ...(status !== undefined ? { status } : {}),
+    retryNextKey: maxKeyRetries > 0,
+    maxKeyRetries,
+    benchKey,
+    failoverProvider,
+    penalizeProvider,
+    providerWide: failoverProvider && kind !== "quota_exhausted" && kind !== "target_page" && kind !== "plan_limit"
+      && (kind === "timeout" || status === undefined || status === 401 || kind === "rate_limit" || status >= 500),
+  };
+}
+
+export function shouldFailoverProvider(error: unknown): boolean {
+  return classifyFailure(error).failoverProvider;
+}
+
+export function isLocalNoHealthySlotsError(error: unknown): boolean {
+  return /has no healthy key slots available/i.test(errorText(error));
 }
 
 /**

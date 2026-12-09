@@ -18,12 +18,12 @@ Three tools cover almost every lookup. Each picks a provider, falls back when on
 
 | Mode | For | English order | Chinese order |
 | --- | --- | --- | --- |
-| `general` | Everyday lookup | (Parallel MCP*) -> Parallel -> Serper -> Exa Lite -> You.com -> (You.com MCP*) -> Octen -> Brave -> (Tavily Keyless*) -> Tavily -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel -> Vercel Parallel Fast -> Tavily |
+| `general` | Everyday lookup | (Parallel MCP*) -> Parallel -> Serper -> Exa Lite -> You.com -> (You.com MCP*) -> Octen -> Brave -> (Tavily Keyless*) -> Tavily -> DeepSeek -> Vercel DeepSeek -> Querit -> Vercel Parallel Fast | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel -> Vercel Parallel Fast -> Tavily -> Querit |
 | `exact` | Quoted strings, error messages | Parallel -> Brave -> Exa Auto (quoted phrases only, verified) -> Serper -> You.com -> Tavily -> DeepSeek -> Vercel DeepSeek | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You.com -> Parallel |
 | `official` | Vendor, product, or government sites | Exa Lite -> Brave -> Serper -> You.com -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Exa Lite -> Serper -> DeepSeek -> Vercel DeepSeek -> Parallel -> Brave |
 | `current` | News | You.com (`preferNews`) -> Exa news -> Octen News (`octen_news_search`) -> Serper News -> Brave News -> Tavily news -> DeepSeek -> Vercel DeepSeek | Exa news -> You.com (`preferNews`) -> Octen News (`octen_news_search`) -> Serper News -> Brave News -> Tavily news -> DeepSeek -> Vercel DeepSeek |
 | `scholar` | Papers, preprints, reviews | Exa Lite (`category: publication`) -> Parallel -> You.com -> Serper Scholar -> Vercel Parallel Fast | same |
-| `code` | Repositories, examples, API usage | Exa Lite (`includeDomains: github.com`) -> Parallel -> Serper -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | same |
+| `code` | Repositories, examples, API usage | Exa Lite (`includeDomains: github.com`) -> Parallel -> Serper -> Querit -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | same |
 | `context` | Grounding chunks within a token budget | Brave LLM Context -> Parallel -> You.com -> Tavily -> DeepSeek -> Vercel DeepSeek | same |
 
 \* Opt-in keyless routes (`parallel_mcp`, `you_mcp`, `tavily_keyless`) join balanced English `general` only when enabled for short (3-6 word, <= 200 char) clean queries with `limit <= 10` and no domain or freshness filters.

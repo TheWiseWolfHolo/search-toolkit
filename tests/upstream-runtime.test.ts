@@ -421,6 +421,7 @@ test("remote_mcp supports bearer, header, query, and keyless auth plus paginated
 
 test("remote_mcp enforces integration.timeoutMs, protects fetch keys on 401/429, maps Firecrawl index_daily_limit to 402, and defers dropClient while sibling calls are inFlight", async () => {
   let flakyAttempts = 0;
+  let nonIdempotentAttempts = 0;
   let rpcFetchCalls = 0;
   const remote = await startRemoteMcp({
     listTools: () => ({
@@ -428,7 +429,8 @@ test("remote_mcp enforces integration.timeoutMs, protects fetch keys on 401/429,
         { name: "slow_op", inputSchema: { type: "object" as const } },
         { name: "web_fetch_exa", inputSchema: { type: "object" as const } },
         { name: "firecrawl_search", inputSchema: { type: "object" as const } },
-        { name: "flaky_conn", inputSchema: { type: "object" as const } },
+        { name: "flaky_conn", inputSchema: { type: "object" as const }, annotations: { idempotentHint: true } },
+        { name: "start_crawl", inputSchema: { type: "object" as const } },
         { name: "sibling_slow", inputSchema: { type: "object" as const } },
       ],
     }),
@@ -465,6 +467,10 @@ test("remote_mcp enforces integration.timeoutMs, protects fetch keys on 401/429,
         flakyAttempts += 1;
         if (flakyAttempts === 1) throw new McpError(-32_000, "Connection closed");
         return { content: [{ type: "text", text: "flaky-recovered" }] };
+      }
+      if (name === "start_crawl") {
+        nonIdempotentAttempts += 1;
+        throw new McpError(-32_000, "Connection closed");
       }
       if (name === "sibling_slow") {
         await sleep(120);
@@ -555,7 +561,8 @@ test("remote_mcp enforces integration.timeoutMs, protects fetch keys on 401/429,
       const bindings = concurrent.bindingsFor(tools);
       const sibling = bindings.find((b) => b.upstreamName === "sibling_slow");
       const flaky = bindings.find((b) => b.upstreamName === "flaky_conn");
-      assert.ok(sibling && flaky);
+      const action = bindings.find((b) => b.upstreamName === "start_crawl");
+      assert.ok(sibling && flaky && action);
       const siblingPromise = sibling.call({});
       await sleep(20);
       const flakyPromise = flaky.call({});
@@ -563,6 +570,8 @@ test("remote_mcp enforces integration.timeoutMs, protects fetch keys on 401/429,
       assert.match(bodyText(siblingOut), /sibling-ok/);
       assert.match(bodyText(flakyOut), /flaky-recovered/);
       assert.equal(flakyAttempts, 2);
+      await assert.rejects(action.call({}), /Connection closed/);
+      assert.equal(nonIdempotentAttempts, 1, "a post-send disconnect must not replay a crawl job");
     } finally {
       await concurrent.close();
     }

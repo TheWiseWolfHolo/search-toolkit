@@ -31,12 +31,14 @@ export class ResultCache {
   private readonly maxEntries: number;
   private readonly maxTotalBytes: number;
   private readonly getStatement: StatementSync;
-  private readonly setStatement: StatementSync;
+  private readonly setStatement?: StatementSync;
   private readonly deleteStatement: StatementSync;
   private readonly pruneStatement: StatementSync;
   private readonly evictExcessRowsStatement: StatementSync;
-  private readonly totalBytesStatement: StatementSync;
-  private readonly oldestRowsStatement: StatementSync;
+  private readonly totalBytesStatement?: StatementSync;
+  private readonly oldestRowsStatement?: StatementSync;
+  private readonly entriesStatement: StatementSync;
+  private readonly clearStatement: StatementSync;
   private lastPrunedAt = 0;
   private writesSincePrune = 0;
   private closed = false;
@@ -49,6 +51,8 @@ export class ResultCache {
       this.db.exec(`
         PRAGMA busy_timeout = 5000;
         PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
       `);
     } else {
       this.db = pathOrDb;
@@ -68,44 +72,67 @@ export class ResultCache {
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS result_cache_expiry ON result_cache(expires_at);
-      CREATE INDEX IF NOT EXISTS result_cache_created ON result_cache(created_at);
     `);
-    this.ensureBytesColumn();
+    let writableSchema = true;
+    try {
+      this.ensureBytesColumn();
+    } catch (error) {
+      // A borrowed read-only legacy database can still serve cached results.
+      if (this.ownsDb || !(error instanceof Error) || !/read.?only/i.test(error.message)) throw error;
+      writableSchema = false;
+    }
     this.getStatement = this.db.prepare("SELECT value, created_at FROM result_cache WHERE key = ? AND expires_at > ?");
-    this.setStatement = this.db.prepare(`
-      INSERT INTO result_cache(key, value, bytes, created_at, expires_at) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET
-        value = excluded.value,
-        bytes = excluded.bytes,
-        created_at = excluded.created_at,
-        expires_at = excluded.expires_at
-    `);
     this.deleteStatement = this.db.prepare("DELETE FROM result_cache WHERE key = ?");
     this.pruneStatement = this.db.prepare("DELETE FROM result_cache WHERE expires_at <= ?");
+    if (writableSchema) {
+      this.setStatement = this.db.prepare(`
+        INSERT INTO result_cache(key, value, bytes, created_at, expires_at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+          value = excluded.value,
+          bytes = excluded.bytes,
+          created_at = excluded.created_at,
+          expires_at = excluded.expires_at
+      `);
+      this.totalBytesStatement = this.db.prepare("SELECT COALESCE(SUM(bytes), 0) AS total FROM result_cache INDEXED BY result_cache_created_bytes");
+      this.oldestRowsStatement = this.db.prepare("SELECT key, COALESCE(bytes, 0) AS bytes FROM result_cache INDEXED BY result_cache_created_bytes ORDER BY created_at ASC");
+    }
     this.evictExcessRowsStatement = this.db.prepare(`
-      DELETE FROM result_cache WHERE key IN (
-        SELECT key FROM result_cache ORDER BY created_at DESC LIMIT -1 OFFSET ?
+      DELETE FROM result_cache WHERE key != ? AND key IN (
+        SELECT key FROM result_cache WHERE key != ? ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
       )
     `);
-    this.totalBytesStatement = this.db.prepare("SELECT COALESCE(SUM(bytes), 0) AS total FROM result_cache");
-    this.oldestRowsStatement = this.db.prepare("SELECT key, COALESCE(bytes, 0) AS bytes FROM result_cache ORDER BY created_at ASC");
+    this.entriesStatement = this.db.prepare("SELECT COUNT(*) AS count FROM result_cache WHERE expires_at > ?");
+    this.clearStatement = this.db.prepare("DELETE FROM result_cache");
   }
 
   private ensureBytesColumn(): void {
-    const columns = this.db.prepare("PRAGMA table_info(result_cache)").all() as Array<{ name: string }>;
-    if (!columns.some((column) => column.name === "bytes")) {
-      try {
-        this.db.exec("ALTER TABLE result_cache ADD COLUMN bytes INTEGER");
-      } catch (error) {
-        if (!/duplicate column/i.test(error instanceof Error ? error.message : String(error))) throw error;
-      }
-    }
+    // The cache can share RotationStore's database and user_version.
+    this.db.exec("CREATE TABLE IF NOT EXISTS result_cache_migrations (version INTEGER PRIMARY KEY)");
+    const migrated = this.db.prepare("SELECT 1 FROM result_cache_migrations WHERE version = 1");
+    if (migrated.get()) return;
+    this.db.exec("BEGIN IMMEDIATE");
     try {
-      // One-time backfill for legacy rows created before the `bytes` column existed.
-      this.db.exec("UPDATE result_cache SET bytes = LENGTH(CAST(value AS BLOB)) WHERE bytes IS NULL");
-    } catch {
-      // Ignore read-only DB errors; reads remain unaffected.
+      if (!migrated.get()) {
+        const columns = this.db.prepare("PRAGMA table_info(result_cache)").all() as Array<{ name: string }>;
+        if (!columns.some((column) => column.name === "bytes")) {
+          this.db.exec("ALTER TABLE result_cache ADD COLUMN bytes INTEGER");
+        }
+        this.db.exec(`
+          UPDATE result_cache SET bytes = LENGTH(CAST(value AS BLOB)) WHERE bytes IS NULL;
+          CREATE INDEX IF NOT EXISTS result_cache_expiry ON result_cache(expires_at);
+          CREATE INDEX IF NOT EXISTS result_cache_created_bytes ON result_cache(created_at, bytes, key);
+          CREATE INDEX IF NOT EXISTS result_cache_created ON result_cache(created_at);
+          INSERT INTO result_cache_migrations(version) VALUES (1);
+        `);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // SQLite may have already rolled back the migration.
+      }
+      throw error;
     }
   }
 
@@ -132,7 +159,7 @@ export class ResultCache {
   }
 
   set(key: string, value: unknown, ttlMs: number): void {
-    if (this.closed || ttlMs <= 0) return;
+    if (this.closed || !this.setStatement || ttlMs <= 0) return;
     const text = JSON.stringify(value);
     if (text.length > MAX_ENTRY_CHARS) return;
     const byteLength = Buffer.byteLength(text, "utf8");
@@ -166,9 +193,9 @@ export class ResultCache {
 
   private enforceCapacity(preserveKey: string): void {
     if (this.maxEntries > 0) {
-      this.evictExcessRowsStatement.run(this.maxEntries);
+      this.evictExcessRowsStatement.run(preserveKey, preserveKey, this.maxEntries - 1);
     }
-    if (this.maxTotalBytes > 0) {
+    if (this.maxTotalBytes > 0 && this.totalBytesStatement && this.oldestRowsStatement) {
       const row = this.totalBytesStatement.get() as { total: number } | undefined;
       let total = Number(row?.total ?? 0);
       if (total > this.maxTotalBytes) {
@@ -185,13 +212,13 @@ export class ResultCache {
 
   entries(): number {
     if (this.closed) return 0;
-    const row = this.db.prepare("SELECT COUNT(*) AS count FROM result_cache WHERE expires_at > ?").get(Date.now()) as { count: number };
+    const row = this.entriesStatement.get(Date.now()) as { count: number };
     return Number(row.count);
   }
 
   clear(): number {
     if (this.closed) return 0;
-    return Number(this.db.prepare("DELETE FROM result_cache").run().changes);
+    return Number(this.clearStatement.run().changes);
   }
 
   close(): void {

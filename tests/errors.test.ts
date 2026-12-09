@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  abortError, HttpError, InvalidRequestError, isAbortError, isConnectionFailure, isPageFailure, isPlanLimit,
+  abortError, classifyFailure, HttpError, InvalidRequestError, isAbortError, isConnectionFailure, isPageFailure, isPlanLimit,
   isQuotaExhausted, keyFaultStatusFromToolText, parseRetryAfter, shouldFailoverProvider, shouldRetryWithNextKey,
   statusFromError, TargetPageError, ToolResultError,
 } from "../src/errors.js";
@@ -114,6 +114,14 @@ test("HTTP 403 fails over generically unless blocked by policy, safety, legal, o
   ]) assert.equal(shouldFailoverProvider(error), false, error.message);
 });
 
+test("HTTP 403 billing quota and plan faults take precedence over policy wording", () => {
+  const quota = classifyFailure(new HttpError("HTTP 403: insufficient balance (billing policy)", 403));
+  assert.equal(quota.kind, "quota_exhausted");
+  assert.equal(quota.benchKey, true);
+  assert.equal(classifyFailure(new HttpError("HTTP 403: requires a paid plan (billing policy)", 403)).kind, "plan_limit");
+  assert.equal(classifyFailure(new HttpError("HTTP 403: robots.txt disallow", 403)).kind, "policy_block");
+});
+
 test("fetch-intent tool errors require provider or key qualifiers for 401/429 while still catching explicit key/quota faults", () => {
   // Bare 401/429 wording on a fetch tool belongs to the target page, not the provider key.
   assert.equal(keyFaultStatusFromToolText("Error: Unauthorized", "fetch"), undefined);
@@ -154,6 +162,30 @@ test("abortError and isAbortError normalize caller cancellation consistently", (
 
   const controller = new AbortController();
   assert.equal(isAbortError(new Error("ordinary"), controller.signal), false);
+  assert.equal(isAbortError(plain, controller.signal), false);
+  const internalAbort = classifyFailure(plain, { signal: controller.signal });
+  assert.equal(internalAbort.kind, "timeout");
+  assert.equal(internalAbort.failoverProvider, true);
   controller.abort("cancelled");
   assert.equal(isAbortError(new Error("ordinary"), controller.signal), true);
+});
+
+test("policy 403 never retries, benches, fails over, or penalizes; unsafe calls only retry key rejections", () => {
+  assert.deepEqual(classifyFailure(new HttpError("HTTP 403: blocked by safety policy", 403)), {
+    kind: "policy_block",
+    status: 403,
+    retryNextKey: false,
+    maxKeyRetries: 0,
+    benchKey: false,
+    failoverProvider: false,
+    penalizeProvider: false,
+    providerWide: false,
+  });
+  for (const error of [new HttpError("unavailable", 503), new TypeError("fetch failed")]) {
+    assert.equal(classifyFailure(error, { idempotent: false }).retryNextKey, false);
+    assert.equal(classifyFailure(error, { idempotent: true }).maxKeyRetries, 1);
+  }
+  for (const status of [401, 402, 429]) {
+    assert.equal(classifyFailure(new HttpError("key rejected", status), { idempotent: false }).retryNextKey, true);
+  }
 });

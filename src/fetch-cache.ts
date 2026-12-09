@@ -1,9 +1,12 @@
 import { cacheKey, type ResultCache } from "./cache.js";
+import type { KeylessPolicy } from "./config.js";
 import { abortError } from "./errors.js";
 import { bodyText, truncateBody, type TruncateOptions } from "./fetching.js";
 import { updateAutoMetadata } from "./provenance.js";
 import { succeeded } from "./result-postprocess.js";
 import type { AutoQuality } from "./routes.js";
+import { Singleflight } from "./singleflight.js";
+import type { RoutingPreset } from "./types.js";
 
 export interface FetchCacheEntry {
   output?: unknown;
@@ -16,9 +19,7 @@ export const CAPPED_FETCH_PROVIDERS = new Set(["exa", "parallel"]);
 
 interface FetchInflightEntry {
   requestChars: number;
-  controller: AbortController;
-  waiters: number;
-  promise: Promise<{ output: unknown; readable: boolean }>;
+  flight: Singleflight<{ output: unknown; readable: boolean }>;
 }
 
 /**
@@ -32,27 +33,11 @@ export function coversRequest(output: unknown, cachedChars: number, wantedChars:
 }
 
 /** Say in the route block that this answer was reused, and how old it is. */
-export function markCached(output: unknown, ageMs: number): unknown {
+export function markCached(output: unknown, ageMs: number, preset?: RoutingPreset): unknown {
   const seconds = Math.max(0, Math.round(ageMs / 1000));
-  return updateAutoMetadata(output, { cached: seconds < 60 ? `${seconds}s` : `${Math.round(seconds / 60)}m` });
-}
-
-function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(abortError(signal.reason));
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(abortError(signal.reason));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
+  return updateAutoMetadata(output, {
+    cached: seconds < 60 ? `${seconds}s` : `${Math.round(seconds / 60)}m`,
+    ...(preset ? { preset: preset === "balanced" ? undefined : preset } : {}),
   });
 }
 
@@ -76,6 +61,7 @@ export class FetchCoordinator {
     isBatch: boolean,
     runChainForChars: (requestChars: number, signal: AbortSignal) => Promise<unknown>,
     signal?: AbortSignal,
+    policy?: { keylessPolicy: KeylessPolicy; preset: RoutingPreset },
   ): Promise<unknown> {
     if (signal?.aborted) throw abortError(signal.reason);
     // Read one character beyond the window (and at least 500 chars so small batch budgets do not trigger thin-page fallbacks).
@@ -86,73 +72,34 @@ export class FetchCoordinator {
       ...(truncateOpts.section ? { section: truncateOpts.section } : {}),
     };
     // One cached read serves later pages and sections of the same document while it covers them.
-    const key = cacheKey("fetch_auto:v2", { url, quality });
+    const key = cacheKey("fetch_auto:v3", { url, quality, keylessPolicy: policy?.keylessPolicy ?? "standard" });
     const hit = this.cache?.get(key);
     const cached = hit?.value as FetchCacheEntry | undefined;
     if (hit && cached?.output && coversRequest(cached.output, cached.requestChars ?? 0, requestChars, cached.providerCapped)) {
-      return truncateBody(markCached(cached.output, hit.ageMs), maxChars, truncateOpts, "readable", hintContext);
+      return truncateBody(markCached(cached.output, hit.ageMs, policy?.preset), maxChars, truncateOpts, "readable", hintContext);
     }
 
     const activeFetch = this.inflight.get(key);
-    if (activeFetch && activeFetch.requestChars >= requestChars) {
-      return this.joinInflight(key, activeFetch, maxChars, truncateOpts, hintContext, signal);
-    }
-
-    const controller = new AbortController();
-    const tracker: FetchInflightEntry = {
-      requestChars,
-      controller,
-      waiters: 0,
-      promise: (async () => {
-        const output = await runChainForChars(requestChars, controller.signal);
+    let tracker = activeFetch;
+    if (!tracker || tracker.requestChars < requestChars) {
+      const flight = new Singleflight(async (sharedSignal) => {
+        const output = await runChainForChars(requestChars, sharedSignal);
         const readable = succeeded(output);
-        if (readable) {
+        if (readable && !sharedSignal.aborted) {
           const provider = (output as { structuredContent?: { route?: { provider?: string } } })?.structuredContent?.route?.provider;
           const providerCapped = provider ? CAPPED_FETCH_PROVIDERS.has(provider) : true;
           this.writeCacheIfWider(key, { output, requestChars, providerCapped });
         }
         return { output, readable };
-      })().finally(() => {
-        if (this.inflight.get(key) === tracker) this.inflight.delete(key);
-      }),
-    };
-    // Prevent unhandled rejection when every waiter aborts before the underlying fetch rejects.
-    void tracker.promise.catch(() => undefined);
-    // Never clobber an active wider inflight tracker with a narrower one.
-    if (!activeFetch || requestChars >= activeFetch.requestChars) {
+      }, () => {
+        if (this.inflight.get(key)?.flight === flight) this.inflight.delete(key);
+      });
+      tracker = { requestChars, flight };
       this.inflight.set(key, tracker);
     }
-    return this.joinInflight(key, tracker, maxChars, truncateOpts, hintContext, signal);
-  }
-
-  private async joinInflight(
-    key: string,
-    entry: FetchInflightEntry,
-    maxChars: number,
-    truncateOpts: TruncateOptions,
-    hintContext: { isBatch?: boolean; section?: string },
-    signal?: AbortSignal,
-  ): Promise<unknown> {
-    entry.waiters += 1;
-    let released = false;
-    const release = (abortIfEmpty: boolean): void => {
-      if (released) return;
-      released = true;
-      entry.waiters = Math.max(0, entry.waiters - 1);
-      if (abortIfEmpty && entry.waiters === 0 && !entry.controller.signal.aborted) {
-        if (this.inflight.get(key) === entry) this.inflight.delete(key);
-        entry.controller.abort(signal?.reason);
-      }
-    };
-    const onAbort = (): void => release(true);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    try {
-      const { output, readable } = await awaitWithSignal(entry.promise, signal);
-      return truncateBody(output, maxChars, truncateOpts, readable ? "readable" : "partial", hintContext);
-    } finally {
-      signal?.removeEventListener("abort", onAbort);
-      release(false);
-    }
+    const { output, readable } = await tracker.flight.join(signal);
+    const scoped = policy ? updateAutoMetadata(output, { preset: policy.preset === "balanced" ? undefined : policy.preset }) : output;
+    return truncateBody(scoped, maxChars, truncateOpts, readable ? "readable" : "partial", hintContext);
   }
 
   private writeCacheIfWider(key: string, next: FetchCacheEntry): void {

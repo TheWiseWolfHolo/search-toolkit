@@ -5,7 +5,7 @@ import { isIP } from "node:net";
 import type { Readable } from "node:stream";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { InvalidRequestError, TargetPageError } from "../../errors.js";
+import { abortError, InvalidRequestError, TargetPageError } from "../../errors.js";
 import { isUsableFetchText } from "../../fetching.js";
 import type { ProviderConfig } from "../../types.js";
 import { PACKAGE_VERSION } from "../../version.js";
@@ -265,15 +265,6 @@ export async function resolvePublicFetchTarget(
   return { url: parsed, addresses };
 }
 
-/** Validate that a URL points to a public http(s) host without embedded credentials or internal/private targets. */
-export async function assertPublicFetchUrl(
-  rawUrl: string,
-  lookupFn: DnsLookupFn = defaultLookup,
-  options: PublicUrlOptions = {},
-): Promise<URL> {
-  return (await resolvePublicFetchTarget(rawUrl, lookupFn, options)).url;
-}
-
 function toHeaders(raw: Record<string, string | string[] | undefined>): Headers {
   const headers = new Headers();
   for (const [key, value] of Object.entries(raw)) {
@@ -529,6 +520,19 @@ export class DirectMarkdownAdapter implements RestAdapter {
     config: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
+    const signal = context?.signal;
+    if (signal?.aborted) throw abortError(signal.reason);
+    try {
+      const result = await this.fetchMarkdown(args, config, signal);
+      if (signal?.aborted) throw abortError(signal.reason);
+      return result;
+    } catch (error) {
+      if (signal?.aborted) throw abortError(signal.reason);
+      throw error;
+    }
+  }
+
+  private async fetchMarkdown(args: Record<string, unknown>, config: ProviderConfig, signal?: AbortSignal): Promise<unknown> {
     const optionTimeout = typeof config.options?.timeoutMs === "number" && Number.isFinite(config.options.timeoutMs)
       ? config.options.timeoutMs
       : undefined;
@@ -539,7 +543,7 @@ export class DirectMarkdownAdapter implements RestAdapter {
     const allowedPorts = allowedPortsFromConfig(config);
     const deadlineAt = Date.now() + timeoutMs;
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const totalSignal = context?.signal ? AbortSignal.any([context.signal, timeoutSignal]) : timeoutSignal;
+    const totalSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
     const remainingMs = () => Math.max(1, deadlineAt - Date.now());
 
     const activeTransport: DirectMarkdownTransport = this.transport ?? pinnedHttpGet;

@@ -1,5 +1,5 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { HttpError, InvalidRequestError, TargetPageError } from "../../errors.js";
+import { abortError, HttpError, InvalidRequestError, TargetPageError } from "../../errors.js";
 import { cleanError } from "../../provenance.js";
 import type { ProviderConfig, SearchItem } from "../../types.js";
 import {
@@ -19,11 +19,13 @@ async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
   worker: (item: T, index: number) => Promise<R>,
+  signal?: AbortSignal,
 ): Promise<Array<PromiseSettledResult<R>>> {
   const results = new Array<PromiseSettledResult<R>>(items.length);
   let cursor = 0;
   const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
     for (;;) {
+      if (signal?.aborted) throw abortError(signal.reason);
       const index = cursor;
       cursor += 1;
       if (index >= items.length) return;
@@ -351,7 +353,7 @@ export class YouAdapter implements RestAdapter {
         }
         throw error;
       }
-    });
+    }, context?.signal);
 
     const pages: Array<Record<string, unknown>> = [];
     const errors: Array<{ url: string; error: string }> = [];

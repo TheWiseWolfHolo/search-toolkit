@@ -1,5 +1,6 @@
 import { cleanExcerpt, focusExcerpt } from "./excerpt.js";
 import { canonicalUrl, dedupeItems } from "./merge.js";
+import { isMarkdownUrl } from "./url-utils.js";
 import { objectRecord, stringValue } from "./rest/normalize.js";
 import type { SearchItem } from "./types.js";
 
@@ -117,7 +118,7 @@ function renderAnswer(data: Record<string, unknown>): string {
       continue;
     }
     if (!existing.title && title) existing.title = title;
-    if (/\.md(?:$|[?#])/i.test(existing.url) && !/\.md(?:$|[?#])/i.test(url)) {
+    if (isMarkdownUrl(existing.url) && !isMarkdownUrl(url)) {
       existing.url = url;
     }
   }

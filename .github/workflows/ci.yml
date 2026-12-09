@@ -32,6 +32,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run build:all
       - run: node --test dist/tests/*.test.js
+      - run: node dist/scripts/check-invariants.js
       - run: node dist/scripts/smoke-mcp.js
       - name: Offline CLI and HTTP server smoke checks
         shell: bash
@@ -100,3 +101,35 @@ jobs:
           EOF
       - run: npm run clean && npm run build
       - run: npm pack --dry-run --ignore-scripts
+      - name: Verify local install with Windows PowerShell 5.1
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP 'st-install'
+          $dataDir = Join-Path $env:RUNNER_TEMP 'st-data'
+          try {
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-local.ps1 -InstallDir $installDir -DataDir $dataDir
+            if ($LASTEXITCODE -ne 0) { throw "Install script failed with exit code $LASTEXITCODE" }
+            foreach ($file in @('dist\src\cli.js', 'dist\src\http-server.js', 'dist\src\mcp-server.js', 'installation.json')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $installDir $file) -PathType Leaf)) {
+                throw "Install is missing $file"
+              }
+            }
+            $version = node (Join-Path $installDir 'dist\src\cli.js') --version
+            if ($LASTEXITCODE -ne 0 -or "$version" -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$') {
+              throw "Installed CLI returned an invalid version: $version"
+            }
+            Push-Location -LiteralPath $installDir
+            try {
+              node --input-type=module -e "await import('./dist/src/http.js')"
+              if ($LASTEXITCODE -ne 0) { throw "Installed production dependencies failed to load (exit code $LASTEXITCODE)" }
+            } finally {
+              Pop-Location
+            }
+          } finally {
+            foreach ($path in @($installDir, $dataDir)) {
+              if (Test-Path -LiteralPath $path) {
+                Remove-Item -LiteralPath $path -Recurse -Force
+              }
+            }
+          }

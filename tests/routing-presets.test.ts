@@ -8,7 +8,9 @@ import test from "node:test";
 import { migrateConfig, normalizeConfig, resolveRoutingPolicy, sanitizedConfig } from "../src/config.js";
 import { createSearchToolkitHttpApp, parseHttpTokenPolicies } from "../src/http.js";
 import { RotationStore } from "../src/rotation.js";
+import { crossCheck } from "../src/routing-runner.js";
 import { autoCandidates, fetchCandidates, SearchToolkit } from "../src/toolkit.js";
+import type { ToolBinding } from "../src/types.js";
 
 type Json = Record<string, unknown>;
 
@@ -137,6 +139,11 @@ test("upgraded max routes unlock pro knowledge, octen premier, 8k brave context,
   assert.equal(fetchFallback[0]?.name, "direct_markdown_fetch");
   assert.equal(fetchFallback[1]?.name, "exa_web_fetch_exa");
   assert.equal(fetchFallback[fetchFallback.length - 1]?.name, "parallel_mcp_web_fetch");
+  const fetchEconomy = fetchCandidates("balanced", {}, new Set([...keyless, "firecrawl_mcp"]), "prefer");
+  assert.deepEqual(fetchEconomy.slice(0, 6).map(({ name }) => name), [
+    "direct_markdown_fetch", "parallel_mcp_web_fetch", "firecrawl_mcp_firecrawl_scrape",
+    "tavily_keyless_fetch", "you_mcp_you_extract", "exa_web_fetch_exa",
+  ]);
 });
 
 test("hedged failover launches a distinct backup only when primary stalls, aborts the loser, and avoids false penalties", async () => {
@@ -145,6 +152,7 @@ test("hedged failover launches a distinct backup only when primary stalls, abort
   let serperCalls = 0;
   let parallelAborted = false;
   let parallelDelayMs = 15;
+  let denyBackup = false;
 
   globalThis.fetch = async (input, init) => {
     const host = new URL(String(input)).hostname;
@@ -162,6 +170,7 @@ test("hedged failover launches a distinct backup only when primary stalls, abort
     }
     if (host === "google.serper.dev") {
       serperCalls += 1;
+      if (denyBackup) return new Response("blocked by safety policy", { status: 403 });
       return Response.json({ organic: [{ link: "https://backup.example/", title: "Backup", snippet: "Fast backup" }] });
     }
     throw new Error(`Unexpected host ${host}`);
@@ -177,6 +186,7 @@ test("hedged failover launches a distinct backup only when primary stalls, abort
         assert.equal(autoMeta(fast).hedged, undefined);
         assert.equal(parallelCalls, 1);
         assert.equal(serperCalls, 0);
+        const primaryLatency = toolkit.rotation.providerLatencies("search").get("parallel") ?? 0;
 
         // Slow primary (250ms > 60ms hedge): Serper launches speculatively, wins fast, aborts Parallel.
         parallelDelayMs = 250;
@@ -189,17 +199,59 @@ test("hedged failover launches a distinct backup only when primary stalls, abort
 
         // Aborted primary must NOT be penalized in provider_health.
         assert.equal(toolkit.rotation.providerFailureScores("search").get("parallel") ?? 0, 0);
+        assert.ok((toolkit.rotation.providerLatencies("search").get("parallel") ?? 0) > primaryLatency);
         // Winning backup recorded latency EWMA and surfaced it in status.
         const status = toolkit.status() as { routing: Json; providers: Array<Json> };
         assert.equal(status.routing.preset, "quality");
         const serperRow = status.providers.find((p) => p.name === "serper");
         assert.equal(typeof serperRow?.latencyMs, "number");
+
+        denyBackup = true;
+        parallelAborted = false;
+        await assert.rejects(toolkit.callTool("search_auto", { query: "policy refusal", quality: "balanced" }), /safety policy/);
+        assert.equal(parallelAborted, true, "fatal hedge refusal aborts the primary");
+        assert.equal(toolkit.rotation.status("serper", ["k1"]).keys[0]?.status.status, "healthy");
+        assert.equal(toolkit.rotation.providerFailureScores("search").get("serper") ?? 0, 0);
       },
       { routing: { preset: "quality", searchHedgeMs: 60 } },
     );
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test("crossCheck counts a transform exception as a failed leg and refills from a third index", async () => {
+  const names = ["parallel", "serper", "brave"];
+  await withToolkit(Object.fromEntries(names.map((name) => [name, restProvider(name)])), async (toolkit) => {
+    const bindings = new Map(names.map((provider): [string, ToolBinding] => [provider, {
+      provider,
+      upstreamName: "search",
+      exposed: { name: provider, inputSchema: { type: "object" } },
+      call: async () => ({
+        structuredContent: { data: { items: [{ title: "Shared", url: "https://example.com", text: provider }] } },
+      }),
+    }]));
+    const checked = await crossCheck({
+      config: toolkit.config,
+      rotation: toolkit.rotation,
+      bindings,
+      noteOutcome: () => undefined,
+      noteLatency: () => undefined,
+    }, names.map((name) => ({ name })), {
+      tool: "search_auto",
+      capability: "search",
+      maxProviders: 3,
+      meta: {},
+      emptyError: "No providers",
+      transform: (output, provider) => {
+        if (provider === "serper") throw new Error("Cannot decode result");
+        return output;
+      },
+    }, 10, 500, "query");
+    assert.equal(checked?.summary.status, "complete");
+    assert.deepEqual(checked?.summary.failed, ["serper"]);
+    assert.deepEqual(checked?.attempts.map((attempt) => attempt.outcome), ["success", "error", "success"]);
+  });
 });
 
 test("latency EWMA softly demotes persistently slow providers behind fast healthy peers", async () => {
@@ -226,7 +278,8 @@ test("latency EWMA softly demotes persistently slow providers behind fast health
   }
 });
 
-test("RotationStore providerLatencies records EWMA on success and preserves latency on failure", () => {
+test("RotationStore tracks latency freshness independently from failures and floors censored samples", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-10-02T00:00:00Z") });
   const dir = mkdtempSync(join(tmpdir(), "search-toolkit-latency-"));
   const store = new RotationStore(join(dir, "state.db"));
   try {
@@ -236,8 +289,20 @@ test("RotationStore providerLatencies records EWMA on success and preserves late
     store.recordProviderOutcome("brave", false, "search", undefined, 2000);
     assert.equal(Math.round(store.providerLatencies("search").get("brave") ?? 0), 1350);
     // Failure preserves previous latency reading rather than overwriting it.
-    store.recordProviderOutcome("brave", true, "search");
+    store.recordProviderOutcome("brave", true, "search", 60_000);
     assert.equal(Math.round(store.providerLatencies("search").get("brave") ?? 0), 1350);
+    const before = store.providerHealthSnapshot("search");
+    store.recordProviderLatency("brave", 10, "search", { floorExisting: true });
+    assert.deepEqual(store.providerHealthSnapshot("search"), before);
+    t.mock.timers.tick(30 * 60_000);
+    store.recordProviderOutcome("brave", true, "search");
+    t.mock.timers.tick(1);
+    assert.equal(store.providerHealthSnapshot("search").latencies.has("brave"), false);
+
+    store.recordProviderLatency("brave", 20_000, "search");
+    t.mock.timers.tick(30 * 60_000 + 1);
+    store.recordProviderLatency("brave", 2_800, "search", { floorExisting: true });
+    assert.equal(store.providerLatencies("search").get("brave"), 2_800);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

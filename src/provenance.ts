@@ -141,6 +141,9 @@ export function updateAutoMetadata(output: unknown, fields: Record<string, unkno
   const route = record?.structuredContent?.route;
   if (!route || !Array.isArray(record?.content)) return output;
   const auto = { ...record.structuredContent?.searchAuto, ...fields };
+  for (const [name, value] of Object.entries(fields)) {
+    if (value === undefined) delete auto[name];
+  }
   const body = isRouteContentBlock(record.content[0]) ? record.content.slice(1) : record.content;
   return {
     ...record,

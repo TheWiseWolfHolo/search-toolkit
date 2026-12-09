@@ -1,9 +1,6 @@
 #!/usr/bin/env node
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { redact } from "./provenance.js";
 import { parseServerArgs } from "./server-args.js";
-import { createProtocolServer } from "./server-factory.js";
-import { SearchToolkit } from "./toolkit.js";
 import { PACKAGE_VERSION } from "./version.js";
 
 let parsed: ReturnType<typeof parseServerArgs>;
@@ -24,6 +21,11 @@ if (parsed.help) {
 }
 
 try {
+  const [{ StdioServerTransport }, { createProtocolServer }, { SearchToolkit }] = await Promise.all([
+    import("@modelcontextprotocol/sdk/server/stdio.js"),
+    import("./server-factory.js"),
+    import("./toolkit.js"),
+  ]);
   const toolkit = new SearchToolkit(parsed.configPath, parsed.profile ? { profile: parsed.profile } : {});
   await toolkit.initialize();
 

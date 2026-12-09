@@ -14,6 +14,7 @@ export interface BillingAccountRecord {
 }
 
 const SCHEMA_VERSION = 2;
+const STATE_SCHEMA_VERSION = 3;
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const HEALTH_STEP = 0.4;
@@ -22,6 +23,8 @@ const HEALTH_HALF_LIFE_MS = 15 * MINUTE;
 const STRIKE_DECAY_MS = 24 * HOUR;
 /** Half-open single-canary probe lease so concurrent callers do not stampede a recovering key. */
 const PROBE_LEASE_MS = 30_000;
+const LATENCY_WINDOW_MS = 30 * MINUTE;
+const fingerprints = new Map<string, string>();
 /** A provider at or above this recent failure score is tried after its healthy peers. */
 export const FLAKY_SCORE = 0.5;
 
@@ -33,7 +36,13 @@ export function maskKey(key: string): string {
 
 /** Stable identity for a key that survives reordering of the provider's key list. */
 export function keyFingerprint(key: string): string {
-  return createHash("sha256").update(key.trim()).digest("hex").slice(0, 16);
+  const trimmed = key.trim();
+  const cached = fingerprints.get(trimmed);
+  if (cached !== undefined) return cached;
+  const value = createHash("sha256").update(trimmed).digest("hex").slice(0, 16);
+  if (fingerprints.size >= 1_024) fingerprints.clear();
+  fingerprints.set(trimmed, value);
+  return value;
 }
 
 export interface KeyPenalty {
@@ -91,6 +100,7 @@ export interface RecordQuotaOptions {
   /** Keep existing exhausted status even when remaining > 0 (e.g. separate daily free cap). */
   preserveStatusOnPositive?: boolean;
   unit?: QuotaUnit;
+  readStartedAt?: number;
 }
 
 /** healthy: selectable now. sunk: exhausted, window over, tried only as a last resort. benched: still inside its window. */
@@ -105,6 +115,55 @@ interface StateRow {
 }
 
 type Statement = ReturnType<DatabaseSync["prepare"]>;
+type ProviderHealthRow = {
+  provider: string;
+  failure_score: number;
+  updated_at: number;
+  cooldown_until: number | null;
+  latency_ms: number | null;
+  latency_updated_at: number | null;
+};
+
+function mergeHealth<T extends { provider: string }>(
+  rows: T[],
+  capability: AutoCapability | undefined,
+  valueOf: (row: T) => number | null,
+  preferScoped = true,
+): Map<string, number> {
+  const values = new Map<string, number>();
+  if (capability) {
+    const suffix = `:${capability}`;
+    for (const row of rows) {
+      if (row.provider.includes(":")) continue;
+      const value = valueOf(row);
+      if (value !== null) values.set(row.provider, value);
+    }
+    for (const row of rows) {
+      if (!row.provider.endsWith(suffix)) continue;
+      const value = valueOf(row);
+      if (value === null) continue;
+      const base = row.provider.slice(0, -suffix.length);
+      values.set(base, preferScoped ? value : Math.max(values.get(base) ?? 0, value));
+    }
+  } else {
+    for (const row of rows) {
+      const value = valueOf(row);
+      if (value === null) continue;
+      const base = row.provider.split(":")[0] ?? row.provider;
+      values.set(base, Math.max(values.get(base) ?? 0, value));
+    }
+  }
+  return values;
+}
+
+function sampleLatency(existing: ProviderHealthRow | undefined, latencyMs: number, now: number, floorExisting = false): number {
+  const clamped = Math.min(Math.round(latencyMs), 120_000);
+  const previous = existing?.latency_ms ?? null;
+  const hasFreshPrevious = previous !== null && existing !== undefined
+    && now - (existing.latency_updated_at ?? existing.updated_at) <= LATENCY_WINDOW_MS;
+  const sample = floorExisting && hasFreshPrevious ? Math.max(previous, clamped) : clamped;
+  return hasFreshPrevious ? previous * 0.65 + sample * 0.35 : sample;
+}
 
 export class RotationStore {
   private readonly db: DatabaseSync;
@@ -117,6 +176,25 @@ export class RotationStore {
     this.db.exec(`
       PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA temp_store = MEMORY;
+    `);
+    const version = this.db.prepare("PRAGMA user_version");
+    const currentVersion = () => (version.get() as { user_version: number }).user_version;
+    if (currentVersion() >= STATE_SCHEMA_VERSION) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (currentVersion() < STATE_SCHEMA_VERSION) this.migrateSchema();
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.rollback();
+      this.db.close();
+      throw error;
+    }
+  }
+
+  private migrateSchema(): void {
+    this.db.exec(`
       CREATE TABLE IF NOT EXISTS provider_cursor (
         provider TEXT PRIMARY KEY,
         next_slot INTEGER NOT NULL DEFAULT 0
@@ -140,6 +218,7 @@ export class RotationStore {
     `);
     this.addColumn("last_error", "TEXT");
     this.addColumn("last_error_at", "INTEGER");
+    this.addColumn("last_penalty_at", "INTEGER");
     this.addColumn("quota_remaining", "REAL");
     this.addColumn("quota_checked_at", "INTEGER");
     this.addColumn("quota_unit", "TEXT");
@@ -166,7 +245,13 @@ export class RotationStore {
     `);
     this.addColumn("cooldown_until", "INTEGER", "provider_health");
     this.addColumn("latency_ms", "REAL", "provider_health");
+    this.addColumn("latency_updated_at", "INTEGER", "provider_health");
     this.addColumn("checked_at", "INTEGER NOT NULL DEFAULT 0", "billing_account");
+    this.db.exec(`
+      UPDATE provider_health SET latency_updated_at = updated_at WHERE latency_ms IS NOT NULL AND latency_updated_at IS NULL;
+      UPDATE key_state SET last_penalty_at = last_error_at WHERE strikes > 0 AND last_penalty_at IS NULL;
+      PRAGMA user_version = ${STATE_SCHEMA_VERSION};
+    `);
   }
 
   /** Shared SQLite connection for co-located state tables such as the result cache and tool catalog. */
@@ -225,8 +310,7 @@ export class RotationStore {
     const now = Date.now();
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const existing = this.statement("SELECT failure_score, updated_at, cooldown_until, latency_ms FROM provider_health WHERE provider = ?")
-        .get(key) as { failure_score: number; updated_at: number; cooldown_until: number | null; latency_ms: number | null } | undefined;
+      const existing = this.providerHealthRow(key);
       const current = this.decayedScore(existing, now);
       const next = current * (1 - HEALTH_STEP) + (failed ? HEALTH_STEP : 0);
       let nextCooldown: number | null = null;
@@ -242,24 +326,18 @@ export class RotationStore {
           ? Math.max(proposed, prev)
           : proposed ?? prev ?? null;
       }
-      let nextLatency: number | null = typeof existing?.latency_ms === "number" && Number.isFinite(existing.latency_ms)
-        ? existing.latency_ms
-        : null;
-      if (!failed && typeof latencyMs === "number" && Number.isFinite(latencyMs) && latencyMs >= 0) {
-        const clampedLatency = Math.min(Math.round(latencyMs), 120_000);
-        const fresh = existing && now - existing.updated_at <= 30 * 60_000;
-        nextLatency = fresh && nextLatency !== null
-          ? nextLatency * 0.65 + clampedLatency * 0.35
-          : clampedLatency;
-      }
+      const hasSample = !failed && latencyMs !== undefined && Number.isFinite(latencyMs) && latencyMs >= 0;
+      const latency = hasSample ? sampleLatency(existing, latencyMs, now) : null;
       this.statement(`
-        INSERT INTO provider_health(provider, failure_score, updated_at, cooldown_until, latency_ms) VALUES (?, ?, ?, ?, ?)
+        INSERT INTO provider_health(provider, failure_score, updated_at, cooldown_until, latency_ms, latency_updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider) DO UPDATE SET
           failure_score = excluded.failure_score,
           updated_at = excluded.updated_at,
           cooldown_until = excluded.cooldown_until,
-          latency_ms = excluded.latency_ms
-      `).run(key, next, now, nextCooldown, nextLatency);
+          latency_ms = COALESCE(excluded.latency_ms, provider_health.latency_ms),
+          latency_updated_at = COALESCE(excluded.latency_updated_at, provider_health.latency_updated_at)
+      `).run(key, next, now, nextCooldown, latency, hasSample ? now : null);
       this.db.exec("COMMIT");
     } catch (error) {
       this.rollback();
@@ -267,33 +345,51 @@ export class RotationStore {
     }
   }
 
-  /** Recent successful-call EWMA latency in ms per provider (rows older than 30 minutes are ignored). */
+  private providerHealthRow(key: string): ProviderHealthRow | undefined {
+    return this.statement("SELECT provider, failure_score, updated_at, cooldown_until, latency_ms, latency_updated_at FROM provider_health WHERE provider = ?")
+      .get(key) as ProviderHealthRow | undefined;
+  }
+
+  /** Record a latency sample without affecting the failure score or cooldown. */
+  recordProviderLatency(provider: string, latencyMs: number, capability?: AutoCapability, options?: { floorExisting?: boolean }): void {
+    if (!Number.isFinite(latencyMs) || latencyMs < 0) return;
+    const key = capability ? `${provider}:${capability}` : provider;
+    const now = Date.now();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.providerHealthRow(key) ?? (capability ? this.providerHealthRow(provider) : undefined);
+      const latency = sampleLatency(existing, latencyMs, now, options?.floorExisting);
+      this.statement(`
+        INSERT INTO provider_health(provider, failure_score, updated_at, latency_ms, latency_updated_at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(provider) DO UPDATE SET latency_ms = excluded.latency_ms, latency_updated_at = excluded.latency_updated_at
+      `).run(key, existing?.failure_score ?? 0, existing?.updated_at ?? now, latency, now);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.rollback();
+      throw error;
+    }
+  }
+
+  providerHealthSnapshot(capability?: AutoCapability, now = Date.now()): {
+    failureScores: Map<string, number>;
+    cooldowns: Map<string, number>;
+    latencies: Map<string, number>;
+  } {
+    const rows = this.statement(`
+      SELECT provider, failure_score, updated_at, cooldown_until,
+        CASE WHEN COALESCE(latency_updated_at, updated_at) >= ? THEN latency_ms END AS latency_ms
+      FROM provider_health
+    `).all(now - LATENCY_WINDOW_MS) as Array<Omit<ProviderHealthRow, "latency_updated_at">>;
+    return {
+      failureScores: mergeHealth(rows, capability, (row) => this.decayedScore(row, now)),
+      cooldowns: mergeHealth(rows, capability, (row) => row.cooldown_until !== null && row.cooldown_until > now ? row.cooldown_until : null, false),
+      latencies: mergeHealth(rows, capability, (row) => row.latency_ms),
+    };
+  }
+
+  /** Recent successful-call or censored EWMA latency in ms per provider. */
   providerLatencies(capability?: AutoCapability, now = Date.now()): Map<string, number> {
-    const cutoff = now - 30 * 60_000;
-    const rows = this.statement(
-      "SELECT provider, latency_ms, updated_at FROM provider_health WHERE latency_ms IS NOT NULL AND updated_at >= ?",
-    ).all(cutoff) as Array<{ provider: string; latency_ms: number; updated_at: number }>;
-    const latencies = new Map<string, number>();
-    if (capability) {
-      const suffix = `:${capability}`;
-      for (const row of rows) {
-        if (!row.provider.includes(":")) {
-          latencies.set(row.provider, row.latency_ms);
-        }
-      }
-      for (const row of rows) {
-        if (row.provider.endsWith(suffix)) {
-          const base = row.provider.slice(0, -suffix.length);
-          latencies.set(base, row.latency_ms);
-        }
-      }
-      return latencies;
-    }
-    for (const row of rows) {
-      const base = row.provider.split(":")[0] ?? row.provider;
-      latencies.set(base, Math.max(latencies.get(base) ?? 0, row.latency_ms));
-    }
-    return latencies;
+    return this.providerHealthSnapshot(capability, now).latencies;
   }
 
   /** Active provider-level cooldown timestamp (ms epoch) if currently cooling down, else undefined. */
@@ -305,30 +401,9 @@ export class RotationStore {
 
   /** Active provider-level cooldowns (> now), scoped to capability when provided. */
   providerCooldowns(capability?: AutoCapability, now = Date.now()): Map<string, number> {
-    const rows = this.statement(
-      "SELECT provider, cooldown_until FROM provider_health WHERE cooldown_until IS NOT NULL AND cooldown_until > ?",
-    ).all(now) as Array<{ provider: string; cooldown_until: number }>;
-    const cooldowns = new Map<string, number>();
-    if (capability) {
-      const suffix = `:${capability}`;
-      for (const row of rows) {
-        if (!row.provider.includes(":")) {
-          cooldowns.set(row.provider, row.cooldown_until);
-        }
-      }
-      for (const row of rows) {
-        if (row.provider.endsWith(suffix)) {
-          const base = row.provider.slice(0, -suffix.length);
-          cooldowns.set(base, Math.max(cooldowns.get(base) ?? 0, row.cooldown_until));
-        }
-      }
-      return cooldowns;
-    }
-    for (const row of rows) {
-      const base = row.provider.split(":")[0] ?? row.provider;
-      cooldowns.set(base, Math.max(cooldowns.get(base) ?? 0, row.cooldown_until));
-    }
-    return cooldowns;
+    const rows = this.statement("SELECT provider, cooldown_until FROM provider_health WHERE cooldown_until > ?")
+      .all(now) as Array<{ provider: string; cooldown_until: number }>;
+    return mergeHealth(rows, capability, (row) => row.cooldown_until, false);
   }
 
   /**
@@ -337,31 +412,7 @@ export class RotationStore {
    * legacy unscoped rows); when omitted, returns each provider's worst active score.
    */
   providerFailureScores(capability?: AutoCapability): Map<string, number> {
-    const now = Date.now();
-    const rows = this.statement("SELECT provider, failure_score, updated_at FROM provider_health").all() as
-      Array<{ provider: string; failure_score: number; updated_at: number }>;
-    const scores = new Map<string, number>();
-    if (capability) {
-      const suffix = `:${capability}`;
-      for (const row of rows) {
-        if (!row.provider.includes(":")) {
-          scores.set(row.provider, this.decayedScore(row, now));
-        }
-      }
-      for (const row of rows) {
-        if (row.provider.endsWith(suffix)) {
-          const base = row.provider.slice(0, -suffix.length);
-          scores.set(base, this.decayedScore(row, now));
-        }
-      }
-      return scores;
-    }
-    for (const row of rows) {
-      const base = row.provider.split(":")[0] ?? row.provider;
-      const decayed = this.decayedScore(row, now);
-      scores.set(base, Math.max(scores.get(base) ?? 0, decayed));
-    }
-    return scores;
+    return this.providerHealthSnapshot(capability).failureScores;
   }
 
   private rollback(): void {
@@ -469,6 +520,7 @@ export class RotationStore {
       const cursor = (row?.next_slot ?? 0) % keys.length;
       let slot: number;
       let chosenFp: string | undefined;
+      let probeUntil: number | undefined;
       if (opts.pin !== undefined) {
         if (!keys[opts.pin]) throw new Error(`${provider} key slot ${opts.pin} is missing`);
         slot = opts.pin;
@@ -508,9 +560,10 @@ export class RotationStore {
         const isRecovering = existing !== undefined
           && !(allowExhausted && existing.status === "exhausted")
           && (existing.status === "exhausted" || (existing.status !== "healthy" && existing.cooldown_until !== null && existing.cooldown_until <= now));
-        if (isRecovering && allowed.length > 1 && chosenFp) {
+        if (isRecovering && chosenFp && allowed.some((index) => index !== slot && states[index]?.state !== "benched")) {
+          probeUntil = now + PROBE_LEASE_MS;
           this.statement("UPDATE key_state SET probe_until = ? WHERE provider = ? AND fp = ?")
-            .run(now + PROBE_LEASE_MS, provider, chosenFp);
+            .run(probeUntil, provider, chosenFp);
         }
       }
       // sticky keeps pointing at the key in use; round_robin moves past it; drain never moves.
@@ -526,11 +579,17 @@ export class RotationStore {
       this.db.exec("COMMIT");
       const key = keys[slot];
       if (!key) throw new Error(`${provider} key slot ${slot} is missing`);
-      return { provider, slot, key, masked: maskKey(key), fingerprint: chosenFp ?? keyFingerprint(key) };
+      return { provider, slot, key, masked: maskKey(key), fingerprint: chosenFp ?? keyFingerprint(key), ...(probeUntil !== undefined ? { probeUntil } : {}) };
     } catch (error) {
       this.rollback();
       throw error;
     }
+  }
+
+  releaseProbeLease(selection: KeySelection): void {
+    if (this.closed || selection.probeUntil === undefined) return;
+    this.statement("UPDATE key_state SET probe_until = NULL WHERE provider = ? AND fp = ? AND probe_until = ?")
+      .run(selection.provider, selection.fingerprint, selection.probeUntil);
   }
 
   /** Where each slot stands right now, in key order. */
@@ -581,26 +640,26 @@ export class RotationStore {
     const now = Date.now();
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const current = this.statement("SELECT status, cooldown_until, strikes, last_error_at FROM key_state WHERE provider = ? AND fp = ?")
+      const current = this.statement("SELECT status, cooldown_until, strikes, COALESCE(last_penalty_at, last_error_at) AS penalty_at FROM key_state WHERE provider = ? AND fp = ?")
         .get(selection.provider, selection.fingerprint) as {
-          status: string; cooldown_until: number | null; strikes: number; last_error_at: number | null;
+          status: string; cooldown_until: number | null; strikes: number; penalty_at: number | null;
         } | undefined;
       const rawStrikes = current?.strikes ?? 0;
-      const strikes = current?.last_error_at != null && now - current.last_error_at > STRIKE_DECAY_MS ? 0 : rawStrikes;
+      const strikes = current?.penalty_at != null && now - current.penalty_at > STRIKE_DECAY_MS ? 0 : rawStrikes;
       const keepExhausted = result.ok && result.preserveExhausted === true && current?.status === "exhausted";
-      const skipPenalty = result.ok || result.planLimit || result.nonKeyError;
+      const skipPenalty = result.ok || result.planLimit || result.nonKeyError || result.toolError;
       const penalty = skipPenalty
         ? undefined
         : penaltyFor(result.httpStatus, strikes, result.retryAfterMs, result.exhausted === true);
       const nextStatus = keepExhausted ? "exhausted" : result.ok ? "healthy" : penalty ? penalty.status : (current?.status ?? "healthy");
       const nextCooldown = keepExhausted ? (current?.cooldown_until ?? null) : result.ok ? null : penalty ? now + penalty.cooldownMs : (current?.cooldown_until ?? null);
-      const nextStrikes = keepExhausted ? strikes : result.ok ? 0 : penalty ? strikes + 1 : strikes;
+      const nextStrikes = result.nonKeyError ? rawStrikes : keepExhausted ? strikes : result.ok ? 0 : penalty ? strikes + 1 : strikes;
       const failureDelta = result.ok || result.nonKeyError ? 0 : 1;
       this.statement(`
         INSERT INTO key_state(
           provider, fp, status, cooldown_until, probe_until, strikes, requests, successes, failures, tool_errors,
-          last_http_status, last_latency_ms, last_used_at, last_error, last_error_at
-        ) VALUES (?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+          last_http_status, last_latency_ms, last_used_at, last_error, last_error_at, last_penalty_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider, fp) DO UPDATE SET
           status = excluded.status,
           cooldown_until = excluded.cooldown_until,
@@ -614,7 +673,8 @@ export class RotationStore {
           last_latency_ms = excluded.last_latency_ms,
           last_used_at = excluded.last_used_at,
           last_error = COALESCE(excluded.last_error, key_state.last_error),
-          last_error_at = COALESCE(excluded.last_error_at, key_state.last_error_at)
+          last_error_at = COALESCE(excluded.last_error_at, key_state.last_error_at),
+          last_penalty_at = COALESCE(excluded.last_penalty_at, key_state.last_penalty_at)
       `).run(
         selection.provider,
         selection.fingerprint,
@@ -629,6 +689,7 @@ export class RotationStore {
         now,
         result.error ? result.error.slice(0, 200) : null,
         result.error ? now : null,
+        penalty ? now : null,
       );
       this.db.exec("COMMIT");
     } catch (error) {
@@ -640,11 +701,6 @@ export class RotationStore {
   /** Healthy slots (not benched, not exhausted), in key order, without moving the cursor. */
   usableSlots(provider: string, keys: string[], eligible?: readonly number[]): number[] {
     return this.slotSummary(provider, keys, eligible).healthy;
-  }
-
-  /** Exhausted slots whose window has passed: the last resort when nothing healthy is left. */
-  sunkSlots(provider: string, keys: string[], eligible?: readonly number[]): number[] {
-    return this.slotSummary(provider, keys, eligible).sunk;
   }
 
   recordMonthlyRequestQuota(selection: KeySelection, quota: MonthlyRequestQuota): void {
@@ -686,6 +742,7 @@ export class RotationStore {
       return;
     }
     const now = Date.now();
+    const checkedAt = opts.readStartedAt !== undefined ? Math.min(now, opts.readStartedAt) : now;
     const fp = keyFingerprint(key);
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -695,7 +752,7 @@ export class RotationStore {
           quota_remaining = excluded.quota_remaining,
           quota_checked_at = excluded.quota_checked_at,
           quota_unit = COALESCE(excluded.quota_unit, key_state.quota_unit)
-      `).run(provider, fp, remaining, now, unit);
+      `).run(provider, fp, remaining, checkedAt, unit);
       if (remaining <= 0 && exhaustOnZero) {
         // Confirmed empty: bench for 6h and advance strikes >= 1 so a follow-up 402 does not shrink backoff to 30m.
         this.statement(`
@@ -703,14 +760,16 @@ export class RotationStore {
           SET status = 'exhausted',
               cooldown_until = MAX(COALESCE(cooldown_until, 0), ?),
               probe_until = NULL,
-              strikes = MAX(strikes, 1)
+              strikes = MAX(strikes, 1),
+              last_penalty_at = ?
           WHERE provider = ? AND fp = ? AND status IN ('healthy', 'exhausted', 'cooldown')
-        `).run(now + 6 * HOUR, provider, fp);
+        `).run(now + 6 * HOUR, now, provider, fp);
       } else if (remaining > 0 && !preserveStatusOnPositive) {
         this.statement(`
           UPDATE key_state SET status = 'healthy', cooldown_until = NULL, probe_until = NULL, strikes = 0
           WHERE provider = ? AND fp = ? AND status = 'exhausted'
-        `).run(provider, fp);
+            AND (? IS NULL OR COALESCE(last_penalty_at, last_error_at, 0) <= ?)
+        `).run(provider, fp, opts.readStartedAt ?? null, opts.readStartedAt ?? null);
       }
       this.db.exec("COMMIT");
     } catch (error) {
@@ -729,9 +788,9 @@ export class RotationStore {
     const trimmed = message.slice(0, 200);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const current = this.statement("SELECT status, cooldown_until, strikes FROM key_state WHERE provider = ? AND fp = ?")
-        .get(provider, fp) as { status: string; cooldown_until: number | null; strikes: number } | undefined;
-      const strikes = current?.strikes ?? 0;
+      const current = this.statement("SELECT status, cooldown_until, strikes, COALESCE(last_penalty_at, last_error_at) AS penalty_at FROM key_state WHERE provider = ? AND fp = ?")
+        .get(provider, fp) as { status: string; cooldown_until: number | null; strikes: number; penalty_at: number | null } | undefined;
+      const strikes = current?.penalty_at != null && now - current.penalty_at > STRIKE_DECAY_MS ? 0 : current?.strikes ?? 0;
       const penalty = status === 401 || status === 402 ? penaltyFor(status, strikes, undefined, status === 402) : undefined;
       const nextStatus = penalty ? penalty.status : (current?.status ?? "healthy");
       const nextCooldown = penalty
@@ -740,8 +799,8 @@ export class RotationStore {
       const nextStrikes = penalty ? Math.max(strikes + 1, 1) : strikes;
       this.statement(`
         INSERT INTO key_state(
-          provider, fp, status, cooldown_until, probe_until, strikes, last_http_status, last_error, last_error_at
-        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)
+          provider, fp, status, cooldown_until, probe_until, strikes, last_http_status, last_error, last_error_at, last_penalty_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
         ON CONFLICT(provider, fp) DO UPDATE SET
           status = excluded.status,
           cooldown_until = excluded.cooldown_until,
@@ -749,8 +808,9 @@ export class RotationStore {
           strikes = excluded.strikes,
           last_http_status = excluded.last_http_status,
           last_error = excluded.last_error,
-          last_error_at = excluded.last_error_at
-      `).run(provider, fp, nextStatus, nextCooldown, nextStrikes, status, trimmed, now);
+          last_error_at = excluded.last_error_at,
+          last_penalty_at = COALESCE(excluded.last_penalty_at, key_state.last_penalty_at)
+      `).run(provider, fp, nextStatus, nextCooldown, nextStrikes, status, trimmed, now, penalty ? now : null);
       this.db.exec("COMMIT");
     } catch (error) {
       this.rollback();

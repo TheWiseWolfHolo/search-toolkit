@@ -14,7 +14,7 @@
 ## Rotation and failure isolation
 
 - Rotation state is coordinated through an atomic SQLite transaction shared with the result cache and tool catalog on a single WAL connection.
-- `401` and `403` bench only the selected key, for 1 hour and then longer on repeated faults (6 and 24 hours); the key is tried again when its window ends, with half-open probe leasing to prevent thundering-herd retries.
+- Key-auth `401` and `403` bench only the selected key for 1, 6, then 24 hours. The key gets a half-open probe after its window ends. Policy and safety `403` responses never bench keys or trigger failover.
 - `402` and Tavily `432`/`433` (and explicit out-of-credit wording under statusless/400/401/403/429) mark a key exhausted for 30 minutes, then 6 and 24 hours. `429` and Tavily `434` (Flex Tier Capacity) bench for 1, 5, then 15 minutes, or for the provider's `Retry-After` / `X-RateLimit-Reset`.
 - Network and `5xx` failures can retry the next healthy key once, do not bench the key, and never reset an already-benched or exhausted key back to healthy.
 - `400`, `404`, `422`, validation errors (`InvalidRequestError`), and unexpected arguments remain request-shape errors; they do not burn through the rest of the key pool.
@@ -41,6 +41,9 @@ Codex should use `default_tools_approval_mode = "writes"` so non-read-only tools
 ## HTTP transport
 
 Streamable HTTP authenticates with a bearer token whose SHA-256 hash is compared in constant time. Token policies should set explicit `role: "owner" | "client"` (legacy tokens without `role` are treated as owner only when no restrictions are set). Shared client tokens should carry a tool allowlist (`tools`), per-tool argument restrictions (`allowedToolArguments`, e.g. `{"grok_*":{"depth":["fast","deep"]}}`; global `allowedArgumentValues` is also supported), a per-minute call limit (`requestsPerMinute`), and a session cap (`maxSessions`).
+
+- Argument allowlists apply after schema defaults and routing presets resolve effective values, including calls made through `provider_call`. Tool patterns in `allowedToolArguments` accept an exact tool name or a nonempty prefix followed by a single trailing `*`. Leading, embedded, and repeated wildcards are rejected.
+- Duplicate token hashes are rejected even when their hex letter case differs. An HTTP client disconnect aborts the request and propagates cancellation to upstream work.
 
 - Both `tools` and argument restrictions are enforced on direct calls, inside `provider_call`, and on `search_rotation_probe`; `provider_tools` hides disallowed tools.
 - `search_pool_status` live `refreshQuota: true` is restricted to owner callers.

@@ -1,6 +1,6 @@
 {
   "name": "@thewisewolfholo/search-toolkit",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Official-first web tools for AI agents with multi-key rotation, MCP, CLI, and Agent Skills.",
   "type": "module",
   "license": "MIT",
@@ -36,6 +36,7 @@
     "build": "tsc -p tsconfig.build.json",
     "build:all": "tsc -p tsconfig.json",
     "test": "npm run build:all && node --test dist/tests/*.test.js",
+    "check:invariants": "npm run build:all && node dist/scripts/check-invariants.js",
     "smoke:mcp": "npm run build:all && node dist/scripts/smoke-mcp.js",
     "measure": "npm run build:all && node dist/scripts/measure.js",
     "smoke:http": "npm run build:all && node dist/scripts/smoke-http.js",

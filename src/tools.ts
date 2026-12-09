@@ -33,7 +33,7 @@ export const AUTO_TOOL: Tool = {
         type: "string",
         enum: ["general", "exact", "current", "official", "context", "scholar", "code"],
         default: "general",
-        description: "exact: quoted strings and error messages; current: news (past week by default); official: vendor or government sites; context: grounding chunks; scholar: papers; code: repositories and code examples",
+        description: "exact: quoted strings and error messages; current: news (past week by default); official: vendor or government sites; context: grounding chunks; scholar: papers (call serper_scholar directly when citation counts are required); code: repositories and code examples",
       },
       quality: {
         type: "string",
@@ -56,7 +56,7 @@ export const AUTO_TOOL: Tool = {
         type: "array",
         maxItems: 20,
         items: { type: "string", minLength: 1 },
-        description: "Restrict results to these domains (mapped to native domain filters or site: operators)",
+        description: "Restrict results to these domains or case-sensitive path prefixes (e.g. github.com/org); routed automatically to path-capable providers",
       },
       excludeDomains: {
         type: "array",
@@ -79,7 +79,7 @@ export const AUTO_TOOL: Tool = {
       },
       crossCheck: {
         type: "boolean",
-        description: "Run two independent indexes concurrently (auto-refilling from a 3rd if one fails or is empty) and merge by URL. Omit to use the server's active routing preset. Ignored for context mode, where results are not itemised.",
+        description: "Run two independent indexes concurrently and merge by URL. Corroborated hits appear first with 'found by:' attribution; searchToolkitAuto.crossCheck.status reports complete, partial, or unavailable. Omit to follow the server preset. Ignored in context mode.",
       },
     },
     required: ["query"],

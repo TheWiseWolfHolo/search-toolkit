@@ -340,6 +340,9 @@ async function parseGatewayJsonResponse(response: Response, expectedToolName: st
 export async function parseGatewaySseStream(response: Response, expectedToolName: string): Promise<GatewayStreamOutcome> {
   const outcome: GatewayStreamOutcome = { warnings: [] };
   const processLine = (rawLine: string) => {
+    if (Buffer.byteLength(rawLine, "utf8") > MAX_SSE_LINE_BYTES) {
+      throw new HttpError("HTTP 502: Vercel AI Gateway SSE response exceeded line size limit", 502);
+    }
     const line = rawLine.trim();
     if (!line.startsWith("data:")) return;
     const payload = line.slice(5).trim();
@@ -368,22 +371,24 @@ export async function parseGatewaySseStream(response: Response, expectedToolName
       if (done) break;
       totalBytes += value.byteLength;
       if (totalBytes > MAX_SSE_TOTAL_BYTES) {
-        await reader.cancel().catch(() => undefined);
         throw new HttpError("HTTP 502: Vercel AI Gateway SSE response exceeded total size limit", 502);
       }
       buffer += decoder.decode(value, { stream: true });
-      if (buffer.length > MAX_SSE_LINE_BYTES) {
-        await reader.cancel().catch(() => undefined);
-        throw new HttpError("HTTP 502: Vercel AI Gateway SSE response exceeded buffer limit", 502);
-      }
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? "";
       for (const line of lines) processLine(line);
+      const remainder = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
+      if (Buffer.byteLength(remainder, "utf8") > MAX_SSE_LINE_BYTES) {
+        throw new HttpError("HTTP 502: Vercel AI Gateway SSE response exceeded line size limit", 502);
+      }
     }
     buffer += decoder.decode();
     if (buffer) {
       for (const line of buffer.split(/\r?\n/)) processLine(line);
     }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
   } finally {
     reader.releaseLock();
   }

@@ -1,11 +1,13 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { abortError, isAbortError } from "./errors.js";
 import { cleanError, isToolErrorResult, result } from "./provenance.js";
+import { routeCallOptions } from "./routing-runner.js";
 import type { CallToolOptions, ProviderConfig, ToolBinding, ToolkitConfig } from "./types.js";
 
 export interface ProbeContext {
   config: ToolkitConfig;
   bindings: ReadonlyMap<string, ToolBinding>;
+  validateArguments: (tool: Tool, arguments_: Record<string, unknown>) => Record<string, unknown>;
   poolStatus: (provider: string, config: ProviderConfig, verbose: boolean, isOwner: boolean) => unknown;
 }
 
@@ -41,14 +43,16 @@ export async function runProbe(
       ? Array.from({ length: Math.min(Number(args.calls ?? config.keys.length), config.keys.length, 12) }, (_, index) => index)
       : [undefined];
   const attempts: unknown[] = [];
+  const effectiveArgs = ctx.validateArguments(selected.exposed, probeArguments(selected.exposed, String(args.query ?? ""), 1));
+  const routeOptions = routeCallOptions(ctx.config, selected, signal);
   for (const [index, slot] of slots.entries()) {
     if (signal?.aborted) throw abortError(signal.reason);
     const options = {
+      ...routeOptions,
       ...(slot !== undefined ? { slot } : {}),
-      ...(signal ? { signal } : {}),
     };
     try {
-      const output = await selected.call(probeArguments(selected.exposed, String(args.query ?? ""), 1), options);
+      const output = await selected.call(effectiveArgs, options);
       attempts.push({ index: index + 1, ...(slot !== undefined ? { slot } : {}), ok: !isToolErrorResult(output), meta: extractMeta(output) });
     } catch (error) {
       if (isAbortError(error, signal)) throw error;

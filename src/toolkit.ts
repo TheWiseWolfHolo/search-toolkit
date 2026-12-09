@@ -10,7 +10,7 @@ import {
   bodyText, combineBatchFetch, isUsableFetchResult, parseFetchUrls, readableFetchOutput, type TruncateOptions,
 } from "./fetching.js";
 import { runProbe } from "./probe.js";
-import { cleanError, registerKnownSecrets, result } from "./provenance.js";
+import { cleanError, registerKnownSecrets, result, updateAutoMetadata } from "./provenance.js";
 import { readAllQuotas, type QuotaRow } from "./quota.js";
 import {
   capSearchOutput, filterExactQuotedPhrases, filterOutputByDomains, hasContextContent, itemsOf, succeeded,
@@ -27,6 +27,7 @@ import {
   type ChainHistory, type ChainSpec, type RoutingContext,
 } from "./routing-runner.js";
 import { shapeTool } from "./shape.js";
+import { Singleflight } from "./singleflight.js";
 import { buildToolkitStatus, poolStatus } from "./status.js";
 import {
   AUTO_TOOL, CURATED_SPECIALIST_TOOLS, FETCH_TOOL, GATEWAY_CALL_TOOL, GATEWAY_LIST_TOOL, GATEWAY_TOOL_NAMES,
@@ -54,12 +55,6 @@ export interface ToolkitOptions {
 
 type Validator = ReturnType<AjvJsonSchemaValidator["getValidator"]>;
 
-interface SingleflightEntry<T> {
-  controller: AbortController;
-  waiters: number;
-  promise: Promise<T>;
-}
-
 const DEFAULT_BALANCED_EXCERPT_CHARS = 700;
 const DEFAULT_MAX_EXCERPT_CHARS = 1_800;
 const LEAN_TOOL_NAMES = new Set(MANAGEMENT_TOOL_NAMES);
@@ -81,10 +76,11 @@ export class SearchToolkit {
   private readonly upstreams = new Map<string, UpstreamMcpProvider>();
   private readonly listeners = new Set<() => void>();
   private readonly validators = new Map<string, Validator | null>();
-  private readonly validatorFactory = new AjvJsonSchemaValidator();
+  private validatorFactory?: AjvJsonSchemaValidator;
   private readonly catalog: ToolCatalogCache;
-  private readonly inflight = new Map<string, SingleflightEntry<unknown>>();
+  private readonly inflight = new Map<string, Singleflight<unknown>>();
   private readonly fetchCoordinator: FetchCoordinator;
+  private catalogGeneration = 0;
   private closed = false;
   private closePromise: Promise<void> | undefined;
 
@@ -142,6 +138,7 @@ export class SearchToolkit {
       }
     }
     for (const managed of this.managementBindings()) this.bindings.set(managed.exposed.name, managed);
+    this.catalogGeneration += 1;
     // Start stale background catalog refreshes only after initial registrations finish so fast refreshes cannot be overwritten.
     for (const startRefresh of pendingRefreshes) startRefresh();
   }
@@ -155,14 +152,16 @@ export class SearchToolkit {
     return exposed.filter((tool) => !GATEWAY_TOOL_NAMES.has(tool.name));
   }
 
-  /** Convenience helper returning visible tools filtered by profile and optional allowTool predicate. */
-  visibleTools(
-    profileOrAllow?: ToolkitProfile | ((tool: Tool) => boolean),
-    allowTool?: (tool: Tool) => boolean,
-  ): Tool[] {
-    const profile = typeof profileOrAllow === "string" ? profileOrAllow : undefined;
-    const filter = typeof profileOrAllow === "function" ? profileOrAllow : allowTool;
-    return this.listTools(profile).filter((tool) => filter?.(tool) ?? true);
+  /** Look up a single exposed tool without rebuilding the profile's tool list. */
+  getTool(name: string, profile = this.profile): Tool | undefined {
+    if (profile === "lean" && !LEAN_TOOL_NAMES.has(name)) return undefined;
+    if (profile === "curated" && !CURATED_TOOL_NAMES.has(name)) return undefined;
+    if (profile === "full" && GATEWAY_TOOL_NAMES.has(name)) return undefined;
+    return this.bindings.get(name)?.exposed;
+  }
+
+  get toolsGeneration(): number {
+    return this.catalogGeneration;
   }
 
   /** Subscribe to tool-catalog changes (an upstream's tools changed after a background refresh). */
@@ -172,7 +171,7 @@ export class SearchToolkit {
   }
 
   /** Refresh live balance/quota readings from enabled providers' billing APIs. */
-  async refreshQuotas(options?: { providers?: string[]; force?: boolean }): Promise<QuotaRow[]> {
+  async refreshQuotas(options?: { providers?: string[]; force?: boolean; signal?: AbortSignal }): Promise<QuotaRow[]> {
     return readAllQuotas(this.config.providers, this.rotation, options);
   }
 
@@ -186,8 +185,9 @@ export class SearchToolkit {
     if (!binding) throw new Error(`Unknown Search Toolkit tool: ${name}`);
     const args = this.validateArguments(binding.exposed, arguments_);
     if (name === AUTO_TOOL.name) return this.callAuto(args, callOptions);
-    if (name === IMAGES_TOOL.name) return this.callImageSearch(args, callOptions?.signal);
     if (name === FETCH_TOOL.name) return this.callFetch(args, callOptions);
+    this.assertEffectiveArguments(binding.exposed, args, callOptions);
+    if (name === IMAGES_TOOL.name) return this.callImageSearch(args, callOptions?.signal);
     if (name === GATEWAY_LIST_TOOL.name) return this.gatewayList(args, callOptions?.allowTool);
     if (name === GATEWAY_CALL_TOOL.name) return this.gatewayCall(args, callOptions);
     if (name === PROBE_TOOL.name) return this.probe(args, callOptions);
@@ -196,7 +196,7 @@ export class SearchToolkit {
         if (callOptions?.isOwner === false) {
           throw new Error("refreshQuota requires owner access");
         }
-        const quotaRows = await this.refreshQuotas();
+        const quotaRows = await this.refreshQuotas(callOptions?.signal ? { signal: callOptions.signal } : undefined);
         const snapshot = this.status(args.verbose === true, callOptions) as Record<string, unknown>;
         return result({ ...snapshot, quotaRefresh: quotaRows });
       }
@@ -224,11 +224,12 @@ export class SearchToolkit {
     }, signal);
   }
 
-  /** Validate and default arguments against the exposed schema. A schema the validator cannot compile is left to the upstream. */
+  /** Validate arguments against the exposed schema. A schema the validator cannot compile is left to the upstream. */
   validateArguments(tool: Tool, arguments_: Record<string, unknown>): Record<string, unknown> {
     let validator = this.validators.get(tool.name);
     if (validator === undefined) {
       try {
+        this.validatorFactory ??= new AjvJsonSchemaValidator();
         validator = this.validatorFactory.getValidator(tool.inputSchema as Parameters<AjvJsonSchemaValidator["getValidator"]>[0]);
       } catch {
         validator = null;
@@ -239,6 +240,18 @@ export class SearchToolkit {
     const validation = validator(arguments_ ?? {});
     if (!validation.valid) throw new InvalidRequestError(`Invalid arguments for ${tool.name}: ${validation.errorMessage}`);
     return validation.data as Record<string, unknown>;
+  }
+
+  private assertEffectiveArguments(tool: Tool, args: Record<string, unknown>, options?: CallToolOptions): void {
+    if (!options?.assertEffectiveArguments) return;
+    const effective = { ...args };
+    // Use schema defaults for policy without injecting extra fields into upstream calls.
+    for (const [name, schema] of Object.entries(tool.inputSchema.properties ?? {})) {
+      if (effective[name] === undefined && schema && typeof schema === "object" && Object.hasOwn(schema, "default")) {
+        effective[name] = (schema as { default: unknown }).default;
+      }
+    }
+    options.assertEffectiveArguments(tool.name, effective);
   }
 
   close(): Promise<void> {
@@ -279,6 +292,13 @@ export class SearchToolkit {
       bindings: this.bindings,
       noteOutcome: (provider, failed, capability, cooldownMs, latencyMs) =>
         this.noteOutcome(provider, failed, capability, cooldownMs, latencyMs),
+      noteLatency: (provider, elapsedMs, capability) => {
+        try {
+          this.rotation.recordProviderLatency(provider, elapsedMs, capability, { floorExisting: true });
+        } catch {
+          // Provider health is advisory.
+        }
+      },
     };
   }
 
@@ -353,6 +373,7 @@ export class SearchToolkit {
       if (toolsFingerprint(tools) === known) return;
       try {
         this.registerProvider(name, this.shapeBindings(config, filterBindings(config, provider.bindingsFor(tools))));
+        this.catalogGeneration += 1;
         for (const listener of this.listeners) listener();
       } catch (error) {
         this.warnings.push(`${name} catalog refresh: ${cleanError(error)}`);
@@ -380,54 +401,15 @@ export class SearchToolkit {
     callerSignal?: AbortSignal,
   ): Promise<T> {
     if (callerSignal?.aborted) throw abortError(callerSignal.reason);
-    let entry = this.inflight.get(key) as SingleflightEntry<T> | undefined;
+    let entry = this.inflight.get(key) as Singleflight<T> | undefined;
     if (!entry) {
-      const controller = new AbortController();
-      const created: SingleflightEntry<T> = {
-        controller,
-        waiters: 0,
-        promise: work(controller.signal).finally(() => {
-          if (this.inflight.get(key) === created) this.inflight.delete(key);
-        }),
-      };
-      // Prevent unhandled rejection when every waiter aborts before the underlying work rejects.
-      void created.promise.catch(() => undefined);
+      const created = new Singleflight(work, () => {
+        if (this.inflight.get(key) === created) this.inflight.delete(key);
+      });
       this.inflight.set(key, created);
       entry = created;
     }
-    entry.waiters += 1;
-    let released = false;
-    const release = (abortIfEmpty: boolean): void => {
-      if (released) return;
-      released = true;
-      entry.waiters = Math.max(0, entry.waiters - 1);
-      if (abortIfEmpty && entry.waiters === 0 && !entry.controller.signal.aborted) {
-        if (this.inflight.get(key) === entry) this.inflight.delete(key);
-        entry.controller.abort(callerSignal?.reason);
-      }
-    };
-    const onAbort = (): void => release(true);
-    callerSignal?.addEventListener("abort", onAbort, { once: true });
-    try {
-      if (!callerSignal) return await entry.promise;
-      return await new Promise<T>((resolve, reject) => {
-        const rejectAbort = () => reject(abortError(callerSignal.reason));
-        callerSignal.addEventListener("abort", rejectAbort, { once: true });
-        entry.promise.then(
-          (value) => {
-            callerSignal.removeEventListener("abort", rejectAbort);
-            resolve(value);
-          },
-          (error) => {
-            callerSignal.removeEventListener("abort", rejectAbort);
-            reject(error);
-          },
-        );
-      });
-    } finally {
-      callerSignal?.removeEventListener("abort", onAbort);
-      release(false);
-    }
+    return entry.join(callerSignal);
   }
 
   private async callAuto(args: Record<string, unknown>, callOptions?: CallToolOptions): Promise<unknown> {
@@ -449,10 +431,22 @@ export class SearchToolkit {
     const includeDomains = cleanDomains(args.includeDomains);
     const excludeDomains = cleanDomains(args.excludeDomains);
     const effectiveFreshness = normalizedFreshness(mode, args.freshness);
-    const key = cacheKey("search_auto:v3", {
+    this.assertEffectiveArguments(AUTO_TOOL, {
+      ...args,
+      mode,
+      quality,
+      limit,
+      crossCheck: wantsCrossCheck,
+      ...(mode !== "context" ? { maxCharsPerResult: maxCharsPerItem } : {
+        maximumNumberOfTokens: args.maximumNumberOfTokens ?? (quality === "max" ? 8192 : 4096),
+      }),
+      ...(effectiveFreshness ? { freshness: effectiveFreshness } : {}),
+    }, callOptions);
+    const key = cacheKey("search_auto:v4", {
       query: query.trim(),
       mode,
       quality,
+      keylessPolicy: policy.keylessPolicy,
       limit,
       freshness: effectiveFreshness,
       includeDomains: includeDomains.length ? [...new Set(includeDomains)].sort() : undefined,
@@ -461,11 +455,11 @@ export class SearchToolkit {
       maximumNumberOfTokens: mode === "context" ? args.maximumNumberOfTokens : undefined,
       crossCheck: wantsCrossCheck && mode !== "context",
     });
-    const hit = this.fromCache(key);
+    const hit = this.fromCache(key, policy.preset);
     if (hit) return hit;
 
-    return this.withSingleflight(key, async (sharedSignal) => {
-      const recheck = this.fromCache(key);
+    const answer = await this.withSingleflight(key, async (sharedSignal) => {
+      const recheck = this.fromCache(key, policy.preset);
       if (recheck) return recheck;
       const ttl = mode === "current" ? this.cacheTtl.news : this.cacheTtl.search;
       const candidates = autoCandidates(mode, quality, args, keylessRoutes(this.config, "search"), policy.keylessPolicy);
@@ -505,8 +499,9 @@ export class SearchToolkit {
       // Context mode keeps full passages unless maxCharsPerResult was explicitly given, while still capping item count.
       const capChars = mode === "context" ? explicitMaxChars : maxCharsPerItem;
       const rendered = capSearchOutput(output, capChars, limit, query);
-      return history ? rendered : this.remember(key, rendered, ttl);
+      return wantsCrossCheck && mode !== "context" ? rendered : this.remember(key, rendered, ttl);
     }, signal);
+    return updateAutoMetadata(answer, { preset: policy.preset === "balanced" ? undefined : policy.preset });
   }
 
   private async callImageSearch(args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
@@ -565,6 +560,7 @@ export class SearchToolkit {
     const quality: AutoQuality = args.quality === "max" || args.quality === "balanced"
       ? args.quality
       : policy.defaultFetchQuality;
+    this.assertEffectiveArguments(FETCH_TOOL, { ...args, quality }, callOptions);
     const maxChars = typeof args.maxChars === "number" ? args.maxChars : 12_000;
     const offset = typeof args.offset === "number" && args.offset > 0 ? Math.floor(args.offset) : 0;
     const section = typeof args.section === "string" && args.section.trim() ? args.section.trim() : undefined;
@@ -596,6 +592,7 @@ export class SearchToolkit {
         sharedSignal,
       ),
       signal,
+      policy,
     );
     if (urls.length === 1) {
       return runSingle(urls[0] as string, maxChars, false);
@@ -603,12 +600,13 @@ export class SearchToolkit {
     const perUrlChars = Math.floor(maxChars / urls.length);
     const settled = await Promise.allSettled(urls.map((url) => runSingle(url, perUrlChars, true)));
     if (signal?.aborted) throw abortError(signal.reason);
-    return combineBatchFetch(urls, settled, quality);
+    const output = combineBatchFetch(urls, settled, quality);
+    return policy.preset === "balanced" ? output : updateAutoMetadata(output, { preset: policy.preset });
   }
 
-  private fromCache(key: string): unknown | undefined {
+  private fromCache(key: string, preset?: RoutingPreset): unknown | undefined {
     const hit = this.cache?.get(key);
-    return hit ? markCached(hit.value, hit.ageMs) : undefined;
+    return hit ? markCached(hit.value, hit.ageMs, preset) : undefined;
   }
 
   /** Cache an answer that came from a provider that actually succeeded, then hand it back. */
@@ -662,13 +660,20 @@ export class SearchToolkit {
       throw new Error(`Tool ${name} is not available for this token`);
     }
     const inner = args.arguments && typeof args.arguments === "object" ? args.arguments as Record<string, unknown> : {};
-    return this.invokeBinding(target, this.validateArguments(target.exposed, inner), callOptions?.signal);
+    const effective = this.validateArguments(target.exposed, inner);
+    this.assertEffectiveArguments(target.exposed, effective, callOptions);
+    return this.invokeBinding(target, effective, callOptions?.signal);
   }
 
   private async probe(args: Record<string, unknown>, scope?: CallToolOptions): Promise<unknown> {
     return runProbe({
       config: this.config,
       bindings: this.bindings,
+      validateArguments: (tool, arguments_) => {
+        const effective = this.validateArguments(tool, arguments_);
+        this.assertEffectiveArguments(tool, effective, scope);
+        return effective;
+      },
       poolStatus: (provider, config, verbose, isOwner) => poolStatus(this.rotation, provider, config, verbose, isOwner),
     }, args, scope);
   }
