@@ -10,7 +10,7 @@ import { cleanExcerpt, focusExcerpt, queryTerms } from "../src/excerpt.js";
 import { FetchCoordinator } from "../src/fetch-cache.js";
 import { isUsableFetchText, readableFetchOutput, truncateBody } from "../src/fetching.js";
 import { canonicalUrl, dedupeItems, nearDuplicateKey } from "../src/merge.js";
-import { filterExactQuotedPhrases, filterOutputByDomains, hasContextContent } from "../src/result-postprocess.js";
+import { assessSearchScope, filterOutputByDomains, hasContextContent } from "../src/result-postprocess.js";
 import { extractUpstreamSearchItems } from "../src/rest/normalize.js";
 import { autoCandidates } from "../src/routes.js";
 import { safeSlice } from "../src/shape.js";
@@ -63,14 +63,14 @@ test("a long excerpt keeps the sentences that mention the query", () => {
   assert.match(focusExcerpt(text, "kubernetes", 60), /^Node\.js ships/);
 });
 
-test("the same page in another release or mirror collapses; different questions do not", () => {
+test("different releases, mirrors and questions retain their own excerpts", () => {
   const items = dedupeItems([
     { title: "SQLite | Node.js v24.13.1 Documentation", url: "https://nodejs.org/download/release/v24.13.1/docs/api/sqlite.html", text: "a" },
     { title: "SQLite | Node.js v24.17.0 Documentation", url: "https://nodejs.org/dist/v24.17.0/docs/api/sqlite.html", text: "b" },
     { title: "如何评价 DeepSeek V4.1 Flash？", url: "https://www.zhihu.com/question/1", text: "c" },
     { title: "如何评价 DeepSeek V4.2 Flash？", url: "https://www.zhihu.com/question/2", text: "d" },
   ]);
-  assert.deepEqual(items.map((item) => item.text), ["a", "c", "d"]);
+  assert.deepEqual(items.map((item) => item.text), ["a", "b", "c", "d"]);
   assert.notEqual(nearDuplicateKey({ title: "Pricing", url: "https://a.com/x" }), nearDuplicateKey({ title: "Pricing", url: "https://a.com/y" }));
 });
 
@@ -711,7 +711,7 @@ test("FetchCoordinator never overwrites wider or uncapped cache entries with nar
   }
 });
 
-test("filterExactQuotedPhrases ignores missing title/text without matching literal undefined and filterOutputByDomains handles Brave grounding and metadata preservation", () => {
+test("quote checks ignore missing fields and domain filters preserve Brave grounding metadata", () => {
   const exactOutput = {
     content: [
       { type: "text", text: JSON.stringify({ searchToolkitRoute: { provider: "exa", tool: "exa_web_search_advanced_exa" } }) },
@@ -727,7 +727,7 @@ test("filterExactQuotedPhrases ignores missing title/text without matching liter
       },
     },
   };
-  const filteredExact = filterExactQuotedPhrases(exactOutput, ["UNDEFINED"]) as {
+  const filteredExact = assessSearchScope(exactOutput, ["UNDEFINED"], undefined, true) as {
     structuredContent: { data: { items: Array<{ url: string }> } };
   };
   assert.deepEqual(filteredExact.structuredContent.data.items.map((item) => item.url), ["https://b.example/real"]);

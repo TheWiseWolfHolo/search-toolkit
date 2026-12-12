@@ -6,19 +6,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$InstallDir = $InstallDir.TrimEnd('\')
-$DataDir = $DataDir.TrimEnd('\')
-
-Write-Host "[search-toolkit] Building production TypeScript (src only)..."
-Push-Location $RepoRoot
-try {
-  npm run build
-  if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
-  $pkg = Get-Content (Join-Path $RepoRoot "package.json") -Raw | ConvertFrom-Json
-  $rawCommit = git rev-parse --short HEAD 2>$null
-  $commit = if ($rawCommit) { "$rawCommit".Trim() } else { "unknown" }
-} finally {
-  Pop-Location
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+$DataDir = [IO.Path]::GetFullPath($DataDir).TrimEnd('\')
+if (-not [IO.Path]::GetFileName($InstallDir) -or $InstallDir.Length -le 3) { throw "Invalid installation directory" }
+if ((Test-Path -LiteralPath $InstallDir) -and
+    ((Get-Item -LiteralPath $InstallDir).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+  throw "InstallDir must point directly to the application directory"
+}
+if ($DataDir -eq $InstallDir -or $DataDir.StartsWith("$InstallDir\", [StringComparison]::OrdinalIgnoreCase)) {
+  throw "Keep runtime data outside the application directory"
 }
 
 New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
@@ -44,40 +40,49 @@ function Get-Sha256Hex([string]$Path) {
 }
 
 function Find-RunningInstallProcesses([string]$TargetDir) {
-  try {
-    return @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-      Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($TargetDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 })
-  } catch {
-    return @()
+  Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object {
+    $_.CommandLine -and $_.CommandLine.Replace('/', '\').IndexOf("$TargetDir\dist\src\", [StringComparison]::OrdinalIgnoreCase) -ge 0
   }
 }
 
 try {
-  New-Item -ItemType Directory -Path (Join-Path $stagingDir "dist\src") -Force | Out-Null
-  New-Item -ItemType Directory -Path (Join-Path $stagingDir "skills\search-toolkit") -Force | Out-Null
-
-  # Copy ONLY production runtime artifacts (no dist/tests, dist/scripts, or skills/*-workspace).
-  Copy-Item -Recurse -Force (Join-Path $RepoRoot "dist\src\*") (Join-Path $stagingDir "dist\src")
-  Get-ChildItem -LiteralPath (Join-Path $stagingDir "dist\src") -Recurse -File |
-    Where-Object { $_.Name -like "*.map" -or $_.Name -like "*.d.ts" } |
-    Remove-Item -Force
-  Copy-Item -Recurse -Force (Join-Path $RepoRoot "skills\search-toolkit\*") (Join-Path $stagingDir "skills\search-toolkit")
-  foreach ($file in @("package.json", "package-lock.json", "config.example.json")) {
-    Copy-Item -Force (Join-Path $RepoRoot $file) (Join-Path $stagingDir $file)
-  }
-
-  Write-Host "[search-toolkit] Installing production dependencies into staging directory..."
-  Push-Location $stagingDir
+  New-Item -ItemType Directory -Path $stagingDir | Out-Null
+  Write-Host "[search-toolkit] Building production TypeScript directly into a fresh directory..."
+  Push-Location -LiteralPath $RepoRoot
   try {
-    npm ci --omit=dev --ignore-scripts
-    if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+    npm run build -- --outDir (Join-Path $stagingDir "dist")
+    if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+    $pkg = Get-Content -LiteralPath (Join-Path $RepoRoot "package.json") -Raw | ConvertFrom-Json
+    $rawCommit = git rev-parse --short HEAD 2>$null
+    $commit = if ($rawCommit) { "$rawCommit".Trim() } else { "unknown" }
+    if ($rawCommit -and (git status --porcelain)) { $commit += "-dirty" }
   } finally {
     Pop-Location
   }
 
-  $httpEntry = Join-Path $stagingDir "dist\src\http-server.js"
-  $mcpEntry = Join-Path $stagingDir "dist\src\mcp-server.js"
-  $cliEntry = Join-Path $stagingDir "dist\src\cli.js"
+  $skillsDir = Join-Path $stagingDir "skills"
+  New-Item -ItemType Directory -Path $skillsDir | Out-Null
+  Copy-Item -LiteralPath (Join-Path $RepoRoot "skills\search-toolkit") -Destination $skillsDir -Recurse
+  foreach ($file in @("package.json", "package-lock.json", "config.example.json")) {
+    Copy-Item -LiteralPath (Join-Path $RepoRoot $file) -Destination $stagingDir
+  }
+
+  $files = [ordered]@{}
+  foreach ($file in (Get-ChildItem -LiteralPath $stagingDir -File -Recurse | Sort-Object FullName)) {
+    $name = $file.FullName.Substring($stagingDir.Length + 1).Replace('\', '/')
+    $files[$name] = Get-Sha256Hex $file.FullName
+  }
+  foreach ($entry in $pkg.bin.PSObject.Properties.Value) {
+    if (-not $files.Contains($entry)) { throw "Missing built entry point $entry" }
+  }
+  Write-Host "[search-toolkit] Installing locked production dependencies into staging..."
+  Push-Location -LiteralPath $stagingDir
+  try {
+    npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+    if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+  } finally {
+    Pop-Location
+  }
   $receipt = [ordered]@{
     app = "search-toolkit"
     version = $pkg.version
@@ -86,77 +91,58 @@ try {
     sourceRepo = $RepoRoot
     installDir = $InstallDir
     dataDir = $DataDir
-    files = [ordered]@{
-      "dist/src/http-server.js" = Get-Sha256Hex $httpEntry
-      "dist/src/mcp-server.js" = Get-Sha256Hex $mcpEntry
-      "dist/src/cli.js" = Get-Sha256Hex $cliEntry
-    }
+    files = $files
   }
   $receiptPath = Join-Path $stagingDir "installation.json"
   [System.IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Depth 5) + "`n", [System.Text.UTF8Encoding]::new($false))
 
-  $running = Find-RunningInstallProcesses $InstallDir
-  $mcpHubCtl = Get-Command mcp-hub-ctl -ErrorAction SilentlyContinue
+  $running = @(Find-RunningInstallProcesses $InstallDir)
   $stoppedViaHub = $false
   if ($running.Count -gt 0) {
-    $pids = ($running | ForEach-Object { $_.ProcessId }) -join ", "
-    if ($StopRunning) {
-      if ($mcpHubCtl) {
-        Write-Host "[search-toolkit] Stopping managed service via mcp-hub-ctl..."
-        & $mcpHubCtl.Source stop search-toolkit
-        if ($LASTEXITCODE -eq 0) {
-          $stoppedViaHub = $true
-          Start-Sleep -Milliseconds 500
-        } else {
-          Write-Warning "mcp-hub-ctl stop search-toolkit returned exit $LASTEXITCODE; falling back to stopping PID(s): $pids"
-        }
-      }
-      if (-not $stoppedViaHub) {
-        Write-Host "[search-toolkit] Stopping running process(es) in ${InstallDir}: $pids"
-        foreach ($proc in $running) {
-          Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
-        }
-        Start-Sleep -Milliseconds 500
-      }
-    } elseif ($mcpHubCtl) {
-      Write-Warning "Detected running node process(es) using $InstallDir (PID: $pids). Recommended sequence under McpHub: mcp-hub-ctl stop search-toolkit -> install-local.ps1 -> mcp-hub-ctl start search-toolkit (or pass -StopRunning)."
-    } else {
-      Write-Warning "Detected running node process(es) using $InstallDir (PID: $pids). If swap fails due to file locks, stop the daemon or re-run with -StopRunning."
+    if (-not $StopRunning) { throw "Active installation detected. Stop it first or pass -StopRunning for McpHub." }
+    $mcpHubCtl = (Get-Command mcp-hub-ctl -CommandType Application).Source
+    $status = & $mcpHubCtl status --json | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $running.Count -ne 1 -or $status.services.'search-toolkit'.pid -ne $running[0].ProcessId) {
+      throw "Close unmanaged Search Toolkit processes before replacing this installation."
     }
+    & $mcpHubCtl stop search-toolkit
+    if ($LASTEXITCODE -ne 0) { throw "McpHub could not stop Search Toolkit" }
+    $stoppedViaHub = $true
   }
 
   $swapped = $false
   $backedUp = $false
   try {
     if (Test-Path -LiteralPath $InstallDir) {
-      Move-Item -LiteralPath $InstallDir -Destination $backupDir
+      [IO.Directory]::Move($InstallDir, $backupDir)
       $backedUp = $true
     }
-    Move-Item -LiteralPath $stagingDir -Destination $InstallDir
+    [IO.Directory]::Move($stagingDir, $InstallDir)
     $swapped = $true
+    if ($stoppedViaHub) {
+      & $mcpHubCtl restart search-toolkit --wait
+      if ($LASTEXITCODE -ne 0) { throw "McpHub could not start a healthy Search Toolkit service" }
+    }
   } catch {
-    if (-not $swapped -and $backedUp -and (Test-Path -LiteralPath $backupDir) -and -not (Test-Path -LiteralPath $InstallDir)) {
-      Move-Item -LiteralPath $backupDir -Destination $InstallDir -ErrorAction SilentlyContinue
+    $failure = $_.Exception.Message
+    if ($swapped) {
+      & $mcpHubCtl stop search-toolkit
+      if ($LASTEXITCODE -ne 0) { throw "$failure. Cannot stop replacement. Previous installation kept at $backupDir" }
+      [IO.Directory]::Move($InstallDir, $stagingDir)
     }
-    if ($stoppedViaHub -and $mcpHubCtl) {
-      & $mcpHubCtl.Source start search-toolkit 2>$null | Out-Null
+    if ($backedUp) { [IO.Directory]::Move($backupDir, $InstallDir) }
+    if ($stoppedViaHub) {
+      & $mcpHubCtl restart search-toolkit --wait
+      if ($LASTEXITCODE -ne 0) { throw "$failure. Previous service also failed to start." }
     }
-    throw "Failed to swap staged install into $InstallDir (a running process may hold file locks; stop it or pass -StopRunning): $($_.Exception.Message)"
+    throw "Installation failed. $failure"
   }
-
-  if ($backedUp -and (Test-Path -LiteralPath $backupDir)) {
-    Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-  }
-  if ($stoppedViaHub -and $mcpHubCtl) {
-    Write-Host "[search-toolkit] Starting managed service via mcp-hub-ctl..."
-    & $mcpHubCtl.Source start search-toolkit
-    if ($LASTEXITCODE -ne 0) {
-      Write-Warning "mcp-hub-ctl start search-toolkit exited with $LASTEXITCODE; check mcp-hub-ctl status."
-    }
-  }
+  if ($backedUp) { Write-Host "[search-toolkit] Previous installation kept at $backupDir" }
 } finally {
-  if (Test-Path -LiteralPath $stagingDir) {
-    Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+  if ((Test-Path -LiteralPath $stagingDir) -and
+      (Split-Path -Parent (Resolve-Path -LiteralPath $stagingDir).Path) -eq $parentDir -and
+      (Split-Path -Leaf $stagingDir) -match '^\.SearchToolkit\.staging-[a-f0-9]{32}$') {
+    Remove-Item -LiteralPath $stagingDir -Recurse -Force
   }
 }
 

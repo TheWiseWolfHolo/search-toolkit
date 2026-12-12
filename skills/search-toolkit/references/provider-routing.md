@@ -12,13 +12,13 @@ Every result begins with one compact JSON route block followed by readable text:
 
 | Field | Meaning |
 | --- | --- |
-| `searchToolkitAuto.attempts` | Shown only on fallback (e.g. `["parallel_search:429","you_search:success"]`). Omitted on first-try success and zero-cost `direct_markdown_fetch` skips. |
+| `searchToolkitAuto.attempts` | Fallback or hedged routes. `cancelled` indicates local cancellation. A single route can use multiple keys. Cached results retain their original routing history. |
 | `searchToolkitAuto.preset` | Active non-default routing preset (`economy`, `quality`, `thorough`). Omitted under default `balanced`. |
 | `searchToolkitAuto.hedged` | `true` when hedged failover launched a speculative backup after the primary exceeded `searchHedgeMs`/`fetchHedgeMs` (`hedgedAgainst` names the slower primary if the backup won). |
 | `searchToolkitAuto.cached` | Reused recent answer (`"12s"`, `"4m"`). Default TTLs: 15m search (and direct Grok), 5m `mode: current`, 30m fetch. |
 | `searchToolkitAuto.crossCheck` | `{ providers, failed?, empty?, status: "complete" \| "partial" \| "unavailable", corroborated }`. Items list `found by: ...`. |
-| `searchToolkitAuto.page` | Single-URL `fetch_auto`: `status: "readable"` (full body) or `"partial"` (fragment), plus `nextOffset` when clipped readable text continues. |
-| `searchToolkitAuto.batch` | Multi-URL `fetch_auto`: `{ total, succeeded, partial?, failed? }`. Only `readable` pages count in `succeeded`. |
+| `searchToolkitAuto.page` | A single URL returns `readable`, `partial`, `end`, `section-not-found` or `changed`. Clipped readable text includes `nextOffset` and `continuation`. |
+| `searchToolkitAuto.batch` | Multi-URL `fetch_auto` returns `{ total, succeeded, partial?, notices?, failed? }`. Only `readable` pages count in `succeeded`. Check `notices` for missing sections, ends and changed pages. |
 | `_meta.searchToolkit` | Upstream tool name, candidate rank, latency, and full attempt records; model text lives in `content`. |
 
 ## CLI Reference (Without MCP)
@@ -26,7 +26,7 @@ Every result begins with one compact JSON route block followed by readable text:
 ```text
 search-toolkit search "<query>" [--mode general|exact|current|official|scholar|code|context] [--quality balanced|max] [--limit 6] [--freshness day|week|month|year] [--domains a.com,b.com] [--exclude-domains x.com] [--max-chars 700] [--max-tokens 4096] [--cross] [--no-cache] [--json]
 search-toolkit images "<query | image-url>" [--query "..."] [--image-url "https://..."] [--limit 10] [--language code] [--safesearch strict|off] [--no-cache] [--json]
-search-toolkit fetch <url...> [--quality balanced|max] [--max-chars 12000] [--offset 0] [--section "Heading"] [--no-cache] [--json]
+search-toolkit fetch <url...> [--quality balanced|max] [--max-chars 12000] [--offset n] [--continuation hash] [--section "Heading"] [--no-cache] [--json]
 search-toolkit tools [--profile full|curated|lean] [--provider <name>] [--describe <tool>] [--json]
 search-toolkit call <tool> '<json>' [--input - | @args.json] [--no-cache] [--json]
 search-toolkit status [--verbose]
@@ -60,7 +60,7 @@ Uses only providers configured with `auto: ["search"]`. Tries up to **3 provider
 - **Domains (`includeDomains`, `excludeDomains`)**: Exa Advanced, Parallel, Vercel Parallel Fast, and `site:`/`-site:` providers (Brave, Serper, Exa basic, DeepSeek) preserve case-sensitive path prefixes (`github.com/org`, `reddit.com/r/LocalLLaMA`). Parallel natively combines `includeDomains` and `excludeDomains` (up to 200 entries; path prefixes require `fast`/`basic`/`advanced`, never `turbo`). You.com, Octen, Tavily, and Querit take hostnames only. Path-scoped `excludeDomains` are never widened to whole-host exclusions; path-capable providers are preferred for path prefixes or mixed include+exclude lists.
 - **Query length caps**: operator-expanded queries automatically skip providers past their limit (DeepSeek 128 Unicode code points, Serper 32 words, Brave Web/LLM 600 chars / 75 words, Brave News 400 / 50).
 - **Freshness**: `day`/`week`/`month`/`year` maps to Brave `pd/pw/pm/py`, Serper `qdr:d/w/m/y`, You/Octen/Tavily/Querit native freshness, Parallel `afterDate`, DeepSeek `after:YYYY-MM-DD`, Exa `startPublishedDate`. `serper_scholar` ignores `freshness`.
-- **Cross-check (`crossCheck: true`)**: runs the first two eligible distinct item-producing search indexes concurrently (skipping non-item grounding tools and deduping paid/keyless/gateway aliases of the same index), auto-refills from the 3rd distinct index if one leg fails or returns empty, deduplicates by canonical URL and release/mirror key, merges with Reciprocal Rank Fusion (RRF), and puts corroborated items first. Ignored in `context` mode.
+- **Cross-check (`crossCheck: true`)**: runs the first two eligible distinct item-producing search indexes concurrently (skipping non-item grounding tools and deduping paid/keyless/gateway aliases of the same index), auto-refills from the 3rd distinct index if one leg fails or returns empty, and applies Reciprocal Rank Fusion (RRF) to distinct document URLs within the same scope rank. Separate releases and mirrors keep their own excerpts. `corroborated` counts displayed URLs found by both indexes. Ignored in `context` mode.
 
 ## Known-URL Reading (`fetch_auto`)
 
@@ -70,7 +70,7 @@ Accepts `url` (1) or `urls` (up to 5 concurrently; non-SPA `#fragments` stripped
 - **`economy` preset**: Direct Markdown -> Parallel MCP -> Firecrawl MCP -> Tavily Keyless -> You.com MCP -> paid readers in the balanced order. With the `quality` preset's default `balanced` fetch, Direct Markdown still runs first and the other keyless readers move after the paid readers.
 - **`quality: max`**: Direct Markdown (zero-cost fast-path) -> Firecrawl -> TinyFish -> Tavily (`advanced`) -> Parallel Extract -> Exa -> DeepSeek -> Vercel DeepSeek -> You.com Extract -> Octen (`mode: auto`) -> LinkUp (`mode: "pro"`, `renderJs: true`) -> Querit (`querit_contents`) -> AnySearch.
 - **Notes**: `fetch_auto` sends `fullContent: true` to Parallel Extract in both `balanced` and `max`. Tries up to **3 standard/paid readers**; zero-cost `direct_markdown_fetch` skips and bounded keyless probes do **not** exhaust the billed reader budget. Fails over on site blocks (403/429/451 geo-blocks/5xx, captchas, Cloudflare/Vercel/SPA challenge shells, Exa `CRAWL_HTTP_403`, Firecrawl `unsupported_site`, DeepSeek 403/404, Tavily `failed_results`) or thin text (< 80 chars). Confirmed 404/410 or malformed URLs stop the chain.
-- **Slicing**: `maxChars` defaults to `12000` (split across batch `urls`). `section` matches Markdown ATX (`#`) and Setext (`===`/`---`) headings (ignores `#` in fenced code, prefers exact > word-boundary > substring). Pass returned `nextOffset` via `offset` to continue clipped readable pages.
+- **Slicing**: `maxChars` defaults to `12000` (split across batch `urls`). `section` matches Markdown ATX (`#`) and Setext (`===`/`---`) headings (ignores `#` in fenced code, prefers exact > word-boundary > substring). Continue one URL with the same section, `offset` from `nextOffset`, and the matching `continuation`. If `changed`, restart without either argument.
 
 ## Image Discovery (`search_images`)
 

@@ -48,8 +48,8 @@ const COMMAND_SPECS: Record<string, CommandFlagSpec> = {
     usage: "search-toolkit images <query | image-url> [--query <text> | --image-url <url>] [--limit n] [--language code] [--safesearch strict|off] [--json]",
   },
   fetch: {
-    value: ["quality", "max-chars", "offset", "section"],
-    usage: "search-toolkit fetch <url...> [--quality balanced|max] [--max-chars n] [--offset n] [--section heading] [--json]  (up to 5 URLs)",
+    value: ["quality", "max-chars", "offset", "section", "continuation"],
+    usage: "search-toolkit fetch <url...> [--quality balanced|max] [--max-chars n] [--offset n] [--continuation hash] [--section heading] [--json]  (up to 5 URLs)",
   },
   call: {
     value: ["input"],
@@ -142,15 +142,14 @@ async function runStateCommand(name: "reset" | "quota" | "cache-clear", args: st
       return;
     }
     if (name === "cache-clear") {
-      let cleared = 0;
-      if (!options.has("no-cache") && process.env.SEARCH_TOOLKIT_CACHE !== "off" && toolkitConfig.cache?.enabled !== false) {
-        const { ResultCache } = await import("./cache.js");
-        const cache = new ResultCache(rotation.database());
-        try {
-          cleared = cache.clear();
-        } finally {
-          cache.close();
-        }
+      // Explicit deletion also applies to rows left behind after disabling reuse.
+      const { ResultCache } = await import("./cache.js");
+      const cache = new ResultCache(rotation.database());
+      let cleared: number;
+      try {
+        cleared = cache.clear();
+      } finally {
+        cache.close();
       }
       if (options.has("json")) {
         console.log(JSON.stringify({ ok: true, cleared }, null, 2));
@@ -292,6 +291,7 @@ async function run(name: string, args: string[], options: Flags, profile?: Toolk
         ...optional("quality", options.string("quality")),
         ...optional("maxChars", options.number("max-chars")),
         ...optional("offset", options.number("offset")),
+        ...optional("continuation", options.string("continuation")),
         ...optional("section", options.string("section")),
       }, { isOwner: true }), options);
     } else if (name === "call") {
@@ -608,7 +608,7 @@ Commands:
   search-toolkit search <query> [--mode m] [--quality q] [--limit n] [--freshness f] [--domains a,b] [--exclude-domains x,y] [--max-chars n] [--max-tokens n] [--cross]
   search-toolkit images <query | image-url> [--query text | --image-url url] [--limit n] [--language code] [--safesearch strict|off]
                                                an image URL searches by image (Google Lens)
-  search-toolkit fetch <url...> [--quality balanced|max] [--max-chars n] [--offset n] [--section heading]
+  search-toolkit fetch <url...> [--quality balanced|max] [--max-chars n] [--offset n] [--continuation hash] [--section heading]
                                                read 1 to 5 URLs concurrently
   search-toolkit tools [--profile full|curated|lean] [--provider <name>] [--describe <tool>] [--json]
   search-toolkit call <tool> ['{"query":"..."}' | @file.json] [--input - | <file.json>] [--json]

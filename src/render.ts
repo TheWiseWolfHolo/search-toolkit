@@ -1,6 +1,5 @@
 import { cleanExcerpt, focusExcerpt } from "./excerpt.js";
 import { canonicalUrl, dedupeItems } from "./merge.js";
-import { isMarkdownUrl } from "./url-utils.js";
 import { objectRecord, stringValue } from "./rest/normalize.js";
 import type { SearchItem } from "./types.js";
 
@@ -66,12 +65,26 @@ export function renderItems(items: unknown[], options: RenderOptions = {}): stri
     }
     const url = stringValue(item.url);
     if (url && url !== title) lines.push(`   ${url}`);
-    if (Array.isArray(item.foundBy) && item.foundBy.length) lines.push(`   found by: ${item.foundBy.join(", ")}`);
+    const checks: string[] = [];
+    if (item.quoteMatch) checks.push(item.quoteMatch === "matched" ? "quotes in provider title/excerpt" : "quotes unverified");
+    if (item.dateWindow) checks.push(item.dateWindow === "unknown" ? "date window unknown" : `provider date ${item.dateWindow} window`);
+    if (checks.length) lines.push(`   ${checks.join(", ")}`);
+    if (Array.isArray(item.foundBy) && item.foundBy.length) {
+      const hits = Array.isArray(item.hits) ? item.hits : [];
+      const found = item.foundBy.map((provider, i) => indexLabel(provider, objectRecord(hits[i]).index));
+      const source = found.length > 1 && item.excerptProvider
+        ? ` (excerpt from ${indexLabel(item.excerptProvider, item.excerptIndex)})` : "";
+      lines.push(`   found by: ${found.join(", ")}${source}`);
+    }
     const cleaned = cleanExcerpt(stringValue(item.text) ?? "");
     const text = cleaned && maxChars > 0 ? focusExcerpt(cleaned, options.query, maxChars) : cleaned;
     if (text) lines.push(indent(text));
     return lines.join("\n");
   }).join("\n");
+}
+
+function indexLabel(provider: unknown, index: unknown): string {
+  return typeof index === "string" && index !== provider ? `${provider} [${index}]` : String(provider);
 }
 
 function renderGrounding(data: Record<string, unknown>): string {
@@ -118,9 +131,6 @@ function renderAnswer(data: Record<string, unknown>): string {
       continue;
     }
     if (!existing.title && title) existing.title = title;
-    if (isMarkdownUrl(existing.url) && !isMarkdownUrl(url)) {
-      existing.url = url;
-    }
   }
   const sources = Array.from(seen.values()).map(
     (entry, index) => `${index + 1}. ${entry.title ? `${entry.title} — ` : ""}${entry.url}`,

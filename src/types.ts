@@ -190,6 +190,11 @@ export interface SearchItem {
   title: string;
   url: string;
   text: string;
+  /** Best one-based position in the normalized provider response, before filtering. */
+  sourceRank?: number;
+  /** Scope checks apply to returned metadata and excerpts only. */
+  quoteMatch?: "matched" | "unverified";
+  dateWindow?: "within" | "outside" | "unknown";
   /** Publication or crawl date as the provider reports it (ISO date when available). */
   date?: string;
 }

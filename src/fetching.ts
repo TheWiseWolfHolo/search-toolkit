@@ -1,22 +1,30 @@
+import { createHash } from "node:crypto";
 import { InvalidRequestError, TargetPageError, textOfContent } from "./errors.js";
 import { bodyBlocks, cleanError, isRouteContentBlock, routeBlock, updateAutoMetadata, type Route } from "./provenance.js";
 import { escapeRegExp } from "./regex.js";
+import { validateFetchTargetUrl } from "./rest/base.js";
 import type { AutoQuality } from "./routes.js";
 import { safeSlice } from "./shape.js";
+import { stripPageAnchor } from "./url-utils.js";
 
 export interface TruncateOptions {
   offset?: number | undefined;
   section?: string | undefined;
+  continuation?: string;
 }
 
 export interface TruncateHintContext {
   isBatch?: boolean | undefined;
   section?: string | undefined;
+  url?: string;
+  previous?: unknown;
+  fullDocument?: boolean;
 }
 
 interface FetchPage {
-  status: "readable" | "partial";
+  status: "readable" | "partial" | "end" | "section-not-found" | "changed";
   nextOffset?: number;
+  continuation?: string;
 }
 
 const MIN_FETCH_CHARS = 80;
@@ -229,37 +237,22 @@ function pageText(value: unknown): string | undefined {
 }
 
 export function parseFetchUrls(args: Record<string, unknown>): string[] {
-  const raw: string[] = [];
-  if (typeof args.url === "string" && args.url.trim()) raw.push(args.url.trim());
-  if (Array.isArray(args.urls)) {
-    for (const item of args.urls) {
-      const trimmed = String(item ?? "").trim();
-      if (trimmed) raw.push(trimmed);
-    }
+  if (args.url !== undefined && args.urls !== undefined) {
+    throw new InvalidRequestError("fetch_auto accepts either url or urls, not both");
   }
-  if (raw.length === 0) throw new InvalidRequestError("fetch_auto requires an absolute http(s) URL");
+  const raw = Array.isArray(args.urls) ? args.urls : [args.url];
+  if (!raw.length || raw.length > 5) throw new InvalidRequestError("fetch_auto requires 1 to 5 URLs");
   const normalized: string[] = [];
   for (const candidate of raw) {
-    let parsed: URL;
-    try {
-      parsed = new URL(candidate);
-    } catch {
+    if (typeof candidate !== "string" || !candidate.trim()) {
       throw new InvalidRequestError("fetch_auto requires an absolute http(s) URL");
     }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new InvalidRequestError("fetch_auto requires an http(s) URL");
-    }
-    if (parsed.username || parsed.password) {
-      throw new InvalidRequestError("fetch_auto rejects URLs with embedded credentials");
-    }
-    // Strip non-SPA #fragments (preserve #/ and #!) so url#a and url#b dedupe and hit cache cleanly.
-    if (!parsed.hash.startsWith("#/") && !parsed.hash.startsWith("#!")) {
-      parsed.hash = "";
-    }
+    const parsed = validateFetchTargetUrl(candidate, "fetch_auto");
+    stripPageAnchor(parsed);
     const href = parsed.toString();
     if (!normalized.includes(href)) normalized.push(href);
   }
-  return normalized.slice(0, 5);
+  return normalized;
 }
 
 export function combineBatchFetch(
@@ -286,7 +279,7 @@ export function combineBatchFetch(
     routes.push({ url, ...route });
     const page = value.structuredContent?.searchAuto?.page ?? { status: "readable" };
     pages.push({ url, ...page });
-    const text = bodyText(value).trim();
+    const text = bodyText(value);
     sections.push(`=== [${index + 1}/${urls.length}] ${url} (${route.provider}, ${page.status}) ===\n${text}`);
   });
   if (routes.length === 0) {
@@ -294,7 +287,8 @@ export function combineBatchFetch(
   }
   const primaryRoute = routes[0] as Route & { url: string };
   const partial = pages.filter((page) => page.status === "partial").map((page) => page.url);
-  const auto = { mode: "fetch", quality, batch: { total: urls.length, succeeded: pages.length - partial.length, partial, routes, failed } };
+  const succeeded = pages.filter((page) => page.status === "readable").length;
+  const auto = { mode: "fetch", quality, batch: { total: urls.length, succeeded, partial, routes, pages, failed } };
   return {
     content: [
       routeBlock(primaryRoute, auto),
@@ -338,7 +332,7 @@ interface MarkdownHeading {
   title: string;
 }
 
-function filterTextBySection(text: string, sectionQuery: string): string {
+function filterTextBySection(text: string, sectionQuery: string): string | undefined {
   const normalized = text.replace(/\r\n?/g, "\n");
   const needle = sectionQuery.trim().toLowerCase().replace(/\s+/g, " ");
   const lines = normalized.split("\n");
@@ -440,9 +434,7 @@ function filterTextBySection(text: string, sectionQuery: string): string {
   blocks.forEach((block, index) => {
     if (block.toLowerCase().includes(needle)) matchingIndices.push(index);
   });
-  if (matchingIndices.length === 0) {
-    return `[section "${sectionQuery}" not found; showing start of page]\n\n${normalized}`;
-  }
+  if (matchingIndices.length === 0) return undefined;
   const picked = new Set<number>();
   for (const hit of matchingIndices) {
     for (let idx = Math.max(0, hit - 1); idx <= Math.min(blocks.length - 1, hit + 3); idx += 1) {
@@ -455,105 +447,114 @@ function filterTextBySection(text: string, sectionQuery: string): string {
     .join("\n\n");
 }
 
+export function selectedText(output: unknown, section?: string): string | undefined {
+  const blocks = bodyBlocks(output).filter((block) => block?.type === "text" && typeof block.text === "string");
+  const text = blocks.map((block) => block.text).join(section ? "\n\n" : "");
+  return section ? filterTextBySection(text, section) : text;
+}
+
+/** A capped reader may return a larger prefix next time. A full reader must reproduce the entire selection. */
+function pageDigest(output: unknown, context: TruncateHintContext, section: string | undefined, text: string, offset: number): string {
+  const route = (output as { structuredContent?: { route?: Route } }).structuredContent?.route;
+  const identity = [context.url, route?.provider, route?.tool, section, offset, context.fullDocument === true];
+  return createHash("sha256")
+    .update(JSON.stringify(identity))
+    .update(context.fullDocument ? text : text.slice(0, offset), "utf16le")
+    .digest("hex");
+}
+
+function pageNotice(output: object, status: FetchPage["status"], message: string): unknown {
+  const structured = (output as { structuredContent?: Record<string, unknown> }).structuredContent;
+  const notice = {
+    ...output,
+    content: [{ type: "text", text: message }],
+    ...(structured ? { structuredContent: { ...structured, result: null } } : {}),
+  };
+  return updateAutoMetadata(notice, { page: { status } });
+}
+
 function buildTruncationHint(
   dropped: number,
-  status: FetchPage["status"] | undefined,
-  nextOffset: number | undefined,
+  page: FetchPage,
   isBatch: boolean,
   section: string | undefined,
 ): string {
-  if (status === "partial") {
-    return `…[partial response trimmed by ${dropped} characters]`;
-  }
-  const sectionLabel = section ? ` in section "${section}"` : "";
-  if (nextOffset === undefined) {
-    return `…[truncated: ${dropped} more characters${sectionLabel}; raise maxChars to read further]`;
-  }
-  if (isBatch && section) {
-    return `…[truncated: ${dropped} more characters${sectionLabel}; re-fetch this single URL with offset=${nextOffset} and section="${section}" or raise maxChars to read further]`;
-  }
-  if (isBatch) {
-    return `…[truncated: ${dropped} more characters; re-fetch this single URL with offset=${nextOffset} or raise maxChars to read further]`;
-  }
-  if (section) {
-    return `…[truncated: ${dropped} more characters${sectionLabel}; pass offset=${nextOffset} with section="${section}" or raise maxChars to read further]`;
-  }
-  return `…[truncated: ${dropped} more characters; pass offset=${nextOffset} or raise maxChars to read further]`;
+  if (page.status === "partial") return `…[partial response trimmed by ${dropped} characters]`;
+  const label = section ? ` in section "${section}"` : "";
+  const prefix = `…[truncated: ${dropped} more characters${label}; `;
+  if (page.nextOffset === undefined) return `${prefix}raise maxChars to read further]`;
+  const action = isBatch ? "re-fetch this single URL with" : "pass";
+  const selection = section ? `${isBatch ? " and" : " with"} section="${section}"` : "";
+  const guard = page.continuation ? (isBatch ? ` and continuation=${page.continuation}` : " and page.continuation") : "";
+  return `${prefix}${action} offset=${page.nextOffset}${selection}${guard} or raise maxChars to read further]`;
 }
 
-/** Cap the readable text of a result, supporting optional section filtering and character offset. */
+/** Apply continuation checks after sharing the raw read, separately for each caller. */
 export function truncateBody(
   output: unknown,
   maxChars: number,
   options: TruncateOptions = {},
-  status?: FetchPage["status"],
-  hintContext?: TruncateHintContext,
+  status?: "readable" | "partial",
+  hintContext: TruncateHintContext = {},
 ): unknown {
   if (!output || typeof output !== "object") return output;
   const record = output as { content?: unknown };
   if (!Array.isArray(record.content)) return output;
   const baseOffset = options.offset && options.offset > 0 ? Math.floor(options.offset) : 0;
-  let skip = baseOffset;
-  let remaining = Math.max(0, Math.floor(maxChars));
-  let emittedChars = 0;
-  let dropped = 0;
-  const sectionQuery = options.section?.trim();
-  let sourceContent = record.content;
-  if (sectionQuery) {
-    const hasRoute = isRouteContentBlock(sourceContent[0]);
-    const body = hasRoute ? sourceContent.slice(1) : sourceContent;
-    const textBlocks = body.filter((block) => block && typeof block === "object" && (block as { type?: string }).type === "text" && typeof (block as { text?: unknown }).text === "string");
-    if (textBlocks.length > 1) {
-      const merged = textBlocks.map((block) => (block as { text: string }).text).join("\n\n");
-      const nonText = body.filter((block) => !textBlocks.includes(block));
-      sourceContent = [...(hasRoute ? [sourceContent[0]] : []), { type: "text", text: merged }, ...nonText];
+  const section = options.section?.trim() || undefined;
+  const text = selectedText(output, section);
+  let expected = options.continuation;
+  if (!expected && baseOffset && hintContext.previous) {
+    // Older clients pass only the offset. Compare the prior cached prefix when widening the read.
+    const previous = selectedText(hintContext.previous, section);
+    if (previous && previous.length >= baseOffset) {
+      expected = pageDigest(hintContext.previous, hintContext, section, previous, baseOffset);
     }
   }
-  const content: unknown[] = [];
-  for (let index = 0; index < sourceContent.length; index += 1) {
-    const block = sourceContent[index];
-    if (index === 0 && isRouteContentBlock(block)) {
-      content.push(block);
-      continue;
-    }
-    const text = block && typeof block === "object" ? (block as { type?: string; text?: unknown }) : undefined;
-    if (text?.type !== "text" || typeof text.text !== "string") {
-      content.push(block);
-      continue;
-    }
-    const sourceText = sectionQuery ? filterTextBySection(text.text, sectionQuery) : text.text;
-    if (skip >= sourceText.length) {
-      skip -= sourceText.length;
-      continue;
-    }
-    const sliced = skip > 0 ? safeSlice(sourceText, skip) : sourceText;
-    skip = 0;
-    if (remaining <= 0) {
-      dropped += sliced.length;
-      continue;
-    }
-    if (sliced.length <= remaining) {
-      remaining -= sliced.length;
-      emittedChars += sliced.length;
-      if (sliced.length > 0) content.push({ ...text, text: sliced });
-      continue;
-    }
-    const kept = safeSlice(sliced, 0, remaining);
-    dropped += sliced.length - kept.length;
-    emittedChars += kept.length;
-    remaining = 0;
-    if (kept.length > 0) content.push({ ...text, text: kept });
+  if (expected && (status !== "readable" || text === undefined || text.length < baseOffset
+    || pageDigest(output, hintContext, section, text, baseOffset) !== expected)) {
+    return pageNotice(output, "changed", "Unable to verify the previous page. Restart at offset 0 without continuation.");
   }
-  const nextOffset = dropped > 0 && status !== "partial" && emittedChars > 0
-    ? baseOffset + emittedChars
-    : undefined;
-  const effectiveSection = hintContext?.section?.trim() || sectionQuery || undefined;
+  if (text === undefined) {
+    return pageNotice(output, status === "partial" ? "partial" : "section-not-found", "Section not found in the returned text.");
+  }
+  if (baseOffset >= text.length && baseOffset > 0 && status === "readable") {
+    return pageNotice(output, "end", "Offset reached the end of the returned text.");
+  }
+
+  const start = text.length - safeSlice(text, baseOffset).length;
+  const slice = safeSlice(text, start, start + Math.max(0, Math.floor(maxChars)));
+  const end = start + slice.length;
+  const dropped = text.length - end;
+  const page: FetchPage = { status: status ?? "readable" };
+  if (dropped > 0 && page.status === "readable" && slice.length > 0) {
+    page.nextOffset = end;
+    if (hintContext.url) page.continuation = pageDigest(output, hintContext, section, text, end);
+  }
+
+  const content: unknown[] = isRouteContentBlock(record.content[0]) ? [record.content[0]] : [];
+  const blocks = bodyBlocks(output);
+  if (section) {
+    if (slice) content.push({ type: "text", text: slice });
+    content.push(...blocks.filter((block) => block?.type !== "text"));
+  } else {
+    let position = 0;
+    for (const block of blocks) {
+      if (block?.type !== "text" || typeof block.text !== "string") {
+        content.push(block);
+        continue;
+      }
+      const kept = safeSlice(block.text, start - position, end - position);
+      if (kept) content.push({ ...block, text: kept });
+      position += block.text.length;
+    }
+  }
   if (dropped > 0) {
     content.push({
       type: "text",
-      text: buildTruncationHint(dropped, status, nextOffset, hintContext?.isBatch === true, effectiveSection),
+      text: buildTruncationHint(dropped, page, hintContext.isBatch === true, hintContext.section?.trim() || section),
     });
   }
   const clipped = { ...record, content };
-  return status ? updateAutoMetadata(clipped, { page: { status, ...(nextOffset !== undefined ? { nextOffset } : {}) } }) : clipped;
+  return status ? updateAutoMetadata(clipped, { page }) : clipped;
 }

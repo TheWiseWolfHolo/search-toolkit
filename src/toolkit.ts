@@ -6,6 +6,7 @@ import { integrationFingerprint, ToolCatalogCache, toolsFingerprint } from "./ca
 import { loadConfigWithNotes, parseRoutingPreset, resolveRoutingPolicy, type ResolvedRoutingPolicy } from "./config.js";
 import { abortError, InvalidRequestError, isPageFailure } from "./errors.js";
 import { FetchCoordinator, markCached } from "./fetch-cache.js";
+import { eligibleSlots } from "./keys.js";
 import {
   bodyText, combineBatchFetch, isUsableFetchResult, parseFetchUrls, readableFetchOutput, type TruncateOptions,
 } from "./fetching.js";
@@ -13,17 +14,17 @@ import { runProbe } from "./probe.js";
 import { cleanError, registerKnownSecrets, result, updateAutoMetadata } from "./provenance.js";
 import { readAllQuotas, type QuotaRow } from "./quota.js";
 import {
-  capSearchOutput, filterExactQuotedPhrases, filterOutputByDomains, hasContextContent, itemsOf, succeeded,
+  assessSearchScope, capSearchOutput, filterOutputByDomains, hasContextContent, itemsOf, succeeded,
 } from "./result-postprocess.js";
 import { adapterFor } from "./rest/adapters.js";
 import { RestProvider } from "./rest/base.js";
 import { RotationStore } from "./rotation.js";
 import {
-  autoCandidates, autoMode, cleanDomains, fetchCandidates, imageCandidates, quotedPhrases,
-  type AutoFreshness, type AutoQuality,
+  autoCandidates, autoMode, cleanDomains, fetchCandidates, imageCandidates, quotedPhrases, WINDOW_SECONDS,
+  type AutoCandidate, type AutoFreshness, type AutoQuality,
 } from "./routes.js";
 import {
-  crossCheck, keylessRoutes, routeCallOptions, runChain, searchIndex,
+  configuredRoutes, crossCheck, keylessRoutes, routeCallOptions, runChain, searchIndex,
   type ChainHistory, type ChainSpec, type RoutingContext,
 } from "./routing-runner.js";
 import { shapeTool } from "./shape.js";
@@ -71,6 +72,7 @@ export class SearchToolkit {
   readonly cache: ResultCache | undefined;
   private readonly cacheTtl: { search: number; news: number; fetch: number };
   private readonly bindings = new Map<string, ToolBinding>();
+  private readonly resultSources = new Map<string, string>();
   private readonly fullTools = new Map<string, Tool>();
   private readonly owned = new Map<string, string[]>();
   private readonly upstreams = new Map<string, UpstreamMcpProvider>();
@@ -183,7 +185,10 @@ export class SearchToolkit {
     if (callOptions?.signal?.aborted) throw abortError(callOptions.signal.reason);
     const binding = this.bindings.get(name);
     if (!binding) throw new Error(`Unknown Search Toolkit tool: ${name}`);
-    const args = this.validateArguments(binding.exposed, arguments_);
+    const input = (name === AUTO_TOOL.name || name === IMAGES_TOOL.name) && typeof arguments_?.query === "string"
+      ? { ...arguments_, query: arguments_.query.trim() }
+      : arguments_;
+    const args = this.validateArguments(binding.exposed, input);
     if (name === AUTO_TOOL.name) return this.callAuto(args, callOptions);
     if (name === FETCH_TOOL.name) return this.callFetch(args, callOptions);
     this.assertEffectiveArguments(binding.exposed, args, callOptions);
@@ -207,11 +212,16 @@ export class SearchToolkit {
 
   private async invokeBinding(binding: ToolBinding, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     if (signal?.aborted) throw abortError(signal.reason);
-    if (!CACHED_DIRECT_PROVIDERS.has(binding.provider)) {
+    const config = this.config.providers[binding.provider];
+    if (!CACHED_DIRECT_PROVIDERS.has(binding.provider) || !config
+      || eligibleSlots(config, [binding.upstreamName, binding.exposed.name])?.length === 0) {
       return binding.call(args, routeCallOptions(this.config, binding, signal));
     }
     // A Grok multi-agent answer costs dollars; asking the same question again within minutes reuses it.
-    const key = cacheKey(binding.exposed.name, { ...args, query: typeof args.query === "string" ? args.query.trim() : args.query });
+    const key = cacheKey(binding.exposed.name, {
+      source: this.resultSources.get(binding.provider),
+      args: { ...args, query: typeof args.query === "string" ? args.query.trim() : args.query },
+    });
     const hit = this.fromCache(key);
     if (hit) return hit;
     return this.withSingleflight(key, async (sharedSignal) => {
@@ -308,12 +318,13 @@ export class SearchToolkit {
     pendingRefreshes: Array<() => void>,
   ): Promise<{ shaped: ToolBinding[]; full: Tool[] }> {
     let bindings: ToolBinding[];
+    const fingerprint = integrationFingerprint(config.integration);
+    this.resultSources.set(name, cacheKey(name, { fingerprint, options: config.options }));
     if (config.integration.kind === "rest") {
       bindings = new RestProvider(name, config, this.rotation, adapterFor(config.integration.adapter)).bindings();
     } else {
       const provider = new UpstreamMcpProvider(name, config, this.rotation);
       this.upstreams.set(name, provider);
-      const fingerprint = integrationFingerprint(config.integration);
       const cached = this.catalog.get(name, fingerprint);
       let tools: Tool[];
       if (cached) {
@@ -412,6 +423,12 @@ export class SearchToolkit {
     return entry.join(callerSignal);
   }
 
+  private cacheSources(candidates: AutoCandidate[], capability: AutoCapability): string[] {
+    return configuredRoutes({ config: this.config, bindings: this.bindings }, candidates, capability)
+      .map(({ binding }) => `${binding.exposed.name}:${this.resultSources.get(binding.provider)}`)
+      .sort();
+  }
+
   private async callAuto(args: Record<string, unknown>, callOptions?: CallToolOptions): Promise<unknown> {
     const signal = callOptions?.signal;
     if (signal?.aborted) throw abortError(signal.reason);
@@ -430,7 +447,18 @@ export class SearchToolkit {
     const query = String(args.query ?? "");
     const includeDomains = cleanDomains(args.includeDomains);
     const excludeDomains = cleanDomains(args.excludeDomains);
+    if (Array.isArray(args.includeDomains) && args.includeDomains.length && !includeDomains.length) {
+      throw new InvalidRequestError("search_auto requires a non-empty domain or path prefix in includeDomains");
+    }
+    if (Array.isArray(args.excludeDomains) && args.excludeDomains.length && !excludeDomains.length) {
+      throw new InvalidRequestError("search_auto requires a non-empty domain or path prefix in excludeDomains");
+    }
     const effectiveFreshness = normalizedFreshness(mode, args.freshness);
+    const now = Date.now();
+    const window = effectiveFreshness ? {
+      since: new Date(now - WINDOW_SECONDS[effectiveFreshness] * 1000).toISOString().slice(0, 10),
+      today: new Date(now).toISOString().slice(0, 10),
+    } : undefined;
     this.assertEffectiveArguments(AUTO_TOOL, {
       ...args,
       mode,
@@ -442,42 +470,47 @@ export class SearchToolkit {
       }),
       ...(effectiveFreshness ? { freshness: effectiveFreshness } : {}),
     }, callOptions);
-    const key = cacheKey("search_auto:v4", {
-      query: query.trim(),
+    const candidates = autoCandidates(mode, quality, args, keylessRoutes(this.config, "search"), policy.keylessPolicy);
+    const key = cacheKey("search_auto:v5", {
+      sources: this.cacheSources(candidates, "search"),
+      query,
       mode,
       quality,
       keylessPolicy: policy.keylessPolicy,
       limit,
       freshness: effectiveFreshness,
+      window,
       includeDomains: includeDomains.length ? [...new Set(includeDomains)].sort() : undefined,
       excludeDomains: excludeDomains.length ? [...new Set(excludeDomains)].sort() : undefined,
       maxCharsPerResult: explicitMaxChars,
       maximumNumberOfTokens: mode === "context" ? args.maximumNumberOfTokens : undefined,
       crossCheck: wantsCrossCheck && mode !== "context",
     });
-    const hit = this.fromCache(key, policy.preset);
+    const ttl = mode === "current" ? this.cacheTtl.news : this.cacheTtl.search;
+    const hit = this.fromCache(key, policy.preset, ttl);
     if (hit) return hit;
 
     const answer = await this.withSingleflight(key, async (sharedSignal) => {
-      const recheck = this.fromCache(key, policy.preset);
+      const recheck = this.fromCache(key, policy.preset, ttl);
       if (recheck) return recheck;
-      const ttl = mode === "current" ? this.cacheTtl.news : this.cacheTtl.search;
-      const candidates = autoCandidates(mode, quality, args, keylessRoutes(this.config, "search"), policy.keylessPolicy);
       const hasDomainFilter = includeDomains.length > 0 || excludeDomains.length > 0;
       const phrases = mode === "exact" ? quotedPhrases(query) : [];
       const transform = (output: unknown, provider: string): unknown => {
         const filtered = hasDomainFilter ? filterOutputByDomains(output, includeDomains, excludeDomains) : output;
-        return provider === "exa" && phrases.length ? filterExactQuotedPhrases(filtered, phrases) : filtered;
+        return phrases.length || window ? assessSearchScope(filtered, phrases, window, provider === "exa") : filtered;
       };
       const spec: ChainSpec = {
         tool: "search_auto",
         capability: "search",
         maxProviders: 3,
         hedgeAfterMs: policy.searchHedgeMs,
-        meta: { mode, quality, ...(policy.preset !== "balanced" ? { preset: policy.preset } : {}) },
+        meta: {
+          mode, quality, ...(policy.preset !== "balanced" ? { preset: policy.preset } : {}),
+          ...(effectiveFreshness ? { freshness: effectiveFreshness } : {}),
+        },
         emptyError: `No automatic provider is available for mode ${mode}`,
         usable: mode === "context" ? hasContextContent : (output) => itemsOf(output)?.length !== 0,
-        ...(hasDomainFilter || phrases.length ? { transform } : {}),
+        ...(hasDomainFilter || phrases.length || window ? { transform } : {}),
       };
       const ctx = this.routingContext();
       let remaining = candidates;
@@ -528,7 +561,9 @@ export class SearchToolkit {
         throw new InvalidRequestError("Invalid arguments for search_images: imageUrl must not contain embedded credentials");
       }
     }
-    const key = cacheKey("search_images", {
+    const candidates = imageCandidates(args, keylessRoutes(this.config, "images"));
+    const key = cacheKey("search_images:v2", {
+      sources: this.cacheSources(candidates, "images"),
       query: imageUrl ? undefined : query,
       imageUrl: imageUrl || undefined,
       limit: args.limit,
@@ -540,7 +575,7 @@ export class SearchToolkit {
     return this.withSingleflight(key, async (sharedSignal) => {
       const recheck = this.fromCache(key);
       if (recheck) return recheck;
-      const output = await runChain(this.routingContext(), imageCandidates(args, keylessRoutes(this.config, "images")), {
+      const output = await runChain(this.routingContext(), candidates, {
         tool: "search_images",
         capability: "images",
         maxProviders: 2,
@@ -563,11 +598,20 @@ export class SearchToolkit {
     this.assertEffectiveArguments(FETCH_TOOL, { ...args, quality }, callOptions);
     const maxChars = typeof args.maxChars === "number" ? args.maxChars : 12_000;
     const offset = typeof args.offset === "number" && args.offset > 0 ? Math.floor(args.offset) : 0;
+    if (!Number.isSafeInteger(offset + maxChars + 1)) {
+      throw new InvalidRequestError("fetch_auto offset is too large for the requested page");
+    }
     const section = typeof args.section === "string" && args.section.trim() ? args.section.trim() : undefined;
+    if (args.continuation !== undefined && (urls.length !== 1 || !offset)) {
+      throw new InvalidRequestError("fetch_auto continuation requires one URL and a positive offset");
+    }
     const truncateOpts: TruncateOptions = {
       ...(offset > 0 ? { offset } : {}),
       ...(section ? { section } : {}),
+      ...(typeof args.continuation === "string" ? { continuation: args.continuation } : {}),
     };
+    const keyless = keylessRoutes(this.config, "fetch");
+    const sources = this.cacheSources(fetchCandidates(quality, {}, keyless, policy.keylessPolicy), "fetch");
     const runSingle = (url: string, budgetChars: number, isBatch: boolean) => this.fetchCoordinator.fetchSingleUrl(
       url,
       quality,
@@ -576,7 +620,7 @@ export class SearchToolkit {
       isBatch,
       (requestChars, sharedSignal) => runChain(
         this.routingContext(),
-        fetchCandidates(quality, { url, maxChars: requestChars }, keylessRoutes(this.config, "fetch"), policy.keylessPolicy),
+        fetchCandidates(quality, { url, maxChars: requestChars }, keyless, policy.keylessPolicy),
         {
           tool: "fetch_auto",
           capability: "fetch",
@@ -592,7 +636,7 @@ export class SearchToolkit {
         sharedSignal,
       ),
       signal,
-      policy,
+      { ...policy, sources },
     );
     if (urls.length === 1) {
       return runSingle(urls[0] as string, maxChars, false);
@@ -604,8 +648,8 @@ export class SearchToolkit {
     return policy.preset === "balanced" ? output : updateAutoMetadata(output, { preset: policy.preset });
   }
 
-  private fromCache(key: string, preset?: RoutingPreset): unknown | undefined {
-    const hit = this.cache?.get(key);
+  private fromCache(key: string, preset?: RoutingPreset, ttlMs = this.cacheTtl.search): unknown | undefined {
+    const hit = this.cache?.get(key, ttlMs);
     return hit ? markCached(hit.value, hit.ageMs, preset) : undefined;
   }
 

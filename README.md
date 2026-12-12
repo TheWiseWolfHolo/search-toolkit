@@ -67,7 +67,7 @@ npm install
 npm run build
 ```
 
-Node.js 22 or newer is required; Node.js 24 is recommended. Key health, the result cache, tool catalog cache, and provider health live in a SQLite file through the built-in `node:sqlite`.
+Use Node.js 22.13+ on the 22.x line, or 23.4 and newer. Node.js 24 is recommended. The built-in [`node:sqlite`](https://nodejs.org/docs/latest-v24.x/api/sqlite.html) module stores key health, results, the tool catalog and provider health.
 
 ## Configure
 
@@ -160,21 +160,25 @@ Each result starts with one compact route block, then readable text:
    Excerpt with the sentences that mention the query…
 ```
 
-`attempts` (such as `["parallel_search:429", "you_search:success"]`) appears only when a fallback happened (ignoring zero-cost `direct_markdown_fetch` skips), and `"cached":"4m"` only when the answer was reused. Excerpts are bounded, lose page furniture, and keep sentences matching the query. Image results list the image, thumbnail, source page, and publisher.
+The route block shows `attempts` on fallback or hedging and `cached` on reuse. `cancelled` means the toolkit stopped waiting for that route. Attempts describe provider calls, which may each use several keys. Billing and HTTP request counts cannot be inferred from them. Cached results retain the original routing history. Excerpts are bounded and favor sentences matching the query. Image results list the image, thumbnail, source page, and publisher.
 
-An empty search list advances to the next provider within the attempt limit (`3` for `search_auto`, `2` for `search_images`). `crossCheck.status` is `complete` when both providers found results, `partial` when one did, or `unavailable` when a cross-check could not be completed. `foundBy` lists which providers found the same URL.
+An empty search list advances to the next provider within the attempt limit (`3` for `search_auto`, `2` for `search_images`). `crossCheck.status` is `complete` when both providers found results, `partial` when one did, or `unavailable` when a cross-check could not be completed. `foundBy` lists which providers found the same URL. `corroborated` counts displayed URLs shared by distinct indexes. `complete` can have zero shared URLs. CLI JSON includes the contributing indexes, original URLs, ranks and dates in `hits`, plus the selected `excerptProvider`.
 
-`fetch_auto` marks pages with substantial body text as `readable` and fragments as `partial`. A batch counts only readable pages in `succeeded` and lists retrieval errors in `failed`. For clipped readable text, use `nextOffset` to continue reading the same URL.
+For quoted `exact` queries, `quoteMatch` describes the provider title and excerpt before display clipping. Exa retains its quoted-phrase filter. Other indexes keep unverified candidates behind matches. With `freshness`, `dateWindow` compares provider calendar dates against the requested UTC window. Missing, relative or cutoff-day dates are `unknown`. Dates outside the window rank last. Check the original page for publication and event dates.
+
+`fetch_auto` marks substantial text as `readable` and fragments as `partial`. A batch counts only readable pages in `succeeded` and lists retrieval errors in `failed`. A missing section returns `section-not-found`, and an offset beyond the returned text gives `end`.
+
+Continue a clipped page with the same URL and section, passing `page.nextOffset` as `offset` and `page.continuation` as `continuation` (CLI `--offset` and `--continuation`). The digest covers the reader and the whole selection, or the consumed prefix for capped readers. On `changed`, restart without either argument. Offset alone remains available for seeking, with no continuity guarantee after cache expiry.
 
 Over MCP only `content` and `_meta` are sent. Clients such as Claude Code show `structuredContent` instead of `content` when both are present, which would replace readable text with raw JSON; upstream `outputSchema` declarations are dropped for the same reason. Use CLI `--json` for the full structured payload.
 
 ### Cache
 
-`search_auto`, `search_images`, `fetch_auto`, and direct `grok_*` calls (both direct and via `provider_call`, excluding unsourced model-memory fallbacks) keep successful answers for a short time in the shared SQLite state database (`state.db`, with row and byte eviction bounds). A cached page also serves later `offset` and `section` reads of the same document. Empty searches, partial cross-checks, and fragment-only reads skip the cache. Turn it off with `cache.enabled: false`, `SEARCH_TOOLKIT_CACHE=off`, or `--no-cache`.
+`search_auto`, `search_images`, `fetch_auto`, and direct `grok_*` calls (both direct and via `provider_call`, excluding unsourced model-memory fallbacks) keep successful answers for a short time in the shared SQLite state database (`state.db`, with row and byte eviction bounds). A cached page also serves later `offset` and `section` reads of the same document. Empty searches, partial cross-checks, and fragment-only reads skip the cache. Turn it off with `cache.enabled: false`, `SEARCH_TOOLKIT_CACHE=off`, or `--no-cache`. Cache reuse depends on eligible tools and their integration settings. Rotating provider keys alone preserves cached results. Disabling the cache leaves existing rows intact. Expired rows stop serving immediately and are pruned on later writes. `cache-clear` deletes result rows from the shared database.
 
 ### Result hygiene and provider health
 
-Within one result list, duplicate URLs and near-duplicate mirrors keep their best-ranked copy while merging richer text and dates. The router normally asks for two extra results. When the caller requests at most 10, Serper, Exa Lite and direct Parallel stay within the 10 results included in the base rate. A provider whose automatic calls failed twice in a row or whose recent EWMA latency exceeds slow thresholds (`8s` search / `15s` fetch) is tried after healthy fast peers until it recovers. Health and latency are tracked separately for `search`, `images`, and `fetch`. `search_pool_status` reports the active `routing` policy alongside each provider's `recentFailure` and `latencyMs`.
+Search deduplicates by document URL, ignoring tracking parameters and ordinary page anchors. It preserves the origin, exact path, SPA routes and repeated parameter order. The displayed title, URL, date and excerpt come from one hit. The router normally asks for two extra results. When the caller requests at most 10, Serper, Exa Lite and direct Parallel stay within the 10 results included in the base rate. A provider whose automatic calls failed twice in a row or whose recent EWMA latency exceeds slow thresholds (`8s` search / `15s` fetch) is tried after healthy fast peers until it recovers. Health and latency are tracked separately for `search`, `images`, and `fetch`. `search_pool_status` reports the active `routing` policy alongside each provider's `recentFailure` and `latencyMs`.
 
 ### Context cost
 

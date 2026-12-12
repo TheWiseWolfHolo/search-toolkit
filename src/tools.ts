@@ -28,7 +28,7 @@ export const AUTO_TOOL: Tool = {
   inputSchema: {
     type: "object",
     properties: {
-      query: { type: "string", minLength: 1 },
+      query: { type: "string", minLength: 1, pattern: "\\S" },
       mode: {
         type: "string",
         enum: ["general", "exact", "current", "official", "context", "scholar", "code"],
@@ -43,7 +43,7 @@ export const AUTO_TOOL: Tool = {
       freshness: {
         type: "string",
         enum: ["day", "week", "month", "year"],
-        description: "Time window mapped to each provider's native control (defaults to week in current mode)",
+        description: "Provider time window (defaults to week in current mode). Item dates are compared by UTC day when available. Outliers appear last. A page date does not establish the event date.",
       },
       limit: {
         type: "integer",
@@ -62,7 +62,7 @@ export const AUTO_TOOL: Tool = {
         type: "array",
         maxItems: 20,
         items: { type: "string", minLength: 1 },
-        description: "Exclude results from these domains",
+        description: "Exclude these domains or case-sensitive path prefixes",
       },
       maxCharsPerResult: {
         type: "integer",
@@ -79,7 +79,7 @@ export const AUTO_TOOL: Tool = {
       },
       crossCheck: {
         type: "boolean",
-        description: "Run two independent indexes concurrently and merge by URL. Corroborated hits appear first with 'found by:' attribution; searchToolkitAuto.crossCheck.status reports complete, partial, or unavailable. Omit to follow the server preset. Ignored in context mode.",
+        description: "Run two distinct indexes and merge by URL. complete means both returned items. corroborated counts displayed URLs found by both indexes, without verifying claims. Omit to follow the server preset. Ignored in context mode.",
       },
     },
     required: ["query"],
@@ -123,7 +123,8 @@ export const FETCH_TOOL: Tool = {
       },
       quality: { type: "string", enum: ["balanced", "max"], description: "Omit to use the server's active routing preset; max prioritizes JS-rendered readers after Direct Markdown" },
       maxChars: { type: "integer", minimum: 500, maximum: 100000, default: 12000, description: "Longest content returned; divided across urls in batch mode. Longer pages are truncated with an offset marker" },
-      offset: { type: "integer", minimum: 0, default: 0, description: "Character offset to start reading from on long pages" },
+      offset: { type: "integer", minimum: 0, default: 0, description: "UTF-16 offset within the page or selected section. To continue, pass page.nextOffset and page.continuation together." },
+      continuation: { type: "string", pattern: "^[a-f0-9]{64}$", description: "Use with offset for one URL and the same section. If the reader or previously read text changed, page.status is changed. Restart at offset 0 without this value." },
       section: { type: "string", description: "Optional heading or keyword filter to extract matching sections before truncating" },
     },
     additionalProperties: false,

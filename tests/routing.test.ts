@@ -248,7 +248,7 @@ test("crossCheck merges two independent indexes and reports which provider found
       { url: "https://parallel-only.example/", title: "P only", excerpts: ["p"] },
     ] },
     "api.search.brave.com": { web: { results: [
-      { url: "https://www.example.com/a?utm_source=x", title: "Shared A", description: "brave <strong>text</strong> that is longer" },
+      { url: "https://example.com/a/?utm_source=x", title: "Shared A", description: "brave <strong>text</strong> that is longer" },
       { url: "https://brave-only.example/", title: "B only", description: "b" },
     ] } },
   });
@@ -260,8 +260,9 @@ test("crossCheck merges two independent indexes and reports which provider found
       assert.equal(auto.crossCheck.corroborated, 1);
       assert.deepEqual(auto.crossCheck.failed, []);
       const rendered = text(output);
-      assert.match(rendered, /1\. Shared A \(2026-09-30\)/);
-      assert.match(rendered, /found by: parallel, brave/);
+      assert.match(rendered, /1\. Shared A\n/);
+      assert.doesNotMatch(rendered, /2026-09-30/);
+      assert.match(rendered, /found by: parallel, brave \(excerpt from brave\)/);
       assert.match(rendered, /brave text that is longer/);
       assert.doesNotMatch(rendered, /<strong>/);
       assert.equal((output as { structuredContent: { result: { items: unknown[] } } }).structuredContent.result.items.length, 3);
@@ -399,16 +400,18 @@ test("fetch_auto counts full bodies separately from excerpts and provides a cont
       });
       assert.match(text(output), /\(parallel, partial\)/);
       assert.match(text(output), /re-fetch this single URL with offset=250/);
-      const pages = (output as { structuredContent: { result: { pages: unknown[] } } }).structuredContent.result.pages;
+      const pages = (output as { structuredContent: { result: { pages: Json[] } } }).structuredContent.result.pages;
+      const continuation = pages[1]?.continuation;
+      assert.match(String(continuation), /^[a-f0-9]{64}$/);
       assert.deepEqual(pages, [
         { url: "https://example.com/excerpt", status: "partial" },
-        { url: "https://example.com/full", status: "readable", nextOffset: 250 },
+        { url: "https://example.com/full", status: "readable", nextOffset: 250, continuation },
       ]);
     });
   } finally { globalThis.fetch = original; }
 });
 
-test("crossCheck merges and corroborates results across REST and MCP providers", async () => {
+test("crossCheck keeps distinct Markdown and extensionless URLs across REST and MCP providers", async () => {
   const exaReply = [
     "Title: Shared Spec",
     "URL: https://modelcontextprotocol.io/specification/2025-11-25.md",
@@ -435,9 +438,11 @@ test("crossCheck merges and corroborates results across REST and MCP providers",
       const output = await toolkit.callTool("search_auto", { query: "mcp spec", limit: 4, crossCheck: true });
       const auto = autoMeta(output) as { crossCheck: { routes: Json[]; corroborated: number } };
       assert.deepEqual(auto.crossCheck.routes.map((item) => item.provider), ["parallel", "exa"]);
-      assert.equal(auto.crossCheck.corroborated, 1);
+      assert.equal(auto.crossCheck.corroborated, 0);
       const rendered = text(output);
-      assert.match(rendered, /found by: parallel, exa/);
+      assert.doesNotMatch(rendered, /found by: parallel, exa/);
+      assert.match(rendered, /2025-11-25\n   found by: parallel\n   short/);
+      assert.match(rendered, /2025-11-25\.md\n   found by: exa/);
       assert.match(rendered, /Exa highlight for the shared specification page/);
     });
   } finally {

@@ -6,7 +6,7 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { ROUTING_PRESETS } from "./config.js";
 import { isLoopbackHost, normalizeAllowedHostname, type TrustProxySetting } from "./http-settings.js";
-import { redact } from "./provenance.js";
+import { cleanError, redact } from "./provenance.js";
 import { createProtocolServer } from "./server-factory.js";
 import type { SearchToolkit } from "./toolkit.js";
 import type { RoutingPreset, ToolkitProfile } from "./types.js";
@@ -451,6 +451,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
     const policy = authenticateRequest(request, response);
     if (!policy) return;
     response.locals.tokenPolicy = policy;
+    response.locals.tokenEpoch = reloadEpoch;
     if (request.method === "POST") {
       jsonBodyParser(request, response, next);
       return;
@@ -461,11 +462,11 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       response.status(503).json(protocolError(-32_001, "Server is shutting down"));
       return;
     }
-    const policy = response.locals.tokenPolicy as ParsedTokenPolicy | undefined;
-    if (!policy) {
-      response.status(401).json(protocolError(-32_001, "Unauthorized"));
-      return;
-    }
+    // A reload can replace token policies while the JSON body is still arriving.
+    const policy = response.locals.tokenEpoch === reloadEpoch
+      ? response.locals.tokenPolicy as ParsedTokenPolicy
+      : authenticateRequest(request, response);
+    if (!policy) return;
 
     if (stateless) {
       if (request.method === "GET") {
@@ -505,7 +506,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         await server.connect(transport);
         await handleTransport(transport, request, response, tracked);
       } catch (error) {
-        console.error("Search Toolkit stateless HTTP request failed", error);
+        console.error("Search Toolkit stateless HTTP request failed", cleanError(error));
         if (!response.headersSent) response.status(500).json(protocolError(-32_603, "Internal server error"));
       } finally {
         activeRequests.delete(tracked);
@@ -534,7 +535,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       try {
         await handleTransport(existing.transport, request, response, tracked);
       } catch (error) {
-        console.error("Search Toolkit HTTP session request failed", error);
+        console.error("Search Toolkit HTTP session request failed", cleanError(error));
         if (!response.headersSent) response.status(500).json(protocolError(-32_603, "Internal server error"));
       } finally {
         if (tracked) activeRequests.delete(tracked);
@@ -638,7 +639,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         }
       }
     } catch (error) {
-      console.error("Search Toolkit HTTP request failed", error);
+      console.error("Search Toolkit HTTP request failed", cleanError(error));
       if (registeredSession) {
         await closeSession(registeredSession);
       } else {

@@ -136,14 +136,17 @@ export class ResultCache {
     }
   }
 
-  get(key: string): CacheHit | undefined {
-    if (this.closed) return undefined;
+  get(key: string, maxAgeMs = Infinity): CacheHit | undefined {
+    if (this.closed || maxAgeMs <= 0) return undefined;
     const now = Date.now();
     try {
       const row = this.getStatement.get(key, now) as { value: string; created_at: number } | undefined;
       if (!row) return undefined;
+      // A reloaded policy may shorten the TTL of rows written by another instance.
+      const ageMs = Math.max(0, now - row.created_at);
+      if (ageMs >= maxAgeMs) return undefined;
       try {
-        return { value: JSON.parse(row.value) as unknown, ageMs: Math.max(0, now - row.created_at) };
+        return { value: JSON.parse(row.value) as unknown, ageMs };
       } catch {
         // Delete corrupt JSON rows so subsequent lookups do not repeat parse failures.
         try {
@@ -158,7 +161,7 @@ export class ResultCache {
     }
   }
 
-  set(key: string, value: unknown, ttlMs: number): void {
+  set(key: string, value: unknown, ttlMs: number, shouldReplace?: (current: unknown) => boolean): void {
     if (this.closed || !this.setStatement || ttlMs <= 0) return;
     const text = JSON.stringify(value);
     if (text.length > MAX_ENTRY_CHARS) return;
@@ -175,8 +178,11 @@ export class ResultCache {
           this.lastPrunedAt = now;
           this.writesSincePrune = 0;
         }
-        this.setStatement.run(key, text, byteLength, now, now + ttlMs);
-        this.enforceCapacity(key);
+        // Check coverage under the write lock so a second process cannot race the replacement.
+        if (!shouldReplace || shouldReplace(this.get(key, ttlMs)?.value)) {
+          this.setStatement.run(key, text, byteLength, now, now + ttlMs);
+          this.enforceCapacity(key);
+        }
         this.db.exec("COMMIT");
       } catch (inner) {
         try {

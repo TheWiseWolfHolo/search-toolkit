@@ -1,4 +1,4 @@
-import { dedupeItems } from "./merge.js";
+import { dedupeItems, scopeRank } from "./merge.js";
 import { bodyText } from "./fetching.js";
 import { isRouteContentBlock, isToolErrorResult } from "./provenance.js";
 import { renderPayload } from "./render.js";
@@ -34,6 +34,10 @@ export function payloadRecordOf(output: unknown): Record<string, unknown> | unde
   return undefined;
 }
 
+function normalizePath(path: string): string {
+  return path.replace(/\/+$/, "").replace(/%[0-9a-f]{2}/gi, (escaped) => escaped.toUpperCase());
+}
+
 export function matchesDomainRule(urlString: string, rule: string): boolean {
   let parsed: URL;
   try {
@@ -42,11 +46,14 @@ export function matchesDomainRule(urlString: string, rule: string): boolean {
     return false;
   }
   const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
-  const path = parsed.pathname.toLowerCase().replace(/\/+$/, "");
   const slash = rule.indexOf("/");
   const ruleHost = (slash >= 0 ? rule.slice(0, slash) : rule).toLowerCase().replace(/^www\./, "");
-  const rulePath = slash >= 0 ? rule.slice(slash).toLowerCase().replace(/\/+$/, "") : "";
   if (host !== ruleHost && !host.endsWith(`.${ruleHost}`)) return false;
+  if (slash < 0) return true;
+  const path = normalizePath(parsed.pathname);
+  // Apply URL encoding to Unicode path rules without turning escaped slashes into separators.
+  parsed.pathname = rule.slice(slash);
+  const rulePath = normalizePath(parsed.pathname);
   if (!rulePath) return true;
   return path === rulePath || path.startsWith(`${rulePath}/`);
 }
@@ -152,16 +159,41 @@ export function filterOutputByDomains(output: unknown, includeDomains: string[],
   };
 }
 
-/** Keep only results whose title or excerpt contain every quoted exact phrase (avoiding literal "undefined" coercion). */
-export function filterExactQuotedPhrases(output: unknown, phrases: readonly string[]): unknown {
-  if (!phrases.length) return output;
+function normalizePhrase(text: string): string {
+  return text.normalize("NFC").toLowerCase().replace(/\s+/gu, " ").trim();
+}
+
+type DateWindow = { since: string; today: string };
+
+function checkDate(date: string | undefined, window: DateWindow): NonNullable<SearchItem["dateWindow"]> {
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return "unknown";
+  const time = Date.parse(date);
+  if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 10) !== date) return "unknown";
+  // The provider may supply a page age or update date. A day alone cannot resolve the cutoff hour.
+  if (date === window.since) return "unknown";
+  return date < window.since || date > window.today ? "outside" : "within";
+}
+
+export function assessSearchScope(
+  output: unknown, phrases: readonly string[], window?: DateWindow, requireMatch = false,
+): unknown {
   const items = itemsOf(output) as SearchItem[] | undefined;
   if (!items) return output;
-  const normalizedPhrases = phrases.map((phrase) => phrase.toLowerCase().replace(/\s+/g, " "));
-  return replaceStructuredItems(output, items.filter((item) => {
-    const body = `${item.title ?? ""}\n${item.text ?? ""}`.toLowerCase().replace(/\s+/g, " ");
-    return normalizedPhrases.every((phrase) => body.includes(phrase));
-  }));
+  const normalized = phrases.map(normalizePhrase);
+  const assessed: SearchItem[] = [];
+  for (const item of items) {
+    const hit = { ...item };
+    if (normalized.length) {
+      const title = normalizePhrase(item.title ?? "");
+      const text = normalizePhrase(item.text ?? "");
+      const matched = normalized.every((phrase) => title.includes(phrase) || text.includes(phrase));
+      if (!matched && requireMatch) continue;
+      hit.quoteMatch = matched ? "matched" : "unverified";
+    }
+    if (window) hit.dateWindow = checkDate(item.date, window);
+    assessed.push(hit);
+  }
+  return replaceStructuredItems(output, assessed.sort((a, b) => scopeRank(a) - scopeRank(b)));
 }
 
 export function hasContextContent(output: unknown): boolean {

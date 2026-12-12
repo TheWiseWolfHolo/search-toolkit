@@ -67,7 +67,7 @@ npm install
 npm run build
 ```
 
-需要 Node.js 22 或更新版本，推荐 24。Key 健康、结果缓存、工具目录缓存和 Provider 健康度都存在同一个 SQLite 文件里，用的是内置的 `node:sqlite`。
+需要 Node.js 22.13 及以上的 22.x 版本，或 23.4 及更新版本，推荐 24。Key 健康、结果缓存、工具目录缓存和 Provider 健康度都通过内置的 [`node:sqlite`](https://nodejs.org/docs/latest-v24.x/api/sqlite.html) 存在同一个 SQLite 文件里。
 
 ## 配置
 
@@ -160,21 +160,25 @@ default_tools_approval_mode = "writes"
    摘录，过长时保留提到查询词的句子……
 ```
 
-只有发生降级时才会出现 `attempts`（形如 `["parallel_search:429", "you_search:success"]`，零成本 `direct_markdown_fetch` 跳过不会计入），只有复用缓存时才会出现 `"cached":"4m"`。摘录有长度上限，会去掉页面残渣，过长时优先保留命中查询词的片段。图片结果会列出原图、缩略图、来源页面和发布方。
+自动路由切换上游或启动对冲时，文本回执会列出 `attempts`。`cancelled` 表示工具在本地停止等待该路结果。一路可能轮换多把 Key，不能用路由次数推算 HTTP 请求数或费用。命中缓存时，`cached` 表示缓存年龄，路由记录属于生成结果的那次调用。摘录有长度上限，优先保留命中查询词的片段。图片结果会列出原图、缩略图、来源页面和发布方。
 
-搜索遇到空列表会在尝试次数内换下一家（`search_auto` 最多 3 家，`search_images` 最多 2 家）。`crossCheck.status` 为 `complete` 时两家都有结果，为 `partial` 时只有一家有结果，为 `unavailable` 时未完成交叉搜索。`foundBy` 列出找到同一 URL 的 Provider。
+搜索遇到空列表会在尝试次数内换下一家（`search_auto` 最多 3 家，`search_images` 最多 2 家）。`crossCheck.status` 为 `complete` 时两家都有结果，为 `partial` 时只有一家有结果，为 `unavailable` 时未完成交叉搜索。`foundBy` 列出找到同一 URL 的 Provider。`corroborated` 只统计展示结果中两个索引都收录的 URL。即使 `complete`，两个索引也可能没有交集。CLI JSON 的 `hits` 保留各索引、原链接、排名和日期，`excerptProvider` 标明摘录来自哪家。
 
-`fetch_auto` 将读到足量正文的页面标为 `readable`，只有片段的页面标为 `partial`。批量结果的 `succeeded` 只统计前者，`failed` 列出读取失败的 URL。正文被裁剪时，可用 `nextOffset` 作为同一 URL 的续读位置。
+`exact` 查询含引号时，`quoteMatch` 表示上游返回的标题或摘录在显示裁剪前是否包含引文。Exa 沿用原有的引文过滤，其他索引会把未核实项排在命中项后面。指定 `freshness` 后，`dateWindow` 按 UTC 日历日比较上游日期。缺日期、相对日期和刚好落在截止日的结果标为 `unknown`，窗口外的结果排在最后。发布日期和事件日期还需核对原文。
+
+`fetch_auto` 将读到足量正文的页面标为 `readable`，只有片段的页面标为 `partial`。批量结果的 `succeeded` 只统计前者，`failed` 列出读取失败的 URL。找不到小节返回 `section-not-found`，偏移到达或超过已返回文本末尾时返回 `end`。
+
+续读时沿用同一个 URL 和小节，把 `page.nextOffset` 和 `page.continuation` 分别传给 `offset` 和 `continuation`（CLI 用 `--offset` 和 `--continuation`）。工具会核对读取器和整段选中文本，按长度返回内容的读取器只核对已读部分。返回 `changed` 时去掉这两个参数，从头读取。仍可单独用 `offset` 跳读，缓存过期后这种用法无法保证前后内容一致。
 
 通过 MCP 只发送 `content` 和 `_meta`。Claude Code 等客户端在两者都有时会把 `structuredContent` 交给模型而丢掉 `content`，可读正文就会变成原始 JSON；上游声明的 `outputSchema` 也因此去掉。完整的结构化结果可以用 CLI 的 `--json` 查看。
 
 ### 缓存
 
-`search_auto`、`search_images`、`fetch_auto` 以及直接调用的 `grok_*`（含经 `provider_call` 调用，排除无搜索来源的模型记忆回退）的成功结果会在共享状态库里保留一小段时间（受最大行数与总字节数淘汰上限约束）。抓过的页面还能直接服务同一文档后续的 `offset` 和 `section` 读取。空搜索、未完整命中的交叉搜索，以及只有片段的读取会跳过缓存。关闭方法是设 `cache.enabled: false`、`SEARCH_TOOLKIT_CACHE=off`，或在 CLI 加 `--no-cache`。
+`search_auto`、`search_images`、`fetch_auto` 以及直接调用的 `grok_*`（含经 `provider_call` 调用，排除无搜索来源的模型记忆回退）的成功结果会在共享状态库里保留一小段时间（受最大行数与总字节数淘汰上限约束）。抓过的页面还能直接服务同一文档后续的 `offset` 和 `section` 读取。空搜索、未完整命中的交叉搜索，以及只有片段的读取会跳过缓存。关闭方法是设 `cache.enabled: false`、`SEARCH_TOOLKIT_CACHE=off`，或在 CLI 加 `--no-cache`。缓存会区分可用工具和接入配置。单独轮换 Key 不影响复用。停用缓存会保留已有记录，过期记录立即停止参与读取，后续写入时再清理。`cache-clear` 会删除共享库里的结果缓存记录。
 
 ### 结果去重与 Provider 健康度
 
-同一份结果里的重复 URL（包括文档的 `.md` / `.html` 镜像）和近重复页面只保留排名最高的一条，并合并更完整的正文和日期。搜索通常会多取两条供去重。请求 10 条以内时，Serper、Exa Lite 和 Parallel 直连最多取 10 条，避免额外收费。自动路由里连续失败两次的 Provider 会排到健康的 Provider 后面，成功一次或安静半小时后恢复。健康度按 `search`、`images`、`fetch` 分开统计，`search_pool_status` 的 `recentFailure` 展示当前最高失败分。
+搜索按文档 URL 去重，忽略跟踪参数和普通页内定位，保留协议、主机、完整路径、SPA 路由和重复参数的顺序。标题、链接、日期和摘录均取自同一条命中。搜索通常会多取两条供去重。请求 10 条以内时，Serper、Exa Lite 和 Parallel 直连最多取 10 条，避免额外收费。自动路由里连续失败两次的 Provider 会排到健康的 Provider 后面，成功一次或安静半小时后恢复。健康度按 `search`、`images`、`fetch` 分开统计，`search_pool_status` 的 `recentFailure` 展示当前最高失败分。
 
 ### 上下文成本
 

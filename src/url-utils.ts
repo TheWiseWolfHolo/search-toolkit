@@ -12,6 +12,7 @@ export function cleanDomains(value: unknown): string[] {
   return [...domains];
 }
 
-export function isMarkdownUrl(url: string | undefined): boolean {
-  return Boolean(url && /\.md(?:$|[?#])/i.test(url));
+/** Ordinary fragments address a location in the document. Hash routes can select a different document. */
+export function stripPageAnchor(url: URL): void {
+  if (!url.hash.startsWith("#/") && !url.hash.startsWith("#!")) url.hash = "";
 }

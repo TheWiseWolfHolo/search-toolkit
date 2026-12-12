@@ -5,7 +5,7 @@ import {
 } from "./errors.js";
 import { bodyText, isUsableFetchText } from "./fetching.js";
 import { eligibleSlots } from "./keys.js";
-import { mergeItems, type MergedItem } from "./merge.js";
+import { mergeItems } from "./merge.js";
 import {
   attachRouteMetadata, bodyBlocks, cleanError, isToolErrorResult, routeBlock, type Route,
 } from "./provenance.js";
@@ -20,7 +20,7 @@ export interface AutoAttempt {
   provider: string;
   tool: string;
   candidateRank: number;
-  outcome: "success" | "error" | "empty" | "skipped";
+  outcome: "success" | "error" | "empty" | "skipped" | "cancelled";
   status?: number;
 }
 
@@ -143,6 +143,24 @@ function keylessCooldownMs(error: unknown, isKeyless: boolean): number | undefin
   return undefined;
 }
 
+/** Static eligibility is shared by cache lookups and routing. Health only affects live ordering. */
+export function configuredRoutes(
+  ctx: Pick<RoutingContext, "bindings" | "config">,
+  candidates: AutoCandidate[],
+  capability: AutoCapability,
+) {
+  return candidates.flatMap((candidate, index) => {
+    const binding = ctx.bindings.get(candidate.name);
+    if (!binding) return [];
+    if (candidate.name === "vercel_parallel_fast" && !isVercelParallelPromotionActive()) return [];
+    const config = ctx.config.providers[binding.provider];
+    if (!config?.enabled || !config.auto.includes(capability)) return [];
+    const slots = eligibleSlots(config, [binding.upstreamName, binding.exposed.name]);
+    if (slots?.length === 0) return [];
+    return [{ candidate, candidateRank: index + 1, binding, slots }];
+  });
+}
+
 export function eligibleBuckets(
   ctx: RoutingContext,
   candidates: AutoCandidate[],
@@ -151,13 +169,7 @@ export function eligibleBuckets(
   active: RoutedCandidate[];
   cooling: RoutedCandidate[];
 } {
-  const matched = candidates
-    .map((candidate, index) => ({ candidate, candidateRank: index + 1, binding: ctx.bindings.get(candidate.name) }))
-    .filter((entry): entry is RoutedCandidate => {
-      if (!entry.binding) return false;
-      if (entry.binding.exposed.name === "vercel_parallel_fast" && !isVercelParallelPromotionActive()) return false;
-      return ctx.config.providers[entry.binding.provider]?.auto.includes(capability) === true;
-    });
+  const matched = configuredRoutes(ctx, candidates, capability);
   // Healthy providers first, then ones failing repeatedly or running persistently slow right now,
   // then ones left only with exhausted keys (worth one last try); cooling providers are kept separate.
   const { failureScores: scores, cooldowns, latencies } = ctx.rotation.providerHealthSnapshot(capability);
@@ -170,9 +182,7 @@ export function eligibleBuckets(
     const provider = entry.binding.provider;
     const config = ctx.config.providers[provider];
     const keys = config?.keys ?? [];
-    const slots = config ? eligibleSlots(config, [entry.binding.upstreamName, entry.binding.exposed.name]) : undefined;
-    // Capability-gated with zero eligible slots (e.g., paid-only tool on a free-only pool): skip outright.
-    if (slots && slots.length === 0) continue;
+    const { slots } = entry;
     if (keys.length > 0) {
       const allowExhausted = routeCallOptions(ctx.config, entry.binding)?.allowExhausted;
       const summary = ctx.rotation.slotSummary(provider, keys, slots, allowExhausted);
@@ -338,6 +348,16 @@ export async function runChain(
     });
   };
 
+  const cancelHedge = (loser: RoutedCandidate, controller: AbortController, reason: string): void => {
+    controller.abort(new Error(reason));
+    // A local cancellation says nothing about upstream acceptance or billing.
+    attempts.push({
+      provider: loser.binding.provider, tool: loser.binding.exposed.name,
+      candidateRank: loser.candidateRank, outcome: "cancelled",
+    });
+    realAttempts += 1;
+  };
+
   const findHedgeBackupIndex = (primaryIndex: number, primary: RoutedCandidate): number => {
     const primarySource = spec.capability === "search"
       ? searchIndex(primary.binding.exposed.name, primary.binding.provider)
@@ -440,11 +460,11 @@ export async function runChain(
 
       if (winner.res.kind === "success") {
         if (winner.which === "primary") {
-          backupLink.controller.abort(new Error("hedged primary won"));
+          cancelHedge(backupEntry, backupLink.controller, "hedged primary won");
           return finishSuccess(winner.res, { hedged: true });
         }
         const elapsedMs = Date.now() - primaryStartedAt;
-        primaryLink.controller.abort(new Error("hedged backup won"));
+        cancelHedge(entry, primaryLink.controller, "hedged backup won");
         ctx.noteLatency(entry.binding.provider, elapsedMs, spec.capability);
         return finishSuccess(winner.res, { hedged: true, hedgedAgainst: entry.binding.provider });
       }
@@ -519,7 +539,7 @@ export async function crossCheck(
   const settled = await Promise.allSettled(pair.map((entry) => callTimed(entry)));
   if (signal?.aborted) throw abortError(signal.reason);
 
-  const lists: Array<{ provider: string; items: MergedItem[] }> = [];
+  const lists: Array<{ provider: string; index: string; items: SearchItem[] }> = [];
   const routes: Route[] = [];
   const failed: string[] = [];
   const empty: string[] = [];
@@ -577,7 +597,7 @@ export async function crossCheck(
     }
     history.attempts.push({ ...base, outcome: "success" });
     ctx.noteOutcome(provider, false, spec.capability, undefined, latencyMs);
-    lists.push({ provider, items: items as MergedItem[] });
+    lists.push({ provider, index: searchIndex(exposed.name, provider), items });
     routes.push({ provider, tool: exposed.name, upstreamTool: upstreamName });
   };
 
@@ -612,7 +632,7 @@ export async function crossCheck(
       ...(allNonFailoverErrors ? { fatalError: autoFailure(history.lastError ?? new Error(spec.emptyError), history.attempts, spec.tool) } : {}),
     };
   }
-  const auto = { ...spec.meta, crossCheck: summary };
+  const auto = { ...spec.meta, crossCheck: summary, attempts: history.attempts };
   return {
     ...history,
     summary,

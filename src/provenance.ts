@@ -103,7 +103,8 @@ function modelVisibleAuto(auto: Record<string, unknown>): Record<string, unknown
     const list = (attempts as Array<{ tool?: string; outcome?: string; status?: number }>)
       .filter((attempt) => attempt.outcome !== "skipped");
     // A first-try success (ignoring zero-cost optional probes) says nothing the route does not already say.
-    if (list.length > 1 || list.some((attempt) => attempt.outcome !== "success")) {
+    const summarized = crossCheck && auto.providerAttempt === undefined;
+    if (!summarized && (list.length > 1 || list.some((attempt) => attempt.outcome !== "success"))) {
       visible.attempts = list.map((attempt) => `${attempt.tool}:${attempt.status ?? attempt.outcome}`);
     }
   }
@@ -120,11 +121,16 @@ function modelVisibleAuto(auto: Record<string, unknown>): Record<string, unknown
     };
   }
   if (batch && typeof batch === "object") {
-    const summary = batch as { total?: number; succeeded?: number; partial?: string[]; failed?: Array<{ url?: string }> };
+    const summary = batch as {
+      total?: number; succeeded?: number; partial?: string[]; failed?: Array<{ url?: string }>;
+      pages?: Array<{ url: string; status: string }>;
+    };
+    const notices = summary.pages?.filter(({ status }) => status !== "readable" && status !== "partial");
     visible.batch = {
       total: summary.total,
       succeeded: summary.succeeded,
       ...(summary.partial?.length ? { partial: summary.partial } : {}),
+      ...(notices?.length ? { notices } : {}),
       ...(summary.failed?.length ? { failed: summary.failed.map((item) => item.url) } : {}),
     };
   }

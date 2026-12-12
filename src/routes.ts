@@ -6,6 +6,9 @@ export { cleanDomains } from "./url-utils.js";
 export type AutoMode = "general" | "exact" | "current" | "official" | "context" | "scholar" | "code";
 export type AutoQuality = "balanced" | "max";
 export type AutoFreshness = "day" | "week" | "month" | "year";
+export const WINDOW_SECONDS: Record<AutoFreshness, number> = {
+  day: 86_400, week: 604_800, month: 2_592_000, year: 31_536_000,
+};
 export type ChineseScript = "zh-hans" | "zh-hant";
 
 export interface AutoCandidate {
@@ -188,7 +191,7 @@ export function autoCandidates(
 function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<string, unknown>): AutoCandidate[] {
   const query = String(args.query ?? "");
   const limit = Number(args.limit ?? 6);
-  // Ask for a little more than shown: duplicates and mirrors are dropped before the list is capped to `limit`.
+  // Leave room for duplicates before the list is capped to `limit`.
   const requested = Math.min(limit + 2, 20);
   // Serper, Exa Lite and Parallel charge extra past ten results.
   const basePriceRequested = limit <= 10 ? Math.min(requested, 10) : requested;
@@ -210,7 +213,7 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
   const freshness = mode === "current" ? autoFreshness(args.freshness) : explicitFreshness(args.freshness);
   const braveFreshness = freshness ? { day: "pd", week: "pw", month: "pm", year: "py" }[freshness] : undefined;
   const serperFreshness = freshness ? { day: "qdr:d", week: "qdr:w", month: "qdr:m", year: "qdr:y" }[freshness] : undefined;
-  const windowSeconds = freshness ? { day: 86_400, week: 604_800, month: 2_592_000, year: 31_536_000 }[freshness] : undefined;
+  const windowSeconds = freshness ? WINDOW_SECONDS[freshness] : undefined;
   // Exa filters by publish date only in its advanced tool (maxAgeHours is cache staleness, not a date filter).
   const publishedSince = windowSeconds ? new Date(Date.now() - windowSeconds * 1000).toISOString().slice(0, 10) : undefined;
 
@@ -490,8 +493,8 @@ function routeCandidates(mode: AutoMode, quality: AutoQuality, args: Record<stri
 }
 
 export function quotedPhrases(query: string): string[] {
-  return Array.from(query.matchAll(/"([^"\r\n]+)"/g), ([, phrase]) => phrase?.trim().toLowerCase() ?? "")
-    .filter(Boolean);
+  const quotes = /"[^"]+"|“[^“”]+”|＂[^＂]+＂|「[^「」]+」|『[^『』]+』/gu;
+  return Array.from(query.matchAll(quotes), (match) => match[0].slice(1, -1).trim()).filter(Boolean);
 }
 
 // High-frequency strictly Traditional vs strictly Simplified Han discriminators (excludes shared chars like 台).

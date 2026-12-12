@@ -8,7 +8,7 @@ description: Retrieve current web sources, run web or reverse image search, and 
 ## Workflow
 
 1. Start with `search_auto` for web lookup or `search_images` for image discovery. Ask for about 5-8 results and inspect their dates and source independence before broadening the query. Use `mode: "exact"` for quoted strings and errors, and search Chinese topics in Chinese.
-2. Use `fetch_auto` for 1 to 5 known URLs. Pass `section` for targeted reading, retry `page.status: "partial"` with `quality: "max"` if the page matters, and pass `nextOffset` as `offset` to continue. For official API questions, use a dedicated documentation connector when available.
+2. Use `fetch_auto` for 1 to 5 known URLs. Pass `section` for targeted reading. Continue one URL with the same section, `offset` from `page.nextOffset` and `continuation` from `page.continuation`. On `changed`, discard the earlier fragments and restart at zero. `end` and `section-not-found` have no next page. For `partial`, consider `quality: "max"` if the page matters. For official API questions, use a dedicated documentation connector when available.
 3. Read the pages behind important claims and cite primary sources. Confirm image origins with page dates and code origins with repo identity and fork history. Use local `rg` or `gh search code` for local or freshly pushed code.
 
 ## Interface
@@ -42,8 +42,8 @@ If neither interface has the capability, report the gap and use an available equ
 
 ## Evidence
 
-- Set `crossCheck: true` for consequential claims. `found by:` distinguishes hits corroborated across indexes from single-index hits. Syndicated reposts of one report count as one source. If `searchToolkitAuto.crossCheck.status` is `partial` or `unavailable`, don't describe the answer as independently confirmed.
-- For breaking news, check the `"cached"` age; rephrase or use CLI `--no-cache` when a newer result matters.
+- Set `crossCheck: true` for consequential claims. `complete` means two indexes returned results. `found by:` records index coverage. Even when both indexes list the same page, it counts as one source. Count syndicated copies of one report once. Verify quoted text on the original page.
+- For breaking news, check the `cached` age and the publisher's timestamp. Use CLI `--no-cache` to repeat the same query without reuse.
 - Cite evidence next to claims. Never add an unprompted route footer; mention a fallback or limitation inline only when it changes how the result should be read.
 
 See [routing, result metadata, and CLI options](references/provider-routing.md).

@@ -661,7 +661,7 @@ property("canonical URLs, merged attribution, and Unicode excerpt boundaries sta
     sample({ base, tagged, combined, separate });
     const canonical = canonicalUrl(tagged);
     assert.equal(canonical, canonicalUrl(`${base}${combined}`));
-    assert.equal(canonicalUrl(`https://${canonical}`), canonical);
+    assert.equal(canonicalUrl(canonical), canonical);
     assert.notEqual(canonical, canonicalUrl(`${base}${separate}`));
     const merged = mergeItems([
       { provider: "one", items: [{ url: `${base}${separate}`, title: "Uncorroborated", text: "Excerpt" }, { url: tagged, title: "Corroborated", text: "Short" }] },

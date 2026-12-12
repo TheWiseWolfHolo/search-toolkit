@@ -104,25 +104,28 @@ test("search adapters keep publication dates and Brave text is cleaned", async (
   } finally { restore(); }
 });
 
-test("canonical URLs ignore scheme, www, fragments, trailing slashes, doc suffixes and tracking parameters", () => {
-  assert.equal(canonicalUrl("https://www.Example.com/a/?utm_source=x&b=2&a=1#frag"), "example.com/a?a=1&b=2");
-  assert.equal(canonicalUrl("http://example.com/a"), "example.com/a");
-  assert.equal(canonicalUrl("https://docs.example.com/guide/intro.md"), "docs.example.com/guide/intro");
-  assert.equal(canonicalUrl("https://docs.example.com/guide/intro.html"), "docs.example.com/guide/intro");
-  assert.equal(canonicalUrl("https://docs.example.com/guide/index.html"), "docs.example.com/guide");
+test("canonical URLs preserve origins, document paths and SPA routes while ignoring tracking and ordinary anchors", () => {
+  assert.equal(canonicalUrl("https://www.Example.com/a/?utm_source=x&b=2&a=1#frag"), "https://www.example.com/a/?a=1&b=2");
+  assert.equal(canonicalUrl("http://example.com/a"), "http://example.com/a");
+  assert.equal(canonicalUrl("https://docs.example.com/guide/intro.md"), "https://docs.example.com/guide/intro.md");
+  assert.equal(canonicalUrl("https://docs.example.com/guide/intro.html"), "https://docs.example.com/guide/intro.html");
+  assert.equal(canonicalUrl("https://docs.example.com/guide/index.html"), "https://docs.example.com/guide/index.html");
+  assert.notEqual(canonicalUrl("https://example.com/#/v1"), canonicalUrl("https://example.com/#/v2"));
   assert.equal(canonicalUrl("not a url"), "not a url");
 });
 
-test("dedupeItems collapses duplicate URLs from a single provider while preferring clean URLs and richer excerpts", () => {
+test("dedupeItems preserves Markdown and selects a complete hit for tracking variants", () => {
   const deduped = dedupeItems([
     { title: "Spec", url: "https://modelcontextprotocol.io/specification/2025-11-25.md", text: "short" },
+    { title: "Tracked", url: "https://modelcontextprotocol.io/specification/2025-11-25?utm_source=test", text: "short" },
     { title: "Spec Full", url: "https://modelcontextprotocol.io/specification/2025-11-25", text: "much richer excerpt from the canonical page", date: "2025-11-25" },
     { title: "Other", url: "https://example.com/other", text: "other" },
   ]);
-  assert.equal(deduped.length, 2);
-  assert.equal(deduped[0]?.url, "https://modelcontextprotocol.io/specification/2025-11-25");
-  assert.equal(deduped[0]?.text, "much richer excerpt from the canonical page");
-  assert.equal(deduped[0]?.date, "2025-11-25");
+  assert.equal(deduped.length, 3);
+  assert.equal(deduped[0]?.text, "short");
+  assert.equal(deduped[1]?.url, "https://modelcontextprotocol.io/specification/2025-11-25");
+  assert.equal(deduped[1]?.text, "much richer excerpt from the canonical page");
+  assert.equal(deduped[1]?.date, "2025-11-25");
 });
 
 test("renderPayload caps per-item excerpt length when maxCharsPerItem is set", () => {
@@ -188,15 +191,21 @@ test("merged results put corroborated URLs first, then interleave by rank", () =
     ] },
     { provider: "parallel", items: [
       { title: "P1", url: "https://three.example/", text: "p" },
-      { title: "P2", url: "https://www.shared.example/p/", text: "tiny", date: "2026-09-01" },
+      { title: "P2", url: "https://shared.example/p", text: "tiny", date: "2026-09-01" },
     ] },
   ], 4);
   assert.deepEqual(merged.map((item) => item.url), [
-    "https://www.shared.example/p/", "https://one.example/", "https://three.example/", "https://two.example/x",
+    "https://shared.example/p?utm_source=a", "https://one.example/", "https://three.example/", "https://two.example/x",
   ]);
   assert.deepEqual(merged[0]?.foundBy, ["parallel", "brave"]);
   assert.equal(merged[0]?.text, "from brave, longer text here");
-  assert.equal(merged[0]?.date, "2026-09-01");
+  assert.equal(merged[0]?.title, "B3");
+  assert.equal(merged[0]?.date, undefined);
+  assert.equal(merged[0]?.excerptProvider, "brave");
+  assert.deepEqual(merged[0]?.hits, [
+    { provider: "parallel", index: "parallel", rank: 2, url: "https://shared.example/p", date: "2026-09-01" },
+    { provider: "brave", index: "brave", rank: 3, url: "https://shared.example/p?utm_source=a" },
+  ]);
   assert.match(renderPayload({ items: merged }), /found by: parallel, brave/);
 });
 
@@ -264,17 +273,16 @@ function content(output: { content: Array<{ text?: string }> }, index: number): 
   return output.content[index]?.text ?? "";
 }
 
-test("canonicalUrl preserves non-default ports, strips /index.md, and sorts repeated query params deterministically", () => {
-  assert.equal(canonicalUrl("https://docs.example.com:8443/guide/"), "docs.example.com:8443/guide");
-  assert.equal(canonicalUrl("https://docs.example.com:443/guide/"), "docs.example.com/guide");
+test("canonicalUrl preserves non-default ports, /index.md, and repeated query parameter order", () => {
+  assert.equal(canonicalUrl("https://docs.example.com:8443/guide/"), "https://docs.example.com:8443/guide/");
+  assert.equal(canonicalUrl("https://docs.example.com:443/guide/"), "https://docs.example.com/guide/");
   assert.notEqual(canonicalUrl("https://docs.example.com:8443/guide"), canonicalUrl("https://docs.example.com/guide"));
-  assert.equal(canonicalUrl("https://docs.example.com/guide/index.md"), "docs.example.com/guide");
-  assert.equal(canonicalUrl("https://example.com/s?tag=b&tag=a&utm_source=x"), "example.com/s?tag=a&tag=b");
-  assert.equal(canonicalUrl("https://example.com/s?tag=a&tag=b"), "example.com/s?tag=a&tag=b");
+  assert.equal(canonicalUrl("https://docs.example.com/guide/index.md"), "https://docs.example.com/guide/index.md");
+  assert.equal(canonicalUrl("https://example.com/s?tag=b&tag=a&utm_source=x"), "https://example.com/s?tag=b&tag=a");
+  assert.equal(canonicalUrl("https://example.com/s?tag=a&tag=b"), "https://example.com/s?tag=a&tag=b");
 });
 
-test("nearDuplicateKey preserves major versions, path versions, and generic site titles while dedupeItems pass 2 merges richer fields", () => {
-  // Different major versions stay distinct; minor/patch releases within the same major version collapse.
+test("family keys handle generic titles and major versions while evidence keeps every distinct release", () => {
   assert.notEqual(
     nearDuplicateKey({ title: "SQLite | Node.js v20.1.0 Documentation", url: "https://nodejs.org/dist/v20.1.0/docs/api/sqlite.html" }),
     nearDuplicateKey({ title: "SQLite | Node.js v24.1.0 Documentation", url: "https://nodejs.org/dist/v24.1.0/docs/api/sqlite.html" }),
@@ -284,11 +292,14 @@ test("nearDuplicateKey preserves major versions, path versions, and generic site
     { title: "SQLite | Node.js v24.17.0 Documentation", url: "https://nodejs.org/dist/v24.17.0/docs/api/sqlite.html", text: "much richer sqlite documentation excerpt", date: "2026-09-10" },
     { title: "SQLite | Node.js v20.1.0 Documentation", url: "https://nodejs.org/dist/v20.1.0/docs/api/sqlite.html", text: "v20 docs" },
   ]);
-  assert.equal(deduped.length, 2);
-  assert.equal(deduped[0]?.url, "https://nodejs.org/dist/v24.17.0/docs/api/sqlite.html");
-  assert.equal(deduped[0]?.text, "much richer sqlite documentation excerpt");
-  assert.equal(deduped[0]?.date, "2026-09-10");
-  assert.equal(deduped[1]?.text, "v20 docs");
+  assert.equal(deduped.length, 3);
+  assert.equal(deduped[0]?.url, "https://nodejs.org/dist/v24.13.1/docs/api/sqlite.md");
+  assert.equal(deduped[0]?.text, "short");
+  assert.equal(deduped[0]?.date, undefined);
+  assert.equal(deduped[1]?.url, "https://nodejs.org/dist/v24.17.0/docs/api/sqlite.html");
+  assert.equal(deduped[1]?.text, "much richer sqlite documentation excerpt");
+  assert.equal(deduped[1]?.date, "2026-09-10");
+  assert.equal(deduped[2]?.text, "v20 docs");
 
   // Unversioned titles under /v1/ vs /v2/ stay distinct.
   assert.notEqual(
@@ -372,6 +383,7 @@ test("renderPayload deduplicates answer citations canonically and trims/dedupes 
     text: "Concise answer.",
     citations: [
       "https://docs.example.com/guide.md?utm_source=test",
+      "https://docs.example.com/guide.md",
       { url: "https://www.docs.example.com/guide", title: "Official Guide" },
       { url: "https://other.example.com/ref", title: "Ref" },
     ],
@@ -383,8 +395,9 @@ test("renderPayload deduplicates answer citations canonically and trims/dedupes 
       "Concise answer.",
       "",
       "Sources:",
-      "1. Official Guide — https://www.docs.example.com/guide",
-      "2. Ref — https://other.example.com/ref",
+      "1. https://docs.example.com/guide.md?utm_source=test",
+      "2. Official Guide — https://www.docs.example.com/guide",
+      "3. Ref — https://other.example.com/ref",
       "",
       "Warnings: partial results; limit applied",
     ].join("\n"),
