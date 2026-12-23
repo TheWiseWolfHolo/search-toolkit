@@ -72,8 +72,7 @@ export function buildDeepSeekQuery(args: Record<string, unknown>): string {
   const languages = arrayArg(args, "languages")
     .map((lang) => lang.replace(/\s+/g, "").toLowerCase())
     .filter(Boolean);
-  if (languages.length === 1) parts.push(`lang:${languages[0]}`);
-  else if (languages.length > 1) parts.push(`(${languages.map((lang) => `lang:${lang}`).join(" OR ")})`);
+  if (languages.length) parts.push(`lang:${languages.join(",")}`);
   const afterDate = stringArg(args, "afterDate").trim();
   const beforeDate = stringArg(args, "beforeDate").trim();
   if (afterDate) parts.push(`after:${afterDate}`);

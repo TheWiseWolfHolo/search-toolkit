@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import { defaultConfigPath, loadConfigWithNotes, migrateConfig, normalizeConfig, readConfigFile, sanitizedConfig } from "./config.js";
 import { redact, registerKnownSecrets } from "./provenance.js";
 import type { QuotaRow } from "./quota.js";
+import { resolveConfigHushkeySecrets, resolveHushkeyCli } from "./secrets.js";
 import type { ToolkitProfile } from "./types.js";
 import { PACKAGE_VERSION } from "./version.js";
 
@@ -89,14 +90,43 @@ try {
 }
 
 async function runStateCommand(name: "reset" | "quota" | "cache-clear", args: string[], options: Flags): Promise<void> {
-  const { config: toolkitConfig } = loadConfigWithNotes(options.string("config"));
+  const { config: toolkitConfig } = loadConfigWithNotes(
+    options.string("config"),
+    name === "cache-clear" ? { resolveSecrets: false } : undefined,
+  );
+  if (name === "reset") {
+    const targetProvider = args[0];
+    if (targetProvider && toolkitConfig.providers[targetProvider]) {
+      await resolveConfigHushkeySecrets(toolkitConfig, { providers: [targetProvider] });
+    }
+  } else if (name === "quota") {
+    const wanted = args[0];
+    const outcome = await resolveConfigHushkeySecrets(toolkitConfig, {
+      ...(wanted ? { providers: [wanted] } : {}),
+      continueOnError: !wanted,
+    });
+    for (const [providerName, reason] of outcome.failedProviders) {
+      console.error(`Warning: skipping ${providerName} (${redact(reason)})`);
+      if (toolkitConfig.providers[providerName]) {
+        toolkitConfig.providers[providerName]!.enabled = false;
+      }
+    }
+  }
   for (const provider of Object.values(toolkitConfig.providers)) {
     if (provider.enabled) registerKnownSecrets(provider.keys);
   }
   const { RotationStore } = await import("./rotation.js");
   const rotation = new RotationStore(toolkitConfig.statePath);
   try {
-    rotation.adoptLegacyState(Object.fromEntries(Object.entries(toolkitConfig.providers).map(([provider, config]) => [provider, config.keys])));
+    if (name !== "cache-clear") {
+      // Only adopt legacy state for providers whose keys are fully resolved (skip unresolved hushkey: refs).
+      const resolvedProviders = Object.fromEntries(
+        Object.entries(toolkitConfig.providers)
+          .filter(([, config]) => config.keys.every((key) => !/^(?:env|file|hushkey):/i.test(key.trim())))
+          .map(([provider, config]) => [provider, config.keys]),
+      );
+      rotation.adoptLegacyState(resolvedProviders);
+    }
     if (name === "reset") {
       const provider = args.shift();
       const config = provider ? toolkitConfig.providers[provider] : undefined;
@@ -122,9 +152,12 @@ async function runStateCommand(name: "reset" | "quota" | "cache-clear", args: st
     if (name === "quota") {
       const { readAllQuotas } = await import("./quota.js");
       const wanted = args.shift();
+      const legacyMonidCli = resolveHushkeyCli(toolkitConfig);
       const rows = await readAllQuotas(toolkitConfig.providers, rotation, {
         ...(wanted ? { providers: [wanted] } : {}),
         ...(options.has("force") ? { force: true } : {}),
+        ...(toolkitConfig.secrets ? { secrets: toolkitConfig.secrets } : {}),
+        ...(legacyMonidCli ? { legacyMonidCli } : {}),
       });
       const anyFailed = rows.some((row) => !row.ok);
       if (options.has("json")) {
@@ -170,7 +203,7 @@ async function run(name: string, args: string[], options: Flags, profile?: Toolk
     return;
   }
   if (name === "config") {
-    console.log(JSON.stringify(sanitizedConfig(loadConfigWithNotes(options.string("config")).config), null, 2));
+    console.log(JSON.stringify(sanitizedConfig(loadConfigWithNotes(options.string("config"), { resolveSecrets: false }).config), null, 2));
     return;
   }
   if (name === "reset" || name === "quota" || name === "cache-clear") {

@@ -30,21 +30,7 @@ export type IntegrationConfig =
     }
   | {
       kind: "rest";
-      adapter:
-        | "querit"
-        | "serper"
-        | "tavily_keyless"
-        | "doubao"
-        | "jina"
-        | "tinyfish"
-        | "brave"
-        | "you"
-        | "parallel"
-        | "grok"
-        | "octen"
-        | "deepseek"
-        | "vercel_gateway"
-        | "direct_markdown";
+      adapter: import("./rest/adapter-names.js").RestAdapterName;
       baseUrl?: string;
       timeoutMs?: number;
     };
@@ -58,10 +44,23 @@ export type KeyStrategy = "round_robin" | "sticky" | "drain";
 /** The subscription plan a key belongs to, when the operator has said so. */
 export type KeyTier = "free" | "paid";
 
+export type HushkeyResolutionMode = "auto" | "mcp" | "env";
+
+export interface SecretsConfig {
+  /** Absolute path to HushKey's installed MCP CLI entry point (or env SEARCH_TOOLKIT_HUSHKEY_CLI). */
+  hushkeyCli?: string;
+  /** How `hushkey:<NAME>` refs are resolved: "auto" (env then batched MCP), "mcp" (always batched MCP), or "env" (launcher env only). */
+  hushkeyMode?: HushkeyResolutionMode;
+  /** Timeout in ms for one batched HushKey MCP startup/reload resolution (1000-120000, default 30000). */
+  hushkeyTimeoutMs?: number;
+}
+
 /** Per-slot annotations; `keys` stays a plain string list so every consumer keeps working. */
 export interface KeyMeta {
   tier?: KeyTier;
   label?: string;
+  /** Optional org/account/workspace identifier shared by keys on the same billing account. */
+  account?: string;
   /** Only these tools (upstream or exposed names) may use this key. */
   allowTools?: string[];
   /** These tools never use this key. */
@@ -100,6 +99,8 @@ export type ToolkitProfile = "full" | "curated" | "lean";
 export type RoutingPreset = "economy" | "balanced" | "quality" | "thorough";
 
 export interface RoutingConfig {
+  /** Refresh an eligible plan's included credits on demand, at most twice a day per slot. */
+  refreshAllowances?: boolean;
   /** High-level routing posture: economy, balanced (default), quality, or thorough. */
   preset?: RoutingPreset;
   /** Default quality for search_auto when the caller omits `quality`. */
@@ -133,6 +134,61 @@ export interface CacheConfig {
 
 export type QuotaUnit = "credits" | "USD" | "cents" | "CNY";
 
+export type QuotaReportScope = "key" | "account";
+
+export interface PassiveBalanceReport {
+  /** Observed remaining balance in `unit` (never synthesized from estimates). */
+  remaining: number;
+  unit: QuotaUnit;
+  /** Optional plan/period capacity in the same unit. */
+  planLimit?: number | undefined;
+  /** Optional epoch ms when the balance/period resets. */
+  resetsAt?: number | undefined;
+  /** "account" updates all keys sharing selection.account; default "key". */
+  scope?: QuotaReportScope | undefined;
+  /** When false, remaining <= 0 records balance without benching the key (default true). */
+  exhaustOnZero?: boolean | undefined;
+  /** Keep existing exhausted status even when remaining > 0 (default false). */
+  preserveStatusOnPositive?: boolean | undefined;
+  /** Epoch ms when observed (defaults to call start time for monotonic ordering). */
+  observedAt?: number | undefined;
+}
+
+export interface PassiveAllowanceReport {
+  /** Observed remaining recurring included allowance (never wallet top-ups or PAYGO headroom). */
+  remaining: number;
+  /** Full recurring cycle capacity (> 0). */
+  capacity: number;
+  /** Unit for unit-aware threshold checks (defaults to "credits"). */
+  unit?: QuotaUnit | "requests" | undefined;
+  /** Optional epoch ms when the recurring allowance renews. */
+  renewsAt?: number | undefined;
+  /** Defaults to "account" when selection.account is set, else "key". */
+  scope?: QuotaReportScope | undefined;
+  /** Epoch ms when observed (defaults to call start time). */
+  observedAt?: number | undefined;
+}
+
+export interface NormalizedFetchPage {
+  url: string;
+  finalUrl?: string | undefined;
+  title?: string | undefined;
+  date?: string | undefined;
+  text: string;
+  links?: string[] | undefined;
+  truncated?: boolean | undefined;
+  /** True when the reader returned only search/extract excerpts rather than the full page body. */
+  excerptOnly?: boolean | undefined;
+}
+
+export interface NormalizedFetchPageError {
+  url: string;
+  error: string;
+  status?: number | undefined;
+  /** True when the failure came from the upstream provider/API (e.g. 429/401/5xx) rather than the target website. */
+  providerFault?: boolean | undefined;
+}
+
 export interface MonthlyRequestQuota {
   limit: number;
   remaining: number | null;
@@ -146,16 +202,20 @@ export interface ToolkitConfig {
   routing?: RoutingConfig;
   shaping?: ShapingConfig;
   cache?: CacheConfig;
+  secrets?: SecretsConfig;
   providers: Record<string, ProviderConfig>;
 }
 
 export interface KeySelection {
+  healthVersion?: number;
   probeUntil?: number;
   provider: string;
   slot: number;
   key: string;
   masked: string;
   fingerprint: string;
+  /** Propagated from config.keyMeta[slot].account when configured (owner-only). */
+  account?: string;
 }
 
 export interface CallOptions {
@@ -190,6 +250,8 @@ export interface SearchItem {
   title: string;
   url: string;
   text: string;
+  /** Original same-hit passages, kept separate from rendered text. */
+  highlights?: string[];
   /** Best one-based position in the normalized provider response, before filtering. */
   sourceRank?: number;
   /** Scope checks apply to returned metadata and excerpts only. */

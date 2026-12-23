@@ -9,9 +9,9 @@ import { InvalidRequestError, TargetPageError } from "../src/errors.js";
 import { RotationStore } from "../src/rotation.js";
 import { SearchToolkit } from "../src/toolkit.js";
 
-test("You.com exposes unified Web/News/Knowledge search and Contents extraction", () => {
+test("You.com exposes unified Web/News/Knowledge search, Contents extraction, and Answer", () => {
   const tools = new YouAdapter().tools();
-  assert.deepEqual(tools.map((t) => t.name), ["you_search", "you_contents"]);
+  assert.deepEqual(tools.map((t) => t.name), ["you_search", "you_contents", "you_answer"]);
   const tool = tools[0];
   assert.equal(tool?.name, "you_search");
   assert.equal(tool?.annotations?.readOnlyHint, true);
@@ -250,7 +250,7 @@ test("search_auto honors automatic and manualOnly provider policy", async () => 
   }
 });
 
-test("search_auto max quality falls to Parallel Advanced without Exa and reports the auto route", async () => {
+test("max quality comparison reaches Parallel Advanced after unavailable Octen and Exa and reports the route", async () => {
   const directory = mkdtempSync(join(tmpdir(), "search-toolkit-parallel-quality-"));
   const configPath = join(directory, "providers.json");
   writeFileSync(configPath, JSON.stringify({
@@ -288,12 +288,12 @@ test("search_auto max quality falls to Parallel Advanced without Exa and reports
     assert.deepEqual((output.structuredContent as Record<string, unknown>).searchAuto, {
       mode: "general",
       quality: "max",
-      candidateRank: 2,
+      candidateRank: 5,
       providerAttempt: 1,
       attempts: [{
         provider: "parallel",
         tool: "parallel_search",
-        candidateRank: 2,
+        candidateRank: 5,
         outcome: "success",
       }],
     });
@@ -357,8 +357,8 @@ test("search_auto tries one compatible retrieval provider after an availability 
     const auto = (output.structuredContent as Record<string, unknown>).searchAuto as Record<string, unknown>;
     assert.equal(auto.providerAttempt, 2);
     assert.deepEqual(auto.attempts, [
-      { provider: "parallel", tool: "parallel_search", candidateRank: 1, outcome: "error", status: 503 },
-      { provider: "you", tool: "you_search", candidateRank: 4, outcome: "success" },
+      { provider: "parallel", tool: "parallel_search", candidateRank: 2, outcome: "error", status: 503 },
+      { provider: "you", tool: "you_search", candidateRank: 9, outcome: "success" },
     ]);
 
     urls.length = 0;

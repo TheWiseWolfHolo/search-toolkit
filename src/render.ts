@@ -1,5 +1,5 @@
 import { cleanExcerpt, focusExcerpt } from "./excerpt.js";
-import { canonicalUrl, dedupeItems } from "./merge.js";
+import { canonicalUrl, dedupeItems, isCitationUrl } from "./merge.js";
 import { objectRecord, stringValue } from "./rest/normalize.js";
 import type { SearchItem } from "./types.js";
 
@@ -18,8 +18,11 @@ export interface RenderOptions {
 export function renderPayload(payload: unknown, options: RenderOptions = {}): string {
   const record = objectRecord(payload);
   const parts: string[] = [];
-  if (Array.isArray(record.items)) parts.push(renderItems(record.items, options));
-  else if (record.grounding && typeof record.grounding === "object") parts.push(renderGrounding(record));
+  if (Array.isArray(record.items)) {
+    const answer = typeof record.answer === "string" ? record.answer.trim() : "";
+    if (answer) parts.push(`Answer:\n${answer}`);
+    parts.push(renderItems(record.items, options));
+  } else if (record.grounding && typeof record.grounding === "object") parts.push(renderGrounding(record));
   else if (typeof record.text === "string") parts.push(renderAnswer(record));
   else return JSON.stringify(payload);
   const warnings = extractWarnings(record.warnings);
@@ -56,9 +59,9 @@ export function renderItems(items: unknown[], options: RenderOptions = {}): stri
       const size = typeof item.width === "number" && typeof item.height === "number" ? ` (${item.width}×${item.height})` : "";
       lines.push(`   image: ${imageUrl}${size}`);
       const thumbnail = stringValue(item.thumbnailUrl);
-      if (thumbnail) lines.push(`   thumbnail: ${thumbnail}`);
+      if (thumbnail && thumbnail !== imageUrl && isCitationUrl(thumbnail)) lines.push(`   thumbnail: ${thumbnail}`);
       const url = stringValue(item.url);
-      if (url) lines.push(`   page: ${url}`);
+      if (url && url !== imageUrl && isCitationUrl(url)) lines.push(`   page: ${url}`);
       const source = stringValue(item.source) ?? stringValue(item.domain);
       if (source) lines.push(`   source: ${source}`);
       return lines.join("\n");
@@ -72,13 +75,13 @@ export function renderItems(items: unknown[], options: RenderOptions = {}): stri
     if (Array.isArray(item.foundBy) && item.foundBy.length) {
       const hits = Array.isArray(item.hits) ? item.hits : [];
       const found = item.foundBy.map((provider, i) => indexLabel(provider, objectRecord(hits[i]).index));
-      const source = found.length > 1 && item.excerptProvider
+      const source = item.excerptProvider && (found.length > 1 || item.foundBy[0] !== item.excerptProvider)
         ? ` (excerpt from ${indexLabel(item.excerptProvider, item.excerptIndex)})` : "";
       lines.push(`   found by: ${found.join(", ")}${source}`);
     }
     const cleaned = cleanExcerpt(stringValue(item.text) ?? "");
     const text = cleaned && maxChars > 0 ? focusExcerpt(cleaned, options.query, maxChars) : cleaned;
-    if (text) lines.push(indent(text));
+    if (text && text !== title && text !== url) lines.push(indent(text));
     return lines.join("\n");
   }).join("\n");
 }
@@ -122,7 +125,7 @@ function renderAnswer(data: Record<string, unknown>): string {
   for (const entry of Array.isArray(data.citations) ? data.citations : []) {
     const citation = typeof entry === "string" ? { url: entry } : objectRecord(entry);
     const url = stringValue(citation.url);
-    if (!url) continue;
+    if (!isCitationUrl(url)) continue;
     const key = canonicalUrl(url);
     const title = stringValue(citation.title);
     const existing = seen.get(key);
@@ -130,7 +133,7 @@ function renderAnswer(data: Record<string, unknown>): string {
       seen.set(key, title ? { url, title } : { url });
       continue;
     }
-    if (!existing.title && title) existing.title = title;
+    if (!existing.title && title) seen.set(key, { url, title });
   }
   const sources = Array.from(seen.values()).map(
     (entry, index) => `${index + 1}. ${entry.title ? `${entry.title} — ` : ""}${entry.url}`,

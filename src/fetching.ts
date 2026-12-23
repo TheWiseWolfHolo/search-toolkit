@@ -2,9 +2,10 @@ import { createHash } from "node:crypto";
 import { InvalidRequestError, TargetPageError, textOfContent } from "./errors.js";
 import { bodyBlocks, cleanError, isRouteContentBlock, routeBlock, updateAutoMetadata, type Route } from "./provenance.js";
 import { escapeRegExp } from "./regex.js";
-import { validateFetchTargetUrl } from "./rest/base.js";
+import { formatExtractedPage, validateFetchTargetUrl } from "./rest/base.js";
 import type { AutoQuality } from "./routes.js";
 import { safeSlice } from "./shape.js";
+import type { NormalizedFetchPage, NormalizedFetchPageError, ToolBinding } from "./types.js";
 import { stripPageAnchor } from "./url-utils.js";
 
 export interface TruncateOptions {
@@ -19,17 +20,19 @@ export interface TruncateHintContext {
   url?: string;
   previous?: unknown;
   fullDocument?: boolean;
+  prefixOnly?: boolean;
 }
 
 interface FetchPage {
   status: "readable" | "partial" | "end" | "section-not-found" | "changed";
   nextOffset?: number;
   continuation?: string;
+  truncated?: true;
 }
 
 const MIN_FETCH_CHARS = 80;
 const INTERSTITIAL_SHORT_MAX_CHARS = 1_500;
-const INTERSTITIAL_EXTENDED_MAX_CHARS = 6_000;
+const SCRIPT_SHELL = /you need to enable javascript to run this app|please enable javascript to view this (?:page|site)/i;
 
 const INTERSTITIAL_PAGE_PATTERN = new RegExp([
   "just a moment[\\s\\S]{0,160}enable javascript and cookies",
@@ -42,8 +45,7 @@ const INTERSTITIAL_PAGE_PATTERN = new RegExp([
   "we(?:'|’)re verifying your browser",
   "access denied[\\s\\S]{0,120}(?:reference #|errors\\.edgesuite\\.net|akamai)",
   "px-captcha|datadome",
-  "you need to enable javascript to run this app",
-  "please enable javascript to view this (?:page|site)",
+  "^(?:#+\\s*)?(?:access denied|login required|sign in to (?:continue|view)|请先登录|禁止访问)(?:\\s|[.!:。！：]|$)",
   "环境异常[\\s\\S]{0,80}(?:完成验证|继续访问|去验证)",
   "当前环境异常|百度安全验证|请完成安全验证",
 ].join("|"), "i");
@@ -81,50 +83,105 @@ export function bodyText(output: unknown): string {
   return textOfContent(bodyBlocks(output));
 }
 
-export function isUsableFetchText(text: string): boolean {
+function pageBody(text: string): string {
   // Some adapters prepend a Markdown title or `Title:` header and source URL. These are not page text.
-  const trimmed = text.trim().replace(/^(?:(?:#|Title:)\s*[^\n]*\n+)?URL:\s*[^\n]*(?:\n+|$)/i, "");
-  if (trimmed.length < MIN_FETCH_CHARS) return false;
-  if (trimmed.length < INTERSTITIAL_SHORT_MAX_CHARS && INTERSTITIAL_PAGE_PATTERN.test(trimmed)) return false;
-  if (trimmed.length < INTERSTITIAL_EXTENDED_MAX_CHARS && INTERSTITIAL_PAGE_PATTERN.test(trimmed)) {
-    const secondaryHits = INTERSTITIAL_SECONDARY_SIGNALS.filter((re) => re.test(trimmed)).length;
-    if (secondaryHits >= 2) return false;
-    const proseChars = substantiveProseChars(trimmed);
-    const proseRatio = proseChars / trimmed.length;
-    if (secondaryHits >= 1 && (proseChars < 1_800 || proseRatio < 0.55)) return false;
-    if (proseChars < 1_200 || proseRatio < 0.45) return false;
-  }
-  return true;
+  return text.trim().replace(/^(?:(?:#|Title:)\s*[^\n]*\n+)?URL:\s*[^\n]*(?:\n+|$)/i, "").trim();
 }
 
-export function isUsableFetchResult(output: unknown): boolean {
+function challengePage(text: string): boolean {
+  if (!INTERSTITIAL_PAGE_PATTERN.test(text)) return false;
+  const compact = text.replace(/\s+/g, " ");
+  if (compact.length < INTERSTITIAL_SHORT_MAX_CHARS) return true;
+  const secondaryHits = INTERSTITIAL_SECONDARY_SIGNALS.filter((re) => re.test(compact)).length;
+  if (secondaryHits >= 2) return true;
+  const prose = substantiveProseChars(text);
+  return secondaryHits ? prose < 1_800 || prose / compact.length < 0.55 : prose < 1_200 || prose / compact.length < 0.45;
+}
+
+/** Restrict status detection to an error heading. Documentation often mentions response codes in the body. */
+function failureStatus(body: string): number | undefined {
+  if (challengePage(body)) return 403;
+  const title = body.slice(0, 100).split(/\r?\n/, 1)[0]?.replace(/^#{1,6}\s*/, "").trim();
+  const match = title?.match(/^(?:HTTP\s+)?(401 Unauthorized|403 Forbidden|404 (?:Page )?Not Found|410 Gone|429 Too Many Requests|451 Unavailable For Legal Reasons|50[0234] (?:Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout))[.!]?$/i);
+  return match ? Number(match[1]?.slice(0, 3)) : undefined;
+}
+
+export function fetchFailureStatus(text: string): number | undefined {
+  return failureStatus(pageBody(text));
+}
+
+function usableBody(body: string, pdf: boolean): boolean {
+  if (!body || body.includes("\0") || /^%PDF-/i.test(body)) return false;
+  if (SCRIPT_SHELL.test(body) && body.replace(/\s+/g, " ").length < INTERSTITIAL_SHORT_MAX_CHARS) return false;
+  // Whitespace padding and a source URL do not add information to a short document.
+  if (body.length >= MIN_FETCH_CHARS) {
+    let length = 0;
+    for (const word of body.matchAll(/\S+/g)) {
+      length += (length ? 1 : 0) + word[0].length;
+      if (length >= MIN_FETCH_CHARS) return true;
+    }
+  }
+  const content = body.replace(/https?:\/\/\S+/gi, "").replace(/\s+/g, " ").trim();
+  if (/^(?:#*\s*)?(?:error|not found|page not found|no (?:content|text)|loading|failed to|unable to|invalid pdf|empty (?:page|document)|暂无内容|页面不存在|[45]\d\d\b)/i.test(content)) return false;
+  if (/^```[^\n]*\n[\s\S]{8,}\n```/m.test(body) || /^\|.*\|.*\|\r?\n\|[ :|-]+\|\r?\n\|.+\|/m.test(body)) return true;
+  if ((content.match(/\p{Script=Han}/gu)?.length ?? 0) >= 8 && /[。！？]/.test(content)) return true;
+  if (pdf && !/^(?:#|Title:|File:|Document:)/i.test(content)) {
+    const words = content.match(/\p{L}{2,}/gu) ?? [];
+    return words.length >= 3 && new Set(words).size >= 2 && words.join("").length >= 8;
+  }
+  return false;
+}
+
+function isPdfUrl(url?: string): boolean {
+  return /\.pdf$/i.test(url?.split(/[?#]/, 1)[0] ?? "");
+}
+
+export function isUsableFetchText(text: string, url?: string): boolean {
+  const body = pageBody(text);
+  return failureStatus(body) === undefined && usableBody(body, isPdfUrl(url));
+}
+
+export function isUsableFetchResult(output: unknown, url?: string): boolean {
+  const usable = (text: string) => {
+    const body = pageBody(text);
+    const status = failureStatus(body);
+    if (status !== undefined) {
+      throw new TargetPageError(status === 403 ? "The site denied access or requires verification" : `Page returned an HTTP ${status} error document`, status);
+    }
+    return usableBody(body, isPdfUrl(url));
+  };
   const structured = (output as {
     structuredContent?: {
       provider?: string;
       data?: {
+        excerptOnly?: boolean;
         results?: Array<{ full_content?: unknown }>;
         pages?: Array<{ contents?: { full_page?: { markdown?: unknown; html?: unknown } } }>;
+      };
+      result?: {
+        data?: { excerptOnly?: boolean };
       };
       extract_id?: string;
       results?: Array<{ full_content?: unknown }>;
       contents?: { full_page?: { markdown?: unknown; html?: unknown } };
     };
   } | undefined)?.structuredContent;
+  if (structured?.data?.excerptOnly === true || structured?.result?.data?.excerptOnly === true) {
+    return false;
+  }
   if (structured?.provider === "parallel" || typeof structured?.extract_id === "string") {
     // Extract returns excerpts separately; their length does not make them the page body.
     const body = (structured.data?.results ?? structured.results)?.[0]?.full_content;
-    return typeof body === "string" && isUsableFetchText(body);
+    return typeof body === "string" && usable(body);
   }
   const directYouFullPage = structured?.contents?.full_page;
   const directYouBody = [directYouFullPage?.markdown, directYouFullPage?.html]
     .find((item): item is string => typeof item === "string" && Boolean(item.trim()));
-  if (directYouBody !== undefined) return isUsableFetchText(directYouBody);
-  const body = bodyText(output);
-  if (isUsableFetchText(body)) return true;
+  if (directYouBody !== undefined) return usable(directYouBody);
   const youPageFull = structured?.data?.pages?.[0]?.contents?.full_page;
   const youPageBody = [youPageFull?.markdown, youPageFull?.html]
     .find((item): item is string => typeof item === "string" && Boolean(item.trim()));
-  return youPageBody !== undefined && isUsableFetchText(youPageBody);
+  return usable(youPageBody ?? bodyText(output));
 }
 
 /**
@@ -213,6 +270,9 @@ function envelopeText(value: unknown): string | undefined {
 function pageText(value: unknown): string | undefined {
   if (!value || typeof value !== "object") return undefined;
   const page = value as Record<string, unknown>;
+  const metadata = page.metadata && typeof page.metadata === "object" ? page.metadata as Record<string, unknown> : {};
+  const pageStatus = extractPageStatus(metadata, "") ?? extractPageStatus(page, "");
+  if (pageStatus !== undefined) throw new TargetPageError(`Reader reported target HTTP ${pageStatus}`, pageStatus);
   const contents = page.contents && typeof page.contents === "object" ? page.contents as Record<string, unknown> : undefined;
   const fullPage = contents?.full_page && typeof contents.full_page === "object"
     ? contents.full_page as { markdown?: unknown; html?: unknown }
@@ -229,7 +289,6 @@ function pageText(value: unknown): string | undefined {
     page.text,
   ].find((item) => typeof item === "string" && item.trim()) as string | undefined;
   if (!body) return undefined;
-  const metadata = page.metadata && typeof page.metadata === "object" ? page.metadata as Record<string, unknown> : {};
   const title = typeof page.title === "string" ? page.title : typeof metadata.title === "string" ? metadata.title : undefined;
   const url = typeof page.url === "string" ? page.url : typeof metadata.sourceURL === "string" ? metadata.sourceURL : undefined;
   const header = [title ? `# ${title}` : "", url ? `URL: ${url}` : ""].filter(Boolean).join("\n");
@@ -253,6 +312,139 @@ export function parseFetchUrls(args: Record<string, unknown>): string[] {
     if (!normalized.includes(href)) normalized.push(href);
   }
   return normalized;
+}
+
+export interface ExtractedBatchResult {
+  pages: Map<string, NormalizedFetchPage>;
+  errors: Map<string, NormalizedFetchPageError>;
+}
+
+function canonicalBatchUrlKey(raw: string): string {
+  try {
+    const parsed = new URL(raw.trim());
+    stripPageAnchor(parsed);
+    return parsed.toString();
+  } catch {
+    return raw.trim();
+  }
+}
+
+function slashNormalizedUrlKey(raw: string): string {
+  try {
+    const parsed = new URL(raw.trim());
+    stripPageAnchor(parsed);
+    if (parsed.pathname.length > 1) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, "");
+    }
+    return parsed.toString();
+  } catch {
+    return raw.trim().replace(/\/+$/, "");
+  }
+}
+
+/**
+ * Extract canonical per-URL pages and errors from a multi-URL native REST fetch response.
+ * Returns undefined when the adapter did not provide structured `batchPages` / `batchErrors`.
+ */
+export function extractBatchPages(
+  output: unknown,
+  requestedUrls: readonly string[],
+): ExtractedBatchResult | undefined {
+  if (!output || typeof output !== "object") return undefined;
+  const structured = (output as {
+    structuredContent?: { data?: { batchPages?: unknown; batchErrors?: unknown } };
+  }).structuredContent?.data;
+  const rawPages = Array.isArray(structured?.batchPages) ? structured.batchPages as NormalizedFetchPage[] : undefined;
+  const rawErrors = Array.isArray(structured?.batchErrors) ? structured.batchErrors as NormalizedFetchPageError[] : undefined;
+  if (!rawPages && !rawErrors) return undefined;
+
+  const byCanonical = new Map<string, string>();
+  const bySlashNormalized = new Map<string, string | null>();
+  for (const req of requestedUrls) {
+    byCanonical.set(canonicalBatchUrlKey(req), req);
+    const slashKey = slashNormalizedUrlKey(req);
+    bySlashNormalized.set(slashKey, bySlashNormalized.has(slashKey) ? null : req);
+  }
+  const matchRequested = (candidateUrl: string | undefined): string | undefined => {
+    if (!candidateUrl) return undefined;
+    if (requestedUrls.includes(candidateUrl)) return candidateUrl;
+    const exact = byCanonical.get(canonicalBatchUrlKey(candidateUrl));
+    if (exact) return exact;
+    const relaxed = bySlashNormalized.get(slashNormalizedUrlKey(candidateUrl));
+    return relaxed ?? undefined;
+  };
+
+  const pages = new Map<string, NormalizedFetchPage>();
+  const errors = new Map<string, NormalizedFetchPageError>();
+
+  for (const page of rawPages ?? []) {
+    if (!page || typeof page !== "object" || typeof page.text !== "string") continue;
+    const matched = matchRequested(page.url) ?? matchRequested(page.finalUrl);
+    if (matched && !pages.has(matched)) {
+      pages.set(matched, page);
+    }
+  }
+  for (const err of rawErrors ?? []) {
+    if (!err || typeof err !== "object" || typeof err.error !== "string") continue;
+    const matched = matchRequested(err.url);
+    if (matched && !pages.has(matched) && !errors.has(matched)) {
+      errors.set(matched, err);
+    }
+  }
+  return { pages, errors };
+}
+
+/** Wrap one page extracted from a native batch call into the exact single-URL tool result shape. */
+export function wrapBatchPageResult(
+  binding: ToolBinding,
+  page: NormalizedFetchPage,
+  meta: Record<string, unknown>,
+  rawBatchOutput?: unknown,
+): unknown {
+  const route: Route = {
+    provider: binding.provider,
+    tool: binding.exposed.name,
+    upstreamTool: binding.upstreamName,
+  };
+  const formatted = formatExtractedPage({
+    url: page.finalUrl ?? page.url,
+    body: page.text,
+    ...(page.title ? { title: page.title } : {}),
+    ...(page.date ? { date: page.date } : {}),
+    ...(page.links?.length ? { links: page.links } : {}),
+  });
+  const baseMeta = (rawBatchOutput as { _meta?: { searchToolkit?: Record<string, unknown> } } | undefined)?._meta?.searchToolkit;
+  const data = {
+    text: formatted,
+    ...(page.truncated ? { truncated: true } : {}),
+    ...(page.excerptOnly ? { excerptOnly: true } : {}),
+    ...(page.title ? { title: page.title } : {}),
+    ...(page.date ? { date: page.date } : {}),
+    url: page.finalUrl ?? page.url,
+  };
+  return {
+    content: [
+      routeBlock(route, meta),
+      { type: "text", text: formatted },
+    ],
+    structuredContent: {
+      route,
+      searchAuto: meta,
+      result: {
+        provider: binding.provider,
+        tool: binding.exposed.name,
+        route,
+        data,
+      },
+    },
+    _meta: {
+      searchToolkit: {
+        ...(baseMeta ?? {}),
+        route,
+        auto: meta,
+      },
+    },
+  };
 }
 
 export function combineBatchFetch(
@@ -479,7 +671,7 @@ function buildTruncationHint(
   isBatch: boolean,
   section: string | undefined,
 ): string {
-  if (page.status === "partial") return `…[partial response trimmed by ${dropped} characters]`;
+  if (page.status === "partial" && !page.nextOffset) return `…[partial response trimmed by ${dropped} characters]`;
   const label = section ? ` in section "${section}"` : "";
   const prefix = `…[truncated: ${dropped} more characters${label}; `;
   if (page.nextOffset === undefined) return `${prefix}raise maxChars to read further]`;
@@ -516,9 +708,11 @@ export function truncateBody(
     return pageNotice(output, "changed", "Unable to verify the previous page. Restart at offset 0 without continuation.");
   }
   if (text === undefined) {
+    if (hintContext.prefixOnly) return pageNotice(output, "partial", "Section not found in the available prefix. The reader truncated this document.");
     return pageNotice(output, status === "partial" ? "partial" : "section-not-found", "Section not found in the returned text.");
   }
   if (baseOffset >= text.length && baseOffset > 0 && status === "readable") {
+    if (hintContext.prefixOnly) return pageNotice(output, "partial", "The requested offset is beyond the available prefix. The reader truncated this document.");
     return pageNotice(output, "end", "Offset reached the end of the returned text.");
   }
 
@@ -526,8 +720,8 @@ export function truncateBody(
   const slice = safeSlice(text, start, start + Math.max(0, Math.floor(maxChars)));
   const end = start + slice.length;
   const dropped = text.length - end;
-  const page: FetchPage = { status: status ?? "readable" };
-  if (dropped > 0 && page.status === "readable" && slice.length > 0) {
+  const page: FetchPage = hintContext.prefixOnly ? { status: "partial", truncated: true } : { status: status ?? "readable" };
+  if (dropped > 0 && (status ?? "readable") === "readable" && slice.length > 0) {
     page.nextOffset = end;
     if (hintContext.url) page.continuation = pageDigest(output, hintContext, section, text, end);
   }

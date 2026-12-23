@@ -67,7 +67,7 @@ test("fetch_auto uses the first reader that returns real content and skips the r
     assert.equal((route(output).searchToolkitRoute as Json).tool, "exa_web_fetch_exa");
     assert.match(text(output), /readable page content/);
     assert.deepEqual((autoMeta(output) as Json).attempts, [
-      { provider: "exa", tool: "exa_web_fetch_exa", candidateRank: 2, outcome: "success" },
+      { provider: "exa", tool: "exa_web_fetch_exa", candidateRank: 8, outcome: "success" },
     ]);
   });
 });
@@ -113,12 +113,16 @@ test("fetch_auto rejects non-http URLs and respects provider eligibility", async
 test("max quality keeps zero-cost Direct Markdown first and leads paid fetch with Firecrawl", () => {
   const balanced = fetchCandidates("balanced", { url: "https://e.com" });
   assert.equal(balanced[0]?.name, "direct_markdown_fetch");
-  assert.equal(balanced[1]?.name, "exa_web_fetch_exa");
+  assert.deepEqual(balanced.slice(1, 5).map(({ name }) => name), [
+    "keenable_fetch", "parallel_extract", "you_contents", "firecrawl_scrape",
+  ]);
   const keyless = fetchCandidates("balanced", { url: "https://e.com" }, new Set(["parallel_mcp"]));
-  assert.equal(keyless[1]?.name, "parallel_mcp_web_fetch");
+  assert.equal(keyless[9]?.name, "parallel_mcp_web_fetch");
   const max = fetchCandidates("max", { url: "https://e.com" });
   assert.equal(max[0]?.name, "direct_markdown_fetch");
-  assert.equal(max[1]?.name, "firecrawl_firecrawl_scrape");
+  assert.equal(max[1]?.name, "firecrawl_scrape");
+  assert.equal(max[2]?.name, "firecrawl_firecrawl_scrape");
+  assert.equal(max.find((item) => item.name === "tavily_extract")?.nativeArguments?.extractDepth, "advanced");
   assert.equal(max.find((item) => item.name === "tavily_tavily_extract")?.nativeArguments?.extract_depth, "advanced");
 });
 
@@ -130,7 +134,7 @@ test("a tool-level error is handed back to a direct caller as the upstream's own
   });
 });
 
-test("fetch_auto stops at a missing page but moves past a blocked page or an availability error", async () => {
+test("fetch_auto stops on missing or restricted pages and falls through on availability errors", async () => {
   await withToolkit({
     exa: upstream("web_fetch_exa", "unused", ["fetch"], { FAKE_ERROR: "Failed to scrape URL. Status code: 404 Not Found" }),
     tavily: upstream("tavily_extract", LONG),
@@ -140,18 +144,18 @@ test("fetch_auto stops at a missing page but moves past a blocked page or an ava
       /fetch_auto failed after exa\/exa_web_fetch_exa\[error\]: .*Status code: 404/,
     );
   });
-  await withToolkit({
-    exa: upstream("web_fetch_exa", "unused", ["fetch"], { FAKE_ERROR: "Failed to scrape URL. Status code: 403 Forbidden" }),
-    tavily: upstream("tavily_extract", LONG),
-  }, async (toolkit) => {
-    const output = await toolkit.callTool("fetch_auto", { url: "https://example.com/page" });
-    assert.equal((route(output).searchToolkitRoute as Json).provider, "tavily");
-    // The fallback is visible to the model; a first-try success is not spelled out.
-    assert.deepEqual(route(output).searchToolkitAuto, {
-      mode: "fetch", quality: "balanced", page: { status: "readable" },
-      attempts: ["exa_web_fetch_exa:error", "tavily_tavily_extract:success"],
+  for (const status of ["403 Forbidden", "451 Unavailable For Legal Reasons"]) {
+    await withToolkit({
+      exa: upstream("web_fetch_exa", "unused", ["fetch"], { FAKE_ERROR: `Failed to scrape URL. Status code: ${status}` }),
+      tavily: upstream("tavily_extract", LONG),
+    }, async (toolkit) => {
+      await assert.rejects(
+        toolkit.callTool("fetch_auto", { url: "https://example.com/page" }),
+        new RegExp(`Status code: ${status}`),
+      );
+      assert.equal(toolkit.rotation.status("tavily", ["good-1"]).keys[0]?.status.requests, 0);
     });
-  });
+  }
   await withToolkit({
     exa: upstream("web_fetch_exa", "unused", ["fetch"], { FAKE_ERROR: "Service temporarily unavailable" }),
     tavily: upstream("tavily_extract", LONG),
@@ -160,6 +164,10 @@ test("fetch_auto stops at a missing page but moves past a blocked page or an ava
     assert.equal((route(output).searchToolkitRoute as Json).provider, "tavily");
     const auto = autoMeta(output) as { attempts: Json[] };
     assert.deepEqual(auto.attempts.map((attempt) => attempt.outcome), ["error", "success"]);
+    assert.deepEqual(route(output).searchToolkitAuto, {
+      mode: "fetch", quality: "balanced", page: { status: "readable" },
+      attempts: ["exa_web_fetch_exa:error", "tavily_tavily_extract:success"],
+    });
   });
 });
 
@@ -183,13 +191,13 @@ test("empty search lists fall through without caching incomplete cross-checks", 
   const original = globalThis.fetch;
   const hosts: string[] = [];
   const parallelItems: unknown[] = [];
-  const braveItems: unknown[] = [];
+  const serperItems: unknown[] = [];
   globalThis.fetch = async (input) => {
     const host = new URL(String(input)).hostname;
     hosts.push(host);
     if (host === "api.parallel.ai") return Response.json({ results: parallelItems });
-    if (host === "google.serper.dev") return Response.json({ organic: [] });
-    if (host === "api.search.brave.com") return Response.json({ web: { results: braveItems } });
+    if (host === "google.serper.dev") return Response.json({ organic: serperItems });
+    if (host === "api.search.brave.com") return Response.json({ web: { results: [] } });
     throw new Error("Unexpected provider");
   };
   try {
@@ -197,30 +205,30 @@ test("empty search lists fall through without caching incomplete cross-checks", 
       const args = { query: "q", crossCheck: true };
       const empty = await toolkit.callTool("search_auto", args);
       assert.match(text(empty), /No results/);
-      assert.deepEqual(hosts, ["api.parallel.ai", "google.serper.dev", "api.search.brave.com"]);
-      assert.deepEqual((autoMeta(empty).crossCheck as Json).empty, ["parallel", "serper"]);
+      assert.deepEqual(hosts, ["api.parallel.ai", "api.search.brave.com", "google.serper.dev"]);
+      assert.deepEqual((autoMeta(empty).crossCheck as Json).empty, ["parallel", "brave"]);
 
-      braveItems.push({ url: "https://found.example/", title: "Found", description: "Readable result" });
+      serperItems.push({ link: "https://found.example/", title: "Found", snippet: "Readable result" });
       const found = await toolkit.callTool("search_auto", args);
       assert.match(text(found), /Found/);
       assert.equal((autoMeta(found).crossCheck as Json).status, "unavailable");
       assert.match(text(await toolkit.callTool("search_auto", { query: "q" })), /Found/);
 
       parallelItems.push({ url: "https://one.example/", title: "One", excerpts: ["First index has results"] });
-      // With brave still returning results, crossCheck refills from rank #3 to achieve full corroboration.
+      // Serper refills the empty second leg with a third distinct index.
       const refilled = await toolkit.callTool("search_auto", args);
       assert.equal((autoMeta(refilled).crossCheck as Json).status, "complete");
-      assert.deepEqual((autoMeta(refilled).crossCheck as Json).empty, ["serper"]);
+      assert.deepEqual((autoMeta(refilled).crossCheck as Json).empty, ["brave"]);
       assert.deepEqual(
         ((autoMeta(refilled).crossCheck as Json).routes as Json[]).map((route) => route.provider),
-        ["parallel", "brave"],
+        ["parallel", "serper"],
       );
 
       // When the 3rd index is also empty, crossCheck degrades cleanly to partial without caching.
-      braveItems.length = 0;
+      serperItems.length = 0;
       const partial = await toolkit.callTool("search_auto", { query: "q2", crossCheck: true });
       assert.equal((autoMeta(partial).crossCheck as Json).status, "partial");
-      assert.deepEqual((autoMeta(partial).crossCheck as Json).empty, ["serper", "brave"]);
+      assert.deepEqual((autoMeta(partial).crossCheck as Json).empty, ["brave", "serper"]);
     });
   } finally { globalThis.fetch = original; }
 });
@@ -346,15 +354,17 @@ test("the curated profile exposes unified tools, gateway tools, and high-value s
   }, {}, { profile: "curated" });
 });
 
-test("fetch_auto rejects Cloudflare/JS-challenge interstitial shells and falls through to the next reader", async () => {
+test("fetch_auto stops on a verification challenge before calling another reader", async () => {
   const challenge = `Just a moment... Enable JavaScript and cookies to continue. ${"padding ".repeat(25)}`;
   await withToolkit({
     exa: upstream("web_fetch_exa", challenge),
     tavily: upstream("tavily_extract", LONG),
   }, async (toolkit) => {
-    const output = await toolkit.callTool("fetch_auto", { url: "https://example.com/protected" });
-    assert.equal((route(output).searchToolkitRoute as Json).provider, "tavily");
-    assert.match(text(output), /readable page content/);
+    await assert.rejects(
+      toolkit.callTool("fetch_auto", { url: "https://example.com/protected" }),
+      /site denied access or requires verification/i,
+    );
+    assert.equal(toolkit.rotation.status("tavily", ["good-1"]).keys[0]?.status.requests, 0);
   });
 });
 
@@ -382,19 +392,23 @@ test("fetch_auto supports concurrent batch URLs and per-page section extraction"
 
 test("fetch_auto counts full bodies separately from excerpts and provides a continuation at a reader limit", async () => {
   const original = globalThis.fetch;
+  let upstreamCalls = 0;
   globalThis.fetch = async (_input, init) => {
-    const args = JSON.parse(String(init?.body));
-    const url = args.urls[0];
+    upstreamCalls += 1;
+    const args = JSON.parse(String(init?.body)) as { urls: string[]; advanced_settings: { full_content: { max_chars_per_result: number } } };
     const limit = args.advanced_settings.full_content.max_chars_per_result;
-    return Response.json({ results: [url.endsWith("/excerpt")
-      ? { url, excerpts: [LONG] }
-      : { url, full_content: LONG.slice(0, limit) }] });
+    return Response.json({
+      results: args.urls.map((url) => url.endsWith("/excerpt")
+        ? { url, excerpts: [LONG] }
+        : { url, full_content: LONG.slice(0, limit) }),
+    });
   };
   try {
     await withToolkit({ parallel: restProvider("parallel", ["fetch"]) }, async (toolkit) => {
       const output = await toolkit.callTool("fetch_auto", {
         urls: ["https://example.com/excerpt", "https://example.com/full"], maxChars: 500,
       });
+      assert.equal(upstreamCalls, 1, "native batch fetch sends both URLs in a single upstream call");
       assert.deepEqual((route(output).searchToolkitAuto as Json).batch, {
         total: 2, succeeded: 1, partial: ["https://example.com/excerpt"],
       });
@@ -465,7 +479,7 @@ test("search_auto prioritizes providers with healthy keys over providers whose k
       const output = await toolkit.callTool("search_auto", { query: "q" });
       assert.equal((route(output).searchToolkitRoute as Json).provider, "brave");
       assert.deepEqual((autoMeta(output) as Json).attempts, [
-        { provider: "brave", tool: "brave_web_search", candidateRank: 6, outcome: "success" },
+        { provider: "brave", tool: "brave_web_search", candidateRank: 4, outcome: "success" },
       ]);
     });
   } finally {
@@ -552,8 +566,16 @@ test("scholar max with freshness keeps Exa Auto publication filtering and startP
     freshness: "year",
     limit: 5,
   });
-  assert.equal(candidates[0]?.name, "exa_web_search_advanced_exa");
+  assert.equal(candidates[0]?.name, "exa_search");
   assert.deepEqual(candidates[0]?.nativeArguments, {
+    query: "retrieval augmented generation",
+    limit: 7,
+    type: "auto",
+    category: "publication",
+    startPublishedDate: "2025-10-15",
+  });
+  assert.equal(candidates[1]?.name, "exa_web_search_advanced_exa");
+  assert.deepEqual(candidates[1]?.nativeArguments, {
     query: "retrieval augmented generation",
     numResults: 7,
     type: "auto",
@@ -627,16 +649,20 @@ test("cleanDomains preserves path case, Tavily gets Chinese language, LinkUp max
     ["reddit.com/r/LocalLLaMA", "github.com/ModelContextProtocol"],
   );
 
-  // Tavily receives zh-cn / zh-tw on Chinese general and current routes.
+  // Native REST Tavily receives zh-cn / zh-tw on Chinese general and current routes; remote MCP omits unsupported `language`.
   const cnGeneral = new Map(autoCandidates("general", "balanced", { query: "深圳地铁16号线", limit: 6 }).map((c) => [c.name, c.nativeArguments]));
-  assert.equal(cnGeneral.get("tavily_tavily_search")?.language, "zh-cn");
+  assert.equal(cnGeneral.get("tavily_search")?.language, "zh-cn");
+  assert.equal(cnGeneral.get("tavily_tavily_search")?.language, undefined);
   const twCurrent = new Map(autoCandidates("current", "balanced", { query: "台北捷運最新公告", limit: 6 }).map((c) => [c.name, c.nativeArguments]));
-  assert.equal(twCurrent.get("tavily_tavily_search")?.language, "zh-tw");
+  assert.equal(twCurrent.get("tavily_search")?.language, "zh-tw");
+  assert.equal(twCurrent.get("tavily_tavily_search")?.language, undefined);
 
-  // LinkUp max fetch sends renderJs: true and mode: "pro".
+  // LinkUp max fetch sends renderJs: true and mode: "pro" on both native REST and legacy MCP tools.
   const maxFetch = new Map(fetchCandidates("max", { url: "https://example.com/app" }).map((c) => [c.name, c.nativeArguments]));
+  assert.deepEqual(maxFetch.get("linkup_fetch"), { url: "https://example.com/app", renderJs: true, mode: "pro" });
   assert.deepEqual(maxFetch.get("linkup_linkup_fetch"), { url: "https://example.com/app", renderJs: true, mode: "pro" });
   const balFetch = new Map(fetchCandidates("balanced", { url: "https://example.com/app" }).map((c) => [c.name, c.nativeArguments]));
+  assert.deepEqual(balFetch.get("linkup_fetch"), { url: "https://example.com/app" });
   assert.deepEqual(balFetch.get("linkup_linkup_fetch"), { url: "https://example.com/app" });
 
   // Keyless search injection & dedupe buffer (+2 capped at 10) + eligibility gate.

@@ -3,7 +3,7 @@ import test from "node:test";
 import {
   abortError, classifyFailure, HttpError, InvalidRequestError, isAbortError, isConnectionFailure, isPageFailure, isPlanLimit,
   isQuotaExhausted, keyFaultStatusFromToolText, parseRetryAfter, shouldFailoverProvider, shouldRetryWithNextKey,
-  statusFromError, TargetPageError, ToolResultError,
+  MonidError, statusFromError, TargetPageError, ToolResultError,
 } from "../src/errors.js";
 
 test("request-shape errors do not rotate through good keys", () => {
@@ -137,17 +137,25 @@ test("fetch-intent tool errors require provider or key qualifiers for 401/429 wh
   assert.equal(keyFaultStatusFromToolText("index_daily_limit reached", "fetch"), 402);
 });
 
-test("isPageFailure recognises 401/451 target-page blocks for failover without failing over 404/410", () => {
-  assert.equal(isPageFailure(new ToolResultError("Failed to scrape URL. Status code: 401 Unauthorized", [])), true);
-  assert.equal(isPageFailure(new ToolResultError("Unauthorized access to target URL", [])), true);
-  assert.equal(isPageFailure(new ToolResultError("Status code: 410 Gone", [])), false);
-  assert.equal(isPageFailure(new ToolResultError("Status code: 404 Not Found", [])), false);
-  assert.equal(isPageFailure(new ToolResultError("Status code: 451 Unavailable For Legal Reasons", [])), true);
-  assert.equal(isPageFailure(new TargetPageError("Geo-blocked", 451)), true);
-  assert.equal(isPageFailure(new TargetPageError("Gone", 410)), false);
-  assert.equal(shouldFailoverProvider(new TargetPageError("Geo-blocked", 451)), true);
-  assert.equal(shouldFailoverProvider(new HttpError("HTTP 451: Unavailable For Legal Reasons", 451)), true);
-  assert.equal(shouldFailoverProvider(new TargetPageError("Not found", 404)), false);
+test("access refusal, target limits and missing pages stop all readers without disabling keys", () => {
+  for (const error of [
+    new ToolResultError("Failed to scrape URL. Status code: 401 Unauthorized", []),
+    new ToolResultError("Unauthorized access to target URL", []),
+    new ToolResultError("Status code: 410 Gone", []),
+    new ToolResultError("Status code: 404 Not Found", []),
+    new ToolResultError("Status code: 451 Unavailable For Legal Reasons", []),
+    new ToolResultError("CRAWL_HTTP_403", []),
+    new ToolResultError("SCRAPE_HTTP_429", []),
+    new HttpError("HTTP 451: Unavailable For Legal Reasons", 451),
+    ...[401, 403, 404, 410, 429, 451].map((code) => new TargetPageError("Page unavailable", code)),
+  ]) {
+    assert.equal(isPageFailure(error), false);
+    assert.equal(shouldFailoverProvider(error), false);
+    assert.equal(classifyFailure(error).retryNextKey, false);
+    assert.equal(classifyFailure(error).benchKey, false);
+  }
+  assert.equal(isPageFailure(new TargetPageError("Unsupported format")), true);
+  assert.equal(shouldFailoverProvider(new TargetPageError("Extraction failed", 503)), true);
 });
 
 test("abortError and isAbortError normalize caller cancellation consistently", () => {
@@ -183,9 +191,21 @@ test("policy 403 never retries, benches, fails over, or penalizes; unsafe calls 
   });
   for (const error of [new HttpError("unavailable", 503), new TypeError("fetch failed")]) {
     assert.equal(classifyFailure(error, { idempotent: false }).retryNextKey, false);
+    assert.equal(classifyFailure(error, { idempotent: false }).failoverProvider, false);
     assert.equal(classifyFailure(error, { idempotent: true }).maxKeyRetries, 1);
   }
   for (const status of [401, 402, 429]) {
     assert.equal(classifyFailure(new HttpError("key rejected", status), { idempotent: false }).retryNextKey, true);
+  }
+  for (const acceptance of ["not_accepted", "accepted", "unknown"] as const) {
+    for (const scope of ["key", "workspace", "provider", "target", "gateway", "policy", "cancelled", "request", "unknown"] as const) {
+      const error = new MonidError("Rate limit exceeded", scope, acceptance, 429, 20_000, "rate_limit");
+      const failure = classifyFailure(error);
+      const canRotate = scope === "key" && acceptance === "not_accepted";
+      assert.equal(failure.benchKey, canRotate);
+      assert.equal(failure.retryNextKey, canRotate);
+      assert.equal(failure.failoverProvider, false);
+      assert.equal(failure.penalizeProvider, false);
+    }
   }
 });

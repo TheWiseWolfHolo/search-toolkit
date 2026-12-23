@@ -1,21 +1,20 @@
 # Agent setup
 
-Search Toolkit runs as a local STDIO MCP server (`dist/src/mcp-server.js`) or a Streamable HTTP MCP server (`dist/src/http-server.js`, supporting both stateful sessions and stateless mode via `SEARCH_TOOLKIT_HTTP_STATELESS=1`). The same server works with Antigravity CLI, Claude Code, Codex, Cursor, VS Code, Gemini CLI, and other MCP clients.
+Use one STDIO process per client or a shared Streamable HTTP server. Build the local checkout with `npm install` and `npm run build`. Place [the provider configuration](../config.example.json) outside the repository. Pass `--config` explicitly so every process uses the intended file.
 
-Build once:
+Start with `--profile lean` to expose the three retrieval tools, diagnostics and on-demand provider calls. `curated` adds selected specialists. `full` lists all enabled provider tools directly. HTTP clients can each use a different `profile` and `routingPreset`.
 
-```powershell
-npm install
-npm run build
-```
+## Credentials and Monid
 
-The Windows default config is `%USERPROFILE%/.config/search-toolkit/providers.json`, deliberately outside `AppData/Local` so packaged apps and ordinary CLI processes resolve the same physical file. Pass `--config` explicitly in agent configuration for an auditable cross-client setup. Keys may use `"env:VAR_NAME"` or `"file:/path/to/secret"` indirection instead of plaintext, and `direct_markdown` (`Accept: text/markdown`) requires no keys.
+The process running Search Toolkit needs access to the configured references. A client using a remote HTTP server needs only its HTTP token.
 
-Add `--profile curated` (unified + specialist tools + gateway) or `--profile lean` (7 tools total, including `provider_tools` / `provider_call`) to the server arguments, or set `profile` per HTTP token, for clients that load every tool schema into every conversation (see the README's "Context cost").
+- Windows can resolve `hushkey:MONID_API_KEY_PRIMARY` and `hushkey:MONID_API_KEY_BACKUP` (or any provider's `hushkey:<NAME>` refs) through the installed Hushkey MCP entry point. Set top-level `secrets.hushkeyCli` to the absolute path of its `cli.js`. Keep `statePath` on a writable local volume. See [the operator example](operator-guide.md#monid-and-hushkey).
+- For Linux and other service hosts, use `env:` or `file:` references. Inject credentials into the actual server process. Restart it after environment changes. Do not pass secret values in MCP arguments.
+- The example keeps Monid disabled. Set `enabled: true` and keep the primary first under `drain`. Use `auto: []` for manual-only access. The only automatic Monid tools are TinyFish Search and Fetch. Keenable, YouTube and X remain manual.
 
-## Local Shared Streamable HTTP Daemon (Recommended for Multi-Client Setups)
+## Shared Streamable HTTP
 
-Running one stateless loopback HTTP server avoids spawning duplicate STDIO processes across clients and lets each client token choose its own `profile`:
+A stateless loopback server can serve several clients. Store only SHA-256 token hashes in the policy file. Use a separate client token for each permission set.
 
 ```powershell
 $env:SEARCH_TOOLKIT_HTTP_STATELESS = "1"
@@ -23,16 +22,23 @@ $env:SEARCH_TOOLKIT_HTTP_TOKENS_FILE = "D:/ProgramData/SearchToolkit/tokens.json
 node "D:/Program Files/SearchToolkit/dist/src/http-server.js" --config C:/Users/you/.config/search-toolkit/providers.json
 ```
 
-Example `tokens.json` (store SHA-256 hex hashes only):
-
 ```json
 [
-  { "hash": "<owner-full-sha256>", "role": "owner", "profile": "full" },
-  { "hash": "<codex-lean-sha256>", "role": "client", "profile": "lean" }
+  { "hash": "<owner-sha256-hex>", "role": "owner", "profile": "full" },
+  {
+    "hash": "<client-sha256-hex>",
+    "role": "client",
+    "profile": "lean",
+    "routingPreset": "balanced",
+    "tools": ["search_auto", "search_images", "fetch_auto", "provider_tools", "provider_call",
+              "monid_tinyfish_search", "monid_tinyfish_fetch", "monid_youtube_search", "monid_x_search"],
+    "requestsPerMinute": 30,
+    "maxSessions": 16
+  }
 ]
 ```
 
-Point any Streamable HTTP MCP client (including Antigravity CLI, Claude Code, Codex, or remote clients over HTTPS) to `http://127.0.0.1:18473/mcp` with `Authorization: Bearer <token>`. On loopback listeners where `SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS` is unset or contains only loopback hosts, owner tokens can trigger zero-downtime config reloads via `POST /admin/reload`.
+Connect to `http://127.0.0.1:18473/mcp` with `Authorization: Bearer <token>`. For remote deployments, use HTTPS and set the reverse proxy trust policy. To restrict a shared client, remove provider names it does not need. The gateway checks the target tool as well. See [access policies](operator-guide.md#http-token-policies--admin-controls).
 
 ## Antigravity CLI (`agy`)
 
@@ -53,13 +59,13 @@ Register either the shared local Streamable HTTP endpoint (preferred) or a STDIO
 
 ## Codex
 
-STDIO:
+Register a STDIO server with the CLI.
 
 ```powershell
 codex mcp add searchToolkit -- node C:/path/to/search-toolkit/dist/src/mcp-server.js --config C:/Users/you/.config/search-toolkit/providers.json --profile lean
 ```
 
-Equivalent `~/.codex/config.toml`:
+Alternatively, add the entry to `~/.codex/config.toml`.
 
 ```toml
 [mcp_servers.searchToolkit]
@@ -94,8 +100,9 @@ claude mcp add searchToolkit --scope user -- node C:/path/to/search-toolkit/dist
 
 Add an STDIO MCP server running `node` with `dist/src/mcp-server.js`, passing `--config <path>` explicitly and optionally `--profile curated` or `--profile lean` (same `args` array as Cursor/Claude Desktop above).
 
+
 ## Agent Skill
 
-Copy `skills/search-toolkit/` into the agent's supported skill directory (for Agent Switch users, update `~/.agent-switch/skills/search-toolkit/` and sync to each client). The skill routes ordinary lookup to `search_auto`, known URLs to `fetch_auto`, and images to `search_images`; it reaches for specialist provider tools directly only when their specific capability is needed (Brave LLM Context, Parallel Extract, You.com Extract, DeepSeek Search/Fetch, Vercel AI Gateway `vercel_parallel_fast`, Direct Markdown, Querit Contents, Serper Scholar, Firecrawl map/crawl, LinkUp research, AnySearch verticals, Grok X search). Doubao is used only on explicit request.
+Install [the complete skill directory](../skills/search-toolkit/) in the client's skill location. Keep `references/provider-routing.md` beside `SKILL.md` in its original subdirectory.
 
-When MCP tools are not injected, the skill falls back to the `search-toolkit` CLI agent commands (`search`, `images`, `fetch`, `tools`, `call`, `status`), so link it with `npm link` or invoke `node dist/src/cli.js` by absolute path. Operator commands (`quota`, `reset`, `config`, `cache-clear`, `migrate-config`, `probe`) are reserved for operators rather than routine agent workflows. See [docs/operator-guide.md](operator-guide.md) for billing endpoints, key rotation tuning, and HTTP token policies.
+If MCP is unavailable, use `search-toolkit` or `node /absolute/path/to/dist/src/cli.js` with the same private configuration. Inspect a provider schema with `tools --describe monid_youtube_search`. In lean MCP, inspect it with `provider_tools({"name":"monid_youtube_search"})`, then call `provider_call` with `name` and `arguments`. Curated includes the two Monid social searches directly when enabled and permitted. A live call uses quota. A listing alone does not establish that the upstream credential is valid.

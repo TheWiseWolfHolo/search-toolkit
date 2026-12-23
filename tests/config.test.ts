@@ -461,7 +461,7 @@ test("billingAccounts validates provider support, account names, and secret refs
           },
         },
       }),
-      /exa\.billingAccounts\.bad name! must be an env: or file: reference/,
+      /exa\.billingAccounts\.bad name! must be an env:, file:, or hushkey: reference/,
     );
 
     // Non-string reference rejected.
@@ -479,7 +479,7 @@ test("billingAccounts validates provider support, account names, and secret refs
           },
         },
       }),
-      /parallel\.billingAccounts\.main must be an env: or file: reference/,
+      /parallel\.billingAccounts\.main must be an env:, file:, or hushkey: reference/,
     );
 
     // Plaintext credential rejected (must be env: or file:).
@@ -497,7 +497,7 @@ test("billingAccounts validates provider support, account names, and secret refs
           },
         },
       }),
-      /parallel\.billingAccounts\.main must be an env: or file: reference/,
+      /parallel\.billingAccounts\.main must be an env:, file:, or hushkey: reference/,
     );
   } finally {
     if (prevEnv === undefined) delete process.env[envName];

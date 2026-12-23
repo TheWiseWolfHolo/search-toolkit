@@ -139,8 +139,9 @@ test("inferToolIntent distinguishes fetch, search, and other upstream tool names
   assert.equal(inferToolIntent("firecrawl_map"), "other");
 });
 
-test("structuredKeyFault maps Firecrawl structured error codes including index_daily_limit without blaming 403", () => {
-  assert.equal(structuredKeyFault({ error: { code: "index_daily_limit" } }), 402);
+test("structuredKeyFault isolates Firecrawl shared index limits from key authentication and balance", () => {
+  assert.equal(structuredKeyFault({ error: { code: "index_daily_limit" } }), undefined);
+  assert.equal(structuredKeyFault({ error: { code: "index_daily_limit", status: 402 } }), undefined);
   assert.equal(structuredKeyFault({ error: { code: "insufficient_credits" } }), 402);
   assert.equal(structuredKeyFault({ error: { status: 402 } }), 402);
   assert.equal(structuredKeyFault({ error: { code: "unauthorized" } }), 401);

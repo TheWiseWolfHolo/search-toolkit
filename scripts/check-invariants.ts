@@ -1,5 +1,6 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { CONSUMED_OPTIONS, type KeylessPolicy } from "../src/config.js";
@@ -136,7 +137,8 @@ function checkSources(): void {
   );
   let optionReads = 0;
   let networkCalls = 0;
-  for (const file of [...files.map((name) => `${providerDir}/${name}`), "src/quota.ts", "src/rest/base.ts"]) {
+  for (const file of [...files.map((name) => `${providerDir}/${name}`), "src/quota.ts", "src/rest/base.ts",
+    "src/monid-run.ts"]) {
     const code = codeOnly(read(file));
     if (file.startsWith(providerDir)) {
       const adapter = file.slice(providerDir.length + 1, -3).replaceAll("-", "_");
@@ -206,22 +208,86 @@ function checkAutoRouting(): void {
 
 type RestAdapterName = (typeof REST_ADAPTER_NAMES)[number];
 const resultLimits: Partial<Record<RestAdapterName, Record<string, number>>> = {
+  keenable: { keenable_search: 50, keenable_time_machine_search: 50 },
+  exa: { exa_search: 100 },
+  tavily: { tavily_search: 20 },
+  firecrawl: {
+    firecrawl_search: 100,
+    firecrawl_developer_search: 100,
+    firecrawl_research_search_papers: 500,
+    firecrawl_gov_search: 100,
+  },
+  linkup: { linkup_search: 20 },
+  perplexity: { perplexity_search: 50 },
   doubao: { doubao_search: 50 },
-  octen: { octen_search: 100, octen_news_search: 100 },
+  octen: { octen_search: 100, octen_news_search: 100, octen_broad_search: 100, octen_image_search: 30 },
   deepseek: { deepseek_search: 50 },
-  brave: { brave_web_search: 20, brave_news_search: 20, brave_image_search: 200 },
-  serper: { serper_search: 20, serper_news: 20, serper_images: 20, serper_scholar: 20 },
+  brave: { brave_web_search: 20, brave_news_search: 50, brave_image_search: 200, brave_video_search: 50 },
+  serper: {
+    serper_search: 20, serper_news: 20, serper_images: 20, serper_scholar: 20,
+    serper_videos: 20, serper_places: 20, serper_patents: 20,
+  },
   parallel: { parallel_search: 20, parallel_image_search: 20 },
-  you: { you_search: 20 },
+  you: { you_search: 100 },
   querit: { querit_search: 20 },
   tinyfish: { tinyfish_search: 20 },
+  monid: { monid_tinyfish_search: 20, monid_keenable_search: 20, monid_x_search: 10, monid_youtube_search: 10 },
   jina: { jina_search: 20 },
   tavily_keyless: { tavily_keyless_search: 20 },
   vercel_gateway: { vercel_deepseek_search: 50, vercel_parallel_fast: 20 },
 };
 const adaptersWithoutResultLimits = new Set<RestAdapterName>(["direct_markdown", "grok"]);
-// Lens is a URL-based reverse lookup; its output cap is covered in quality.test.ts.
-const excludedResultLimitTools = new Set(["serper_lens"]);
+// URL-based lookups, sitemaps, and crawl jobs do not return query-search items.
+const excludedResultLimitTools = new Set([
+  "serper_lens",
+  "firecrawl_map",
+  "firecrawl_crawl",
+  "tavily_map",
+  "tavily_crawl",
+]);
+
+// Exercise the real adapter and journal against the two wire contracts used by a zero-price search.
+function monidSearchFixture(name: string, rows: Array<{ title: string; url: string }>): typeof fetch {
+  const tiny = name === "monid_tinyfish_search";
+  const youtube = name === "monid_youtube_search";
+  const x = name === "monid_x_search";
+  const provider = tiny ? "tinyfish" : youtube || x ? "sft" : "keenable";
+  const endpoint = tiny ? "/free/search" : youtube ? "/free/youtube/search" : x ? "/free/x/search" : "/promo/v1/search";
+  const price = { type: "PER_CALL", amount: { currency: "USD", value: 0 } };
+  const section = tiny ? "queryParams" : "body";
+  const properties = tiny ? { query: {} } : youtube || x ? { query: {}, limit: {} }
+    : { query: {}, mode: {}, max_results: {}, snippet_max_length: {} };
+  const field = youtube ? "videos" : x ? "posts" : "results";
+  const hits = rows.map((row, i) => ({
+    ...row, url: youtube ? `https://www.youtube.com/watch?v=${i}` : x ? `https://x.com/example/status/${i}` : row.url,
+  }));
+  let inspected = false;
+  let submitted = false;
+  return async (url, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    check(body.provider === provider && body.endpoint === endpoint && init?.method === "POST", `${name}: unexpected Monid route`);
+    if (String(url) === "https://api.monid.ai/v1/inspect") {
+      inspected = true;
+      return Response.json({
+        provider, endpoint, price, method: tiny ? "GET" : "POST",
+        tags: [provider === "keenable" ? "promotion" : "free"],
+        input: { [section]: { type: "object", properties, required: ["query"] } },
+      });
+    }
+    check(inspected && !submitted && String(url) === "https://api.monid.ai/v1/run", `${name}: unexpected Monid dispatch`);
+    submitted = true;
+    check(body.maxCost === 0 && typeof body.tag === "string" && !!new Headers(init?.headers).get("Idempotency-Key"),
+      `${name}: missing budget, tag or idempotency key`);
+    const fields = (body.input as Record<string, Record<string, unknown>>)[section]!;
+    check(fields.query === "invariant fixture" && (tiny ? !("limit" in fields) : (fields.limit ?? fields.max_results) === rows.length - 1),
+      `${name}: incorrect provider limit or input`);
+    return Response.json({
+      provider, endpoint, price, tag: body.tag, tenantId: "main", runId: "01JGXYZABCDEFGHJKMNPQRSTVW",
+      status: "COMPLETED", providerResponse: { httpStatus: 200 }, output: { [field]: hits },
+      billing: { reportedCost: { currency: "USD", unit: "MICRO_DOLLAR", value: 0 } },
+    });
+  };
+}
 
 async function checkResultLimits(): Promise<void> {
   let limitFields = 0;
@@ -242,30 +308,58 @@ async function checkResultLimits(): Promise<void> {
         const fields = ["limit", "maxResults"].filter((field) => properties?.[field] !== undefined);
         check(fields.length > 0, `${name}: missing limit or maxResults schema property`);
         const rows = Array.from({ length: expected + 1 }, (_, index) => ({
-          url: `https://example.com/${index}`, Url: `https://example.com/${index}`, title: `Result ${index}`,
+          url: `https://example.com/${index}`,
+          Url: `https://example.com/${index}`,
+          imageUrl: `https://images.example.com/${index}.jpg`,
+          image_url: `https://images.example.com/${index}.jpg`,
+          source_url: `https://example.com/${index}`,
+          title: `Result ${index}`,
+          name: `Result ${index}`,
+          type: "text",
+          content: `Snippet ${index}`,
+          passages: [{ text: `Passage ${index}` }],
+          paperId: `paper-${index}`,
+          primaryId: `arxiv:2601.${String(index).padStart(5, "0")}`,
+          abstract: `Abstract ${index}`,
         }));
         const payloads: Partial<Record<RestAdapterName, unknown>> = {
+          firecrawl: name === "firecrawl_search" || name === "firecrawl_gov_search"
+            ? { success: true, data: { web: rows } }
+            : { success: true, results: rows },
           doubao: { Result: { WebResults: rows } },
-          octen: { code: 0, data: { results: rows } },
+          octen: name === "octen_broad_search"
+            ? { code: 0, data: { search_results: [{ query: "invariant fixture", results: rows }] } }
+            : name === "octen_image_search"
+              ? { code: 0, data: { results: rows.map((r, i) => ({ url: `https://img.example.com/${i}.jpg`, source_page: r.url, title: r.title })) } }
+              : { code: 0, data: { results: rows } },
           you: { results: { web: rows } },
           querit: { results: { result: rows } },
-          serper: { organic: rows, news: rows, images: rows },
+          serper: { organic: rows, news: rows, images: rows, videos: rows, places: rows },
           vercel_gateway: { content: [{ type: "tool-result", output: { results: rows } }] },
         };
         const payload = payloads[adapterName] ?? { results: rows };
+        const extraArgs: Record<string, unknown> = name === "keenable_time_machine_search"
+          ? { asOf: "2026-10-01T00:00:00Z" }
+          : name === "perplexity_search"
+            ? { searchType: "people" }
+            : {};
         for (const field of fields) {
           const maximum = (properties?.[field] as { maximum?: number })?.maximum;
           check(maximum === expected, `${name}.${field}: schema maximum ${maximum}, expected ${expected}`);
-          globalThis.fetch = async () => Response.json(payload);
+          const database = adapterName === "monid" ? new DatabaseSync(":memory:") : undefined;
+          globalThis.fetch = database ? monidSearchFixture(name, rows) : async () => Response.json(payload);
           try {
             const output = await adapter.call(name, {
               query: "invariant fixture",
+              ...extraArgs,
               [field]: expected,
-            }, "offline-invariant-key", config) as { items?: unknown[] };
+            }, "offline-invariant-key", config, database ? { database } : undefined) as { items?: unknown[] };
             check(output.items?.length === expected,
               `${name}.${field}: runtime returned ${output.items?.length} items at contract maximum ${expected}`);
           } catch (error) {
             failures.push(`${name}.${field}: runtime rejected the contract maximum ${expected}: ${String(error)}`);
+          } finally {
+            database?.close();
           }
           limitFields += 1;
         }
@@ -289,16 +383,26 @@ const routeLabels: Record<string, RegExp> = {
   brave_llm_context: /^Brave LLM Context$/,
   brave_web_search: /^Brave$/,
   deepseek_search: /^DeepSeek$/,
+  exa_search: /^Exa (Lite|Auto)( news)?$/,
   exa_web_search_exa: /^Exa (Lite|Auto)$/,
   exa_web_search_advanced_exa: /^Exa (Lite|Auto)( news)?$/,
+  firecrawl_search: /^Firecrawl$/,
+  firecrawl_developer_search: /^Firecrawl Developer$/,
+  firecrawl_research_search_papers: /^Firecrawl Papers$/,
+  keenable_search: /^Keenable$/,
+  linkup_search: /^Linkup$/,
   octen_search: /^Octen$/,
   octen_news_search: /^Octen News$/,
+  perplexity_search: /^Perplexity$/,
+  tinyfish_search: /^TinyFish$/,
+  monid_tinyfish_search: /^Monid TinyFish$/,
   parallel_search: /^Parallel( Fast| Basic)?$/,
   parallel_mcp_web_search: /^Parallel MCP$/,
   querit_search: /^Querit$/,
   serper_search: /^Serper$/,
   serper_news: /^Serper News$/,
   serper_scholar: /^Serper Scholar$/,
+  tavily_search: /^Tavily( Basic| news)?$/,
   tavily_tavily_search: /^Tavily( Basic| news)?$/,
   tavily_keyless_search: /^Tavily Keyless$/,
   vercel_deepseek_search: /^Vercel DeepSeek$/,

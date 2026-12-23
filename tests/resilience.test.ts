@@ -61,11 +61,11 @@ test("a status number inside an upstream tool's JSON-RPC error is not read as a 
   assert.equal(isTimeout(Object.assign(new Error("Request timed out"), { code: -32_001 })), true);
 });
 
-test("page failures fail over unless the page is gone", () => {
+test("page refusals and missing pages stop automatic failover", () => {
   assert.equal(statusFromError(new TargetPageError("blocked", 403)), undefined);
-  assert.equal(shouldFailoverProvider(new TargetPageError("blocked", 403)), true);
+  assert.equal(shouldFailoverProvider(new TargetPageError("blocked", 403)), false);
   assert.equal(shouldFailoverProvider(new TargetPageError("missing", 404)), false);
-  assert.equal(isPageFailure(new ToolResultError("Failed to scrape URL. Status code: 403 Forbidden", [])), true);
+  assert.equal(isPageFailure(new ToolResultError("Failed to scrape URL. Status code: 403 Forbidden", [])), false);
   assert.equal(isPageFailure(new ToolResultError("Failed to scrape URL. Status code: 404 Not Found", [])), false);
   assert.equal(isPageFailure(new ToolResultError("Invalid URL format", [])), false);
   assert.equal(isPageFailure(new Error("Status code: 403")), false);
@@ -219,15 +219,15 @@ test("search_auto reaches a third provider when the first two are unavailable", 
     providers: { parallel: rest("parallel"), you: rest("you"), brave: rest("brave") },
   }));
   const original = globalThis.fetch;
-  globalThis.fetch = async (input) => new URL(String(input)).hostname === "api.search.brave.com"
-    ? new Response(JSON.stringify({ web: { results: [{ url: "https://ok.example/", title: "OK", description: "d" }] } }), { status: 200 })
+  globalThis.fetch = async (input) => new URL(String(input)).hostname === "ydc-index.io"
+    ? Response.json({ results: { web: [{ url: "https://ok.example/", title: "OK", description: "d" }] } })
     : new Response("unavailable", { status: 503 });
   const toolkit = new SearchToolkit(configPath);
   try {
     await toolkit.initialize();
     const output = await toolkit.callTool("search_auto", { query: "q" }) as { content: Array<{ text: string }> };
     const visible = JSON.parse(output.content[0]?.text ?? "{}") as { searchToolkitAuto: Json };
-    assert.deepEqual(visible.searchToolkitAuto.attempts, ["parallel_search:503", "you_search:503", "brave_web_search:success"]);
+    assert.deepEqual(visible.searchToolkitAuto.attempts, ["parallel_search:503", "brave_web_search:503", "you_search:success"]);
   } finally {
     globalThis.fetch = original;
     await toolkit.close();

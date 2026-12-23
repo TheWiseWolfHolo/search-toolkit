@@ -8,6 +8,7 @@ import {
   isAbortError,
   isConnectionFailure,
   isPolicyBlock,
+  isSharedRateLimit,
   keyFaultStatusFromToolText,
   statusFromError,
   TargetPageError,
@@ -18,38 +19,19 @@ import {
 import { callWithRotation, failureFlags } from "./keys.js";
 import { dedupeItems } from "./merge.js";
 import { cleanError, routeBlock } from "./provenance.js";
+import { DEFAULT_FIRECRAWL_TOOLS, providerDefinitionFor } from "./providers/definitions.js";
 import { renderPayload } from "./render.js";
 import { extractUpstreamSearchItems } from "./rest/normalize.js";
 import { keyFingerprint, maskKey, type RotationStore } from "./rotation.js";
 import type { CallOptions, KeySelection, ProviderConfig, ToolBinding } from "./types.js";
 import { PACKAGE_VERSION } from "./version.js";
 
-export const DEFAULT_FIRECRAWL_TOOLS = [
-  "firecrawl_scrape",
-  "firecrawl_parse",
-  "firecrawl_map",
-  "firecrawl_search",
-  "firecrawl_crawl",
-  "firecrawl_check_crawl_status",
-  "firecrawl_developer_search",
-  "firecrawl_research_search_papers",
-  "firecrawl_gov_search",
-  "firecrawl_credit_usage",
-] as const;
+export { DEFAULT_FIRECRAWL_TOOLS } from "./providers/definitions.js";
 
 const ANYSEARCH_SCRUBBED_402 = "anysearch HTTP 402: quota or credit exhausted (response body omitted for security)";
-
-/**
- * Upstream tools hidden unless toolPolicy.allow names them. AnySearch's `score`
- * only files feedback, yet its description tells the model to call it after
- * every search.
- */
-const DEFAULT_DENIED_TOOLS: Record<string, readonly string[]> = {
-  anysearch: ["score"],
-};
-
-/** AnySearch asks clients to identify themselves; the version follows the package unless the config pins another client. */
-const ANYSEARCH_CLIENT_HEADER = "X-Anysearch-Client";
+const SHARED_LIMIT_CODES = new Set([
+  "index_daily_limit", "spend_cap_exceeded", "quota_for_entity_exceeded", "free_allowance_exhausted", "budget_exceeded",
+]);
 
 const DISCOVERY_TIMEOUT_MS = 25_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
@@ -114,7 +96,12 @@ export class UpstreamMcpProvider {
     // outputSchema is dropped: results are rewritten into this server's own shape, which would not match it.
     return filterUpstreamTools(this.name, this.config, discovered).map(({ outputSchema: _upstreamShape, ...tool }) => {
       const annotations = safeToolAnnotations(tool);
-      const idempotent = annotations?.readOnlyHint === true || annotations?.idempotentHint === true;
+      // Never let a positive hint override an explicit write, job or no-replay flag.
+      const nonReplayable = tool.annotations?.readOnlyHint === false || tool.annotations?.destructiveHint === true
+        || annotations?.readOnlyHint === false || annotations?.destructiveHint === true
+        || annotations?.idempotentHint === false || isLongRunningTool(tool.name);
+      const replay = nonReplayable ? "never"
+        : annotations?.readOnlyHint === true || annotations?.idempotentHint === true ? "read" : "rejection-only";
       return {
         provider: this.name,
         upstreamName: tool.name,
@@ -123,9 +110,9 @@ export class UpstreamMcpProvider {
           name: `${this.name}_${sanitizeName(tool.name)}`,
           title: tool.title ? `${this.name}: ${tool.title}` : `${this.name}: ${tool.name}`,
           description: tool.description ?? "",
-          annotations,
+          annotations: nonReplayable ? { ...annotations, idempotentHint: false } : annotations,
         },
-        call: async (arguments_: Record<string, unknown>, options?: CallOptions) => this.call(tool.name, arguments_, idempotent, options),
+        call: async (arguments_: Record<string, unknown>, options?: CallOptions) => this.call(tool.name, arguments_, replay, options),
       };
     });
   }
@@ -159,7 +146,8 @@ export class UpstreamMcpProvider {
     }
     if (!keys.length) throw new Error(`${this.name} has no API key for MCP discovery`);
     const usable = this.rotation.usableSlots(this.name, keys);
-    const order = usable.length ? usable : keys.map((_, slot) => slot);
+    const order = usable.length ? usable : this.rotation.slotSummary(this.name, keys).sunk;
+    if (!order.length) throw new Error(`${this.name}: all keys are cooling down, discovery deferred`);
     let lastError: unknown;
     for (const slot of order.slice(0, DISCOVERY_MAX_KEYS)) {
       const key = keys[slot] as string;
@@ -176,7 +164,7 @@ export class UpstreamMcpProvider {
       } catch (error) {
         lastError = error;
         await this.dropClient(selection, pending);
-        if (isPolicyBlock(error)) throw error;
+        if (isPolicyBlock(error) || isSharedRateLimit(error)) throw error;
         const status = statusFromError(error);
         if (status === 401 || status === 402 || status === 403 || status === 429 || status === 432 || status === 433 || status === 434) {
           this.safeRecord(selection, {
@@ -193,10 +181,10 @@ export class UpstreamMcpProvider {
     throw lastError;
   }
 
-  private call(upstreamName: string, arguments_: Record<string, unknown>, idempotent: boolean, options: CallOptions = {}): Promise<unknown> {
+  private call(upstreamName: string, arguments_: Record<string, unknown>, replay: "never" | "read" | "rejection-only", options: CallOptions = {}): Promise<unknown> {
     if (options.signal?.aborted) return Promise.reject(abortError(options.signal.reason));
     if (this.config.keys.length === 0 && this.config.integration.kind === "remote_mcp" && this.config.integration.auth.kind === "none") {
-      return this.callWith({ provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" }, upstreamName, arguments_, false, idempotent, options.signal);
+      return this.callWith({ provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" }, upstreamName, arguments_, false, replay === "read", options.signal);
     }
     return callWithRotation(
       this.rotation,
@@ -204,11 +192,12 @@ export class UpstreamMcpProvider {
       this.config,
       {
         tools: [upstreamName, `${this.name}_${sanitizeName(upstreamName)}`],
-        idempotent,
+        idempotent: replay === "read",
+        rejectionOnly: replay === "rejection-only",
         ...(options.slot !== undefined ? { pin: options.slot } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       },
-      (selection) => this.callWith(selection, upstreamName, arguments_, true, idempotent, options.signal),
+      (selection) => this.callWith(selection, upstreamName, arguments_, true, replay === "read", options.signal),
     );
   }
 
@@ -237,12 +226,25 @@ export class UpstreamMcpProvider {
       const latencyMs = Math.round(performance.now() - started);
       if (result.isError) {
         const text = textOfContent(result.content);
+        // Some servers put the scope only in structuredContent. A generic 402
+        // would incorrectly mark a team-wide daily limit as a bad search key.
+        const detail = (result.structuredContent as { error?: { code?: unknown; status?: unknown } } | undefined)?.error;
+        const code = typeof detail?.code === "string" ? detail.code.toLowerCase() : "";
+        if (SHARED_LIMIT_CODES.has(code)) {
+          throw new ToolResultError(`${this.name} upstream limit: ${code}`, [], typeof detail?.status === "number" ? detail.status : 402);
+        }
+        if (detail?.status === 432 || detail?.status === 433 || detail?.status === 434) {
+          throw new ToolResultError(`${this.name} upstream limit: ${text.slice(0, 500)}`, [], detail.status);
+        }
         const keyFault = structuredKeyFault(result.structuredContent) ?? keyFaultStatusFromToolText(text, intent);
         if (keyFault) {
-          if (this.name === "anysearch" && keyFault === 402) {
+          if (providerDefinitionFor(this.name, this.config)?.security?.scrub402Body && keyFault === 402) {
             throw new ToolResultError(ANYSEARCH_SCRUBBED_402, [], 402);
           }
-          throw new ToolResultError(`${this.name} upstream tool error: ${text.slice(0, 500)}`, result.content as unknown[], keyFault);
+          const rejected = !result.structuredContent && !/\b(?:run|job|task|receipt|billed|charged|accepted|submitted|executed)\b/i.test(text)
+            && ((keyFault === 401 && /invalid[ _-]+api[ _-]*key|api[ _-]*key[ _-]+(?:is )?(?:invalid|revoked|expired)/i.test(text))
+              || (keyFault === 429 && /rate[ _-]*limit|too many requests/i.test(text) && /retry|try again/i.test(text)));
+          throw new ToolResultError(`${this.name} upstream tool error: ${text.slice(0, 500)}`, result.content as unknown[], keyFault, rejected);
         }
         // The key and transport worked; the tool rejected this particular request or target page.
         if (trackRotation) this.safeRecord(selection, { ok: true, latencyMs, toolError: true, error: `tool error: ${cleanError(text)}` });
@@ -255,8 +257,8 @@ export class UpstreamMcpProvider {
       const latencyMs = Math.round(performance.now() - started);
       let error = isPolicyBlock(rawError) ? rawError : normalizeFetchRpcError(rawError, intent);
       const httpStatus = statusFromError(error);
-      if (this.name === "anysearch" && httpStatus === 402) {
-        error = new HttpError(ANYSEARCH_SCRUBBED_402, 402);
+      if (providerDefinitionFor(this.name, this.config)?.security?.scrub402Body && httpStatus === 402) {
+        error = new HttpError(isPolicyBlock(error) ? `${this.name} HTTP 402: account budget limit` : ANYSEARCH_SCRUBBED_402, 402);
       }
       if (trackRotation) {
         this.safeRecord(selection, {
@@ -419,8 +421,9 @@ export class UpstreamMcpProvider {
     if (integration.kind === "remote_mcp") {
       const url = new URL(integration.url);
       const headers = new Headers(integration.headers ?? {});
-      if (this.name === "anysearch" && /^(?:search-toolkit\/[\d.]+)?$/.test(headers.get(ANYSEARCH_CLIENT_HEADER) ?? "")) {
-        headers.set(ANYSEARCH_CLIENT_HEADER, `search-toolkit/${PACKAGE_VERSION}`);
+      const clientHeader = providerDefinitionFor(this.name, this.config)?.mcpPolicy?.clientHeader;
+      if (clientHeader && new RegExp(`^(?:${clientHeader.prefix}[\\d.]+)?$`).test(headers.get(clientHeader.name) ?? "")) {
+        headers.set(clientHeader.name, `${clientHeader.prefix}${PACKAGE_VERSION}`);
       }
       if (integration.auth.kind === "query") url.searchParams.set(integration.auth.name, selection.key);
       if (integration.auth.kind === "header") headers.set(integration.auth.name, selection.key);
@@ -513,7 +516,8 @@ export function structuredKeyFault(structured: unknown): number | undefined {
   const error = (structured as { error?: { code?: unknown; status?: unknown } } | undefined)?.error;
   if (!error || typeof error !== "object") return undefined;
   const code = typeof error.code === "string" ? error.code.toLowerCase() : "";
-  if (code === "insufficient_credits" || code === "index_daily_limit" || error.status === 402) return 402;
+  if (SHARED_LIMIT_CODES.has(code)) return undefined;
+  if (code === "insufficient_credits" || error.status === 402) return 402;
   if (code === "unauthorized" || error.status === 401) return 401;
   if (code === "rate_limited" || error.status === 429) return 429;
   return undefined;
@@ -560,11 +564,12 @@ export function sanitizeName(name: string): string {
 }
 
 export function filterUpstreamTools(provider: string, config: ProviderConfig, tools: Tool[]): Tool[] {
-  const defaultAllow = provider === "firecrawl" ? [...DEFAULT_FIRECRAWL_TOOLS] : undefined;
+  const mcpPolicy = providerDefinitionFor(provider, config)?.mcpPolicy;
+  const defaultAllow = mcpPolicy?.defaultAllowTools ? [...mcpPolicy.defaultAllowTools] : undefined;
   const allow = config.toolPolicy?.allow ?? defaultAllow;
   const deny = new Set(config.toolPolicy?.deny ?? []);
   const explicitlyAllowed = new Set(config.toolPolicy?.allow ?? []);
-  for (const name of DEFAULT_DENIED_TOOLS[provider] ?? []) if (!explicitlyAllowed.has(name)) deny.add(name);
+  for (const name of mcpPolicy?.defaultDenyTools ?? []) if (!explicitlyAllowed.has(name)) deny.add(name);
   return tools.filter((tool) => {
     const allowed = !allow || allow.includes("*") || allow.includes(tool.name);
     return allowed && !deny.has(tool.name);

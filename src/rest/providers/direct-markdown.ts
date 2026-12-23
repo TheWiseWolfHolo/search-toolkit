@@ -6,7 +6,7 @@ import type { Readable } from "node:stream";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { abortError, InvalidRequestError, TargetPageError } from "../../errors.js";
-import { isUsableFetchText } from "../../fetching.js";
+import { fetchFailureStatus, isUsableFetchText } from "../../fetching.js";
 import type { ProviderConfig } from "../../types.js";
 import { PACKAGE_VERSION } from "../../version.js";
 import {
@@ -42,7 +42,7 @@ export interface PublicUrlOptions {
 export interface DirectHttpResponse {
   status: number;
   headers: Headers;
-  bodyText: () => Promise<string>;
+  bodyText: (onTruncated?: () => void) => Promise<string>;
   discard: () => Promise<void>;
 }
 
@@ -282,6 +282,7 @@ function readStreamLimited(
   encoding: string,
   maxBytes: number,
   signal: AbortSignal,
+  onTruncated?: () => void,
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const normalized = encoding.toLowerCase().trim();
@@ -325,7 +326,10 @@ function readStreamLimited(
       if (settled) return;
       settled = true;
       cleanup();
-      if (shouldDestroy) destroyStreams();
+      if (shouldDestroy) {
+        destroyStreams();
+        onTruncated?.();
+      }
       resolve(value);
     };
 
@@ -343,7 +347,7 @@ function readStreamLimited(
       if (settled) return;
       rawBytes += chunk.byteLength;
       if (rawBytes > MAX_RAW_BODY_BYTES) {
-        finish(text + decoder.decode(), true);
+        finish(text, true);
       }
     };
     const onOutputData = (chunk: Buffer) => {
@@ -352,7 +356,8 @@ function readStreamLimited(
       if (decodedBytes > maxBytes) {
         const overflow = decodedBytes - maxBytes;
         const kept = chunk.subarray(0, Math.max(0, chunk.byteLength - overflow));
-        text += decoder.decode(kept, { stream: false });
+        // A cut in the middle of a multibyte character is not part of the page.
+        text += decoder.decode(kept, { stream: true });
         finish(text, true);
         return;
       }
@@ -453,7 +458,7 @@ export function pinnedHttpGet(
       resolve({
         status: res.statusCode ?? 0,
         headers: respHeaders,
-        bodyText: () => readStreamLimited(res, respHeaders.get("content-encoding") ?? "", MAX_BODY_BYTES, signal),
+        bodyText: (onTruncated) => readStreamLimited(res, respHeaders.get("content-encoding") ?? "", MAX_BODY_BYTES, signal, onTruncated),
         discard: async () => {
           res.on("error", noop);
           res.destroy();
@@ -481,7 +486,7 @@ export function createFetchTransport(fetchFn: typeof fetch = globalThis.fetch): 
     return {
       status: response.status,
       headers: response.headers,
-      bodyText: () => readLimitedText(response, MAX_BODY_BYTES, { throwOnLimit: false }),
+      bodyText: (onTruncated) => readLimitedText(response, MAX_BODY_BYTES, { throwOnLimit: false, onTruncated }),
       discard: async () => {
         await response.body?.cancel().catch(() => undefined);
       },
@@ -570,6 +575,19 @@ export class DirectMarkdownAdapter implements RestAdapter {
         if (error instanceof TargetPageError || error instanceof InvalidRequestError) throw error;
         throw new TargetPageError(`direct_markdown_fetch network failure: ${error instanceof Error ? error.message : String(error)}`);
       }
+      if (response.status < 200 || response.status >= 400) {
+        await response.discard();
+        throw new TargetPageError(`direct_markdown_fetch got HTTP ${response.status}`, response.status);
+      }
+      const directives = parseContentSignal(response.headers.get("content-signal"));
+      if (response.headers.get("cf-mitigated") === "challenge") {
+        await response.discard();
+        throw new TargetPageError("The site requires browser verification", 403);
+      }
+      if (directives["ai-input"] === "no" || directives.search === "no") {
+        await response.discard();
+        throw new TargetPageError("Origin Content-Signal forbids this use", 403);
+      }
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get("location");
         await response.discard();
@@ -596,19 +614,15 @@ export class DirectMarkdownAdapter implements RestAdapter {
     }
 
     if (!response) throw new TargetPageError("direct_markdown_fetch received no response");
-    if (response.status < 200 || response.status >= 300) {
-      await response.discard();
-      // Omit pageStatus so a site rejecting lightweight direct GETs still falls over to full fetchers.
-      throw new TargetPageError(`direct_markdown_fetch got HTTP ${response.status}`);
-    }
     const contentType = (response.headers.get("content-type") ?? "").trim();
     if (!MARKDOWN_CONTENT_TYPE.test(contentType)) {
       await response.discard();
       throw new TargetPageError(`direct_markdown_fetch skipped non-markdown content-type: ${contentType || "unknown"}`);
     }
     let body: string;
+    let truncated = response.status === 206;
     try {
-      body = (await response.bodyText()).trim();
+      body = (await response.bodyText(() => { truncated = true; })).trim();
     } catch (error) {
       throw new TargetPageError(`direct_markdown_fetch body read failed: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -616,7 +630,7 @@ export class DirectMarkdownAdapter implements RestAdapter {
       throw new TargetPageError("direct_markdown_fetch returned binary content");
     }
     if (!isUsableFetchText(body)) {
-      throw new TargetPageError("direct_markdown_fetch returned thin or challenge markdown");
+      throw new TargetPageError("direct_markdown_fetch returned thin or challenge markdown", fetchFailureStatus(body));
     }
     // Cloudflare Markdown for Agents stopped emitting x-markdown-tokens on 2026-10-09
     // when it switched to in-process streaming conversion; keep opportunistic parsing for other hosts.
@@ -624,11 +638,6 @@ export class DirectMarkdownAdapter implements RestAdapter {
     const markdownTokens = tokensHeader && /^\d+$/.test(tokensHeader.trim()) ? Number(tokensHeader.trim()) : undefined;
     const contentSignal = response.headers.get("content-signal")?.trim();
     const signalDirectives = parseContentSignal(contentSignal);
-    const warnings: string[] = [];
-    const restricted = ["ai-input", "search"].filter((key) => signalDirectives[key] === "no");
-    if (restricted.length) {
-      warnings.push(`Origin Content-Signal header restricts ${restricted.join(" and ")} (${contentSignal})`);
-    }
     const finalUrl = current.url.toString();
     return {
       text: `URL: ${finalUrl}\n\n${body}`,
@@ -636,7 +645,7 @@ export class DirectMarkdownAdapter implements RestAdapter {
       ...(markdownTokens !== undefined ? { markdownTokens } : {}),
       ...(contentSignal ? { contentSignal } : {}),
       ...(Object.keys(signalDirectives).length ? { contentSignalDirectives: signalDirectives } : {}),
-      ...(warnings.length ? { warnings } : {}),
+      ...(truncated ? { truncated: true, warnings: ["Partial Markdown. The reader returned a prefix of the document."] } : {}),
     };
   }
 }
@@ -650,7 +659,7 @@ export function parseContentSignal(header: string | null | undefined): Record<st
     if (eq <= 0) continue;
     const key = part.slice(0, eq).trim().toLowerCase();
     const value = part.slice(eq + 1).trim().toLowerCase();
-    if (key && value) directives[key] = value;
+    if (key && value && directives[key] !== "no") directives[key] = value;
   }
   return directives;
 }

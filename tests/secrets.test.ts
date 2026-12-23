@@ -1,0 +1,454 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { prioritizeRenewable, recordIncludedCredits } from "../src/allowance.js";
+import { migrateConfig, normalizeConfig } from "../src/config.js";
+import { classifyFailure, ProviderFaultError } from "../src/errors.js";
+import { callWithRotation } from "../src/keys.js";
+import { clearKnownSecretsForTest, redact, registerKnownSecrets } from "../src/provenance.js";
+import { readQuota } from "../src/quota.js";
+import { RestProvider, type RestAdapter } from "../src/rest/base.js";
+import { RotationStore } from "../src/rotation.js";
+import {
+  isUnresolvedSecretRef, parseHushkeyRef, resolveBillingCredentials, resolveConfigHushkeySecrets,
+  resolveHushkeySecrets,
+} from "../src/secrets.js";
+import { poolStatus } from "../src/status.js";
+import { SearchToolkit } from "../src/toolkit.js";
+import type { ProviderConfig, ToolkitConfig } from "../src/types.js";
+
+test("parseHushkeyRef and isUnresolvedSecretRef handle universal hushkey references", () => {
+  assert.equal(parseHushkeyRef("hushkey:KEENABLE_API_KEY_1"), "KEENABLE_API_KEY_1");
+  assert.equal(parseHushkeyRef("  hushkey:EXA_KEY_MAIN  "), "EXA_KEY_MAIN");
+  assert.equal(parseHushkeyRef("hushkey:bad-dash"), undefined);
+  assert.equal(parseHushkeyRef("env:FOO"), undefined);
+  assert.equal(isUnresolvedSecretRef("hushkey:KEENABLE_API_KEY_1"), true);
+  assert.equal(isUnresolvedSecretRef("env:FOO"), true);
+  assert.equal(isUnresolvedSecretRef("file:/tmp/key"), true);
+  assert.equal(isUnresolvedSecretRef("keen_real_secret_value"), false);
+});
+
+test("registerKnownSecrets ignores hushkey: refs and redact recognizes keen_ prefix", () => {
+  clearKnownSecretsForTest();
+  registerKnownSecrets(["hushkey:KEENABLE_API_KEY_1", "keen_testkey1234567890"]);
+  assert.equal(redact("ref is hushkey:KEENABLE_API_KEY_1"), "ref is hushkey:KEENABLE_API_KEY_1");
+  assert.equal(redact("leaked keen_testkey1234567890 here"), "leaked <redacted> here");
+  assert.equal(redact("unregistered keen_abcdef1234567890 here"), "unregistered <redacted> here");
+  clearKnownSecretsForTest();
+});
+
+test("universal hushkey: refs validate on any provider and billingAccounts, and migrateConfig hoists legacy monid.options.hushkeyCli", () => {
+  const cliPath = process.platform === "win32" ? "C:\\Hushkey\\cli.js" : "/opt/hushkey/cli.js";
+  const raw = {
+    version: 2,
+    statePath: "state.db",
+    providers: {
+      brave: {
+        enabled: true,
+        auto: ["search"],
+        keys: [
+          { key: "hushkey:BRAVE_KEY_1", account: "org-a", label: "primary" },
+          { key: "hushkey:BRAVE_KEY_2", account: "org-b" },
+        ],
+        integration: { kind: "rest", adapter: "brave" },
+      },
+      parallel: {
+        enabled: true,
+        auto: ["search"],
+        keys: ["par-key-1"],
+        billingAccounts: { main: "hushkey:PARALLEL_ADMIN_TOKEN" },
+        integration: { kind: "rest", adapter: "parallel" },
+      },
+      monid: {
+        enabled: true,
+        auto: ["search"],
+        strategy: "drain",
+        keys: [{ key: "hushkey:MONID_API_KEY_1", label: "m1" }],
+        integration: { kind: "rest", adapter: "monid" },
+        options: { hushkeyCli: cliPath },
+      },
+    },
+  };
+
+  const { config, notes } = normalizeConfig(raw);
+  assert.deepEqual(notes, []);
+  assert.equal(config.providers.brave?.keyMeta?.[0]?.account, "org-a");
+  assert.equal(config.providers.parallel?.billingAccounts?.main, "hushkey:PARALLEL_ADMIN_TOKEN");
+
+  const { document, changes } = migrateConfig(raw);
+  assert.equal((document.secrets as { hushkeyCli?: string }).hushkeyCli, cliPath);
+  assert.equal((document.providers as Record<string, { options?: unknown }>).monid?.options, undefined);
+  assert.ok(changes.some((c) => c.includes("monid.options.hushkeyCli moved to top-level secrets.hushkeyCli")));
+});
+
+test("resolveConfigHushkeySecrets supports zero-spawn fast path, env mode, and single batched MCP bridge", async () => {
+  const envKeyA = "ST_TEST_HK_ALPHA";
+  const envKeyB = "ST_TEST_HK_BETA";
+  const prevA = process.env[envKeyA];
+  const prevB = process.env[envKeyB];
+  process.env[envKeyA] = "resolved-alpha-secret-value";
+  process.env[envKeyB] = "resolved-beta-secret-value";
+  try {
+    const config: ToolkitConfig = {
+      version: 2,
+      statePath: ":memory:",
+      secrets: { hushkeyMode: "env" },
+      providers: {
+        brave: {
+          enabled: true,
+          auto: ["search"],
+          keys: [`hushkey:${envKeyA}`, `hushkey:${envKeyB}`],
+          keyRefs: [`hushkey:${envKeyA}`, `hushkey:${envKeyB}`],
+          integration: { kind: "rest", adapter: "brave" },
+        },
+      },
+    };
+    await resolveConfigHushkeySecrets(config);
+    assert.deepEqual(config.providers.brave?.keys, ["resolved-alpha-secret-value", "resolved-beta-secret-value"]);
+    assert.deepEqual(config.providers.brave?.keyRefs, [`hushkey:${envKeyA}`, `hushkey:${envKeyB}`]);
+    assert.equal(redact("oops resolved-alpha-secret-value"), "oops <redacted>");
+  } finally {
+    if (prevA === undefined) delete process.env[envKeyA];
+    else process.env[envKeyA] = prevA;
+    if (prevB === undefined) delete process.env[envKeyB];
+    else process.env[envKeyB] = prevB;
+  }
+
+  // Batched mock HushKey MCP CLI resolves multiple secrets in a SINGLE spawn + bridge transfer!
+  const dir = mkdtempSync(join(tmpdir(), "st-hushkey-mock-"));
+  const mockCli = join(dir, "mock-hushkey-cli.mjs");
+  const counterFile = join(dir, "spawn-count.txt");
+  writeFileSync(mockCli, `
+import { spawnSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+
+const VAULT = {
+  MOCK_SECRET_ONE: "keen_mock_secret_one_value_1111",
+  MOCK_SECRET_TWO: "keen_mock_secret_two_value_2222",
+};
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0", id: msg.id,
+      result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "mock-hushkey", version: "1.0.0" } },
+    }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    const { name, arguments: args } = msg.params;
+    if (name === "list_secrets") {
+      const found = (args.names || []).filter((n) => Object.hasOwn(VAULT, n)).map((n) => ({ name: n }));
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ secrets: found }) }] },
+      }) + "\\n");
+    } else if (name === "run_with_secrets") {
+      appendFileSync(${JSON.stringify(counterFile)}, "1\\n");
+      const childEnv = { ...process.env };
+      for (const binding of args.secrets || []) {
+        const [envName, secName] = binding.split("=");
+        childEnv[envName] = VAULT[secName];
+      }
+      const [cmd, ...cmdArgs] = args.argv;
+      const res = spawnSync(cmd, cmdArgs, { input: args.stdin, env: childEnv, encoding: "utf8" });
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ exitCode: res.status ?? 1 }) }] },
+      }) + "\\n");
+    }
+  }
+}
+`, "utf8");
+
+  try {
+    const resolved = await resolveHushkeySecrets(["MOCK_SECRET_ONE", "MOCK_SECRET_TWO"], {
+      hushkeyCli: mockCli,
+      hushkeyMode: "mcp",
+      timeoutMs: 15_000,
+    });
+    assert.equal(resolved.get("MOCK_SECRET_ONE"), "keen_mock_secret_one_value_1111");
+    assert.equal(resolved.get("MOCK_SECRET_TWO"), "keen_mock_secret_two_value_2222");
+    assert.equal(redact("leak keen_mock_secret_one_value_1111"), "leak <redacted>");
+    const spawnLines = readFileSync(counterFile, "utf8").trim().split(/\r?\n/).filter(Boolean);
+    assert.equal(spawnLines.length, 1, "Multiple HushKey secrets must resolve in a SINGLE batched run_with_secrets call");
+
+    await assert.rejects(
+      resolveHushkeySecrets(["MOCK_SECRET_ONE", "NONEXISTENT_SECRET"], {
+        hushkeyCli: mockCli,
+        hushkeyMode: "mcp",
+        timeoutMs: 10_000,
+      }),
+      /missing from Hushkey: NONEXISTENT_SECRET/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("account-aware key pool skips exhausted sibling slots, propagates passive balance/allowance, and deduplicates readQuota", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-account-pool-"));
+  const rotation = new RotationStore(join(dir, "state.db"));
+  const originalFetch = globalThis.fetch;
+  try {
+    const config: ProviderConfig = {
+      enabled: true,
+      auto: ["search"],
+      keys: ["key-org1-a", "key-org1-b", "key-org2-a"],
+      keyMeta: [
+        { account: "org_1", label: "org1-a" },
+        { account: "org_1", label: "org1-b" },
+        { account: "org_2", label: "org2-a" },
+      ],
+      integration: { kind: "rest", adapter: "you" },
+    };
+
+    // 1. callWithRotation skips org_1 sibling slot 1 when slot 0 fails with account-scoped quota exhaustion!
+    const triedSlots: number[] = [];
+    const answer = await callWithRotation(rotation, "you", config, { tools: ["you_search"] }, async (sel) => {
+      triedSlots.push(sel.slot);
+      if (sel.account === "org_1") {
+        throw new ProviderFaultError("account out of credits", {
+          scope: "key", acceptance: "not_accepted", status: 402, keyFault: "exhausted", stopProviderFailover: false, accountScoped: true,
+        });
+      }
+      return { ok: true, slot: sel.slot, account: sel.account };
+    });
+    assert.deepEqual(triedSlots, [0, 2]);
+    assert.deepEqual(answer, { ok: true, slot: 2, account: "org_2" });
+
+    // 1b. Explicit single-key fault (without accountScoped, e.g. Exa API_KEY_BUDGET_EXCEEDED) DOES try sibling slot 1 in org_1!
+    const singleKeyTried: number[] = [];
+    const exaCfg: ProviderConfig = { ...config, integration: { kind: "rest", adapter: "exa" } };
+    const singleKeyAnswer = await callWithRotation(rotation, "exa", exaCfg, { tools: ["exa_search"] }, async (sel) => {
+      singleKeyTried.push(sel.slot);
+      if (sel.slot === 0) {
+        throw new ProviderFaultError("API_KEY_BUDGET_EXCEEDED", {
+          scope: "key", acceptance: "not_accepted", status: 402, keyFault: "exhausted", stopProviderFailover: false,
+        });
+      }
+      return { ok: true, slot: sel.slot };
+    });
+    assert.deepEqual(singleKeyTried, [0, 1]);
+    assert.deepEqual(singleKeyAnswer, { ok: true, slot: 1 });
+
+    // 1c. Workspace 402 (e.g. Exa TEAM_BUDGET_EXCEEDED) skips org_1 sibling slot 1 and rotates to org_2 slot 2!
+    const wsTried: number[] = [];
+    const wsCfg: ProviderConfig = { ...config, integration: { kind: "rest", adapter: "keenable" } };
+    const wsAnswer = await callWithRotation(rotation, "keenable", wsCfg, { tools: ["keenable_search"] }, async (sel) => {
+      wsTried.push(sel.slot);
+      if (sel.account === "org_1") {
+        throw new ProviderFaultError("TEAM_BUDGET_EXCEEDED", {
+          scope: "workspace", acceptance: "not_accepted", status: 402, stopProviderFailover: false,
+        });
+      }
+      return { ok: true, slot: sel.slot, account: sel.account };
+    });
+    assert.deepEqual(wsTried, [0, 2]);
+    assert.deepEqual(wsAnswer, { ok: true, slot: 2, account: "org_2" });
+
+    // 2. Passive recordBalance + recordAllowance on RestProvider propagates to sibling slots in same account!
+    const adapter: RestAdapter = {
+      tools: () => [{
+        name: "you_search",
+        inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+      }],
+      call: async (_tool, _args, _key, _cfg, ctx) => {
+        ctx?.recordBalance?.({ remaining: 380, unit: "USD", scope: "account" });
+        ctx?.recordAllowance?.({ remaining: 380, capacity: 400, unit: "USD", scope: "account" });
+        return { items: [{ title: "T", url: "https://example.com", text: "ok" }] };
+      },
+    };
+    const rest = new RestProvider("you", config, rotation, adapter);
+    await rest.bindings()[0]!.call({ query: "hello" }, { slot: 0 });
+    const ownerView = poolStatus(rotation, "you", config, true, true) as {
+      keys: Array<{ slot: number; account?: string; status: { quota_remaining?: number } }>;
+    };
+    assert.equal(ownerView.keys[0]?.account, "org_1");
+    assert.equal(ownerView.keys[0]?.status.quota_remaining, 380);
+    assert.equal(ownerView.keys[1]?.status.quota_remaining, 380);
+    assert.equal(ownerView.keys[2]?.status.quota_remaining, undefined);
+
+    // Non-owner view hides account & label!
+    const clientView = poolStatus(rotation, "you", config, true, false) as {
+      keys: Array<{ slot: number; account?: string; label?: string }>;
+    };
+    assert.equal(clientView.keys[0]?.account, undefined);
+    assert.equal(clientView.keys[0]?.label, undefined);
+
+    // 3. Account-scoped readQuota deduplicates HTTP calls across sibling slots sharing account!
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return Response.json({ data: { attributes: { balance: 2500 } } });
+    };
+    const quotaRows = await readQuota("you", config, rotation, { force: true });
+    assert.equal(fetchCalls, 2); // 1 for org_1 (covers slots 0 & 1), 1 for org_2 (slot 2)
+    assert.equal(quotaRows.length, 3);
+    assert.equal(quotaRows[1]?.cached, true);
+    assert.equal(quotaRows[1]?.remaining, 2500);
+  } finally {
+    globalThis.fetch = originalFetch;
+    rotation.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("unit-aware plan_allowance supports USD allowances below 5.00 near cycle renewal", () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-allowance-usd-"));
+  const rotation = new RotationStore(join(dir, "state.db"));
+  try {
+    const now = Date.now();
+    // $4.00 remaining out of $10.00 (40%), renewing in 2 days -> must qualify for USD floor ($0.05), NOT fail integer <5!
+    recordIncludedCredits(rotation, "keenable", "keen-key-1", 4.0, 10.0, now, now + 2 * 86_400_000, "USD");
+    const cfg: ToolkitConfig = {
+      version: 2,
+      statePath: join(dir, "state.db"),
+      providers: {
+        parallel: { enabled: true, auto: ["search"], keys: ["p1"], integration: { kind: "rest", adapter: "parallel" } },
+        keenable: { enabled: true, auto: ["search"], keys: ["keen-key-1"], integration: { kind: "rest", adapter: "brave" } },
+      },
+    };
+    const ctx = {
+      config: cfg,
+      rotation,
+      bindings: new Map(),
+      noteOutcome: () => undefined,
+      noteLatency: () => undefined,
+    };
+    const mkEntry = (provider: string, tool: string, peer: boolean) => ({
+      candidate: { name: tool, peer },
+      candidateRank: 1,
+      binding: {
+        provider,
+        upstreamName: tool,
+        exposed: { name: tool, inputSchema: { type: "object" as const } },
+        call: async () => ({}),
+      },
+    });
+    const ordered = prioritizeRenewable(
+      [mkEntry("parallel", "parallel_search", false), mkEntry("keenable", "keenable_search", true)],
+      ctx,
+      "search",
+    );
+    assert.equal(ordered[0]?.binding.provider, "keenable");
+    assert.equal(ordered[0]?.candidate.promotedByAllowance, true);
+  } finally {
+    rotation.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ProviderFaultError separates stopProviderFailover=false from MonidError strict stop", () => {
+  const failoverFault = classifyFailure(new ProviderFaultError("org rate limit", {
+    scope: "workspace", acceptance: "not_accepted", status: 429, stopProviderFailover: false,
+  }));
+  assert.equal(failoverFault.kind, "shared_rate_limit");
+  assert.equal(failoverFault.failoverProvider, true);
+  assert.equal(failoverFault.benchKey, false);
+
+  const keyBudgetFault = classifyFailure(new ProviderFaultError("API_KEY_BUDGET_EXCEEDED", {
+    scope: "key", acceptance: "not_accepted", status: 402, keyFault: "exhausted", stopProviderFailover: false,
+  }));
+  assert.equal(keyBudgetFault.kind, "quota_exhausted");
+  assert.equal(keyBudgetFault.benchKey, true);
+  assert.equal(keyBudgetFault.retryNextKey, true);
+  assert.equal(keyBudgetFault.failoverProvider, true);
+});
+
+test("SearchToolkit.initialize degrades one missing HushKey provider into warnings without crashing other providers", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-partial-hk-"));
+  const cfgPath = join(dir, "providers.json");
+  writeFileSync(cfgPath, JSON.stringify({
+    version: 2,
+    statePath: join(dir, "state.db"),
+    secrets: { hushkeyMode: "env" },
+    providers: {
+      exa: {
+        enabled: true,
+        auto: ["search"],
+        keys: ["hushkey:ST_MISSING_EXA_SECRET_999"],
+        integration: { kind: "rest", adapter: "exa" },
+      },
+      you: {
+        enabled: true,
+        auto: ["search"],
+        keys: ["you-inline-healthy-key"],
+        integration: { kind: "rest", adapter: "you" },
+      },
+    },
+  }));
+  const prevMissing = process.env.ST_MISSING_EXA_SECRET_999;
+  delete process.env.ST_MISSING_EXA_SECRET_999;
+  const toolkit = new SearchToolkit(cfgPath);
+  try {
+    await toolkit.initialize();
+    const tools = toolkit.listTools().map((t) => t.name);
+    assert.ok(tools.includes("you_search"), "Healthy provider must remain registered");
+    assert.equal(tools.includes("exa_search"), false, "Broken HushKey provider must not register");
+    const status = toolkit.status(true) as { warnings: string[] };
+    assert.ok(status.warnings.some((w) => w.includes("exa:") && w.includes("ST_MISSING_EXA_SECRET_999")));
+  } finally {
+    await toolkit.close();
+    if (prevMissing !== undefined) process.env.ST_MISSING_EXA_SECRET_999 = prevMissing;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveBillingCredentials honors SEARCH_TOOLKIT_HUSHKEY_MODE, plan_allowance preserves renews on partial update, and Monid $0 is not lowBalance", async () => {
+  const prevMode = process.env.SEARCH_TOOLKIT_HUSHKEY_MODE;
+  const prevSecret = process.env.ST_TEST_BILLING_TOKEN;
+  process.env.SEARCH_TOOLKIT_HUSHKEY_MODE = "env";
+  process.env.ST_TEST_BILLING_TOKEN = "billing-secret-value-123";
+  try {
+    const map = await resolveBillingCredentials([
+      { provider: "exa", account: "main", ref: "hushkey:ST_TEST_BILLING_TOKEN" },
+    ]);
+    assert.deepEqual(map.get("exa:main"), { ok: true, value: "billing-secret-value-123" });
+  } finally {
+    if (prevMode === undefined) delete process.env.SEARCH_TOOLKIT_HUSHKEY_MODE;
+    else process.env.SEARCH_TOOLKIT_HUSHKEY_MODE = prevMode;
+    if (prevSecret === undefined) delete process.env.ST_TEST_BILLING_TOKEN;
+    else process.env.ST_TEST_BILLING_TOKEN = prevSecret;
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "st-status-renews-"));
+  const rotation = new RotationStore(join(dir, "state.db"));
+  try {
+    // Passive allowance update without renewsAt must preserve existing renewal timestamp via COALESCE.
+    const now = Date.now();
+    const renewsAt = now + 5 * 86_400_000;
+    recordIncludedCredits(rotation, "keenable", "keen-k1", 390, 400, now, renewsAt, "USD");
+    recordIncludedCredits(rotation, "keenable", "keen-k1", 385, 400, now + 1000, undefined, "USD");
+    const row = rotation.database()
+      .prepare("SELECT renews, remaining FROM plan_allowance WHERE provider = ?")
+      .get("keenable") as { renews: number | null; remaining: number };
+    assert.equal(row.renews, renewsAt);
+    assert.equal(row.remaining, 385);
+
+    // Monid with $0 balance must NOT report lowBalance: true (exhaustOnZero === false).
+    const monidCfg: ProviderConfig = {
+      enabled: true,
+      auto: ["search"],
+      strategy: "drain",
+      keys: ["monid_zero_key_123"],
+      keyRefs: ["env:MONID_ZERO"],
+      integration: { kind: "rest", adapter: "monid" },
+    };
+    rotation.recordQuota("monid", "monid_zero_key_123", 0, { unit: "USD", exhaustOnZero: false });
+    const view = poolStatus(rotation, "monid", monidCfg, true, true) as {
+      lowBalance?: boolean;
+      keys: Array<{ status: { status: string; quota_remaining?: number } }>;
+    };
+    assert.equal(view.keys[0]?.status.status, "healthy");
+    assert.equal(view.keys[0]?.status.quota_remaining, 0);
+    assert.equal(view.lowBalance, undefined);
+  } finally {
+    rotation.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

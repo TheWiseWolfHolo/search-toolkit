@@ -104,11 +104,18 @@ test("routing config validates presets, bounds, migration, sanitization, and pre
   );
 });
 
-test("upgraded max routes unlock pro knowledge, octen premier, 8k brave context, Chinese Exa, and keyless policies", () => {
+test("max routes use pro knowledge, standard Octen dynamic highlights, 8k Brave context, Chinese Exa and keyless policies", () => {
   const maxGeneral = autoCandidates("general", "max", { query: "multi hop architecture" });
+  assert.equal(maxGeneral[0]?.name, "exa_search");
+  assert.equal(maxGeneral[0]?.nativeArguments?.type, "auto");
+  assert.equal(maxGeneral[0]?.nativeArguments?.highlights, true);
+  assert.equal(maxGeneral[1]?.name, "exa_web_search_advanced_exa");
+  assert.equal(maxGeneral[1]?.nativeArguments?.enableHighlights, true);
   assert.equal(maxGeneral.find((c) => c.name === "you_search")?.nativeArguments?.knowledgeMode, "pro");
-  assert.equal(maxGeneral.find((c) => c.name === "octen_search")?.nativeArguments?.premier, true);
-  assert.equal(maxGeneral.find((c) => c.name === "octen_search")?.nativeArguments?.resultType, "dynamic");
+  const octen = maxGeneral.find((c) => c.name === "octen_search")?.nativeArguments;
+  assert.equal(octen?.premier, undefined);
+  assert.equal(octen?.resultType, "dynamic");
+  assert.equal(octen?.highlightMaxTokens, 600);
   assert.equal(maxGeneral.find((c) => c.name === "querit_search")?.nativeArguments?.highlights, true);
 
   const maxContext = autoCandidates("context", "max", { query: "grounding budget" });
@@ -118,9 +125,14 @@ test("upgraded max routes unlock pro knowledge, octen premier, 8k brave context,
 
   const zhMax = autoCandidates("general", "max", { query: "深圳地铁16号线规划" });
   assert.equal(zhMax[0]?.name, "brave_web_search");
-  assert.equal(zhMax[1]?.name, "serper_search");
-  assert.equal(zhMax[2]?.name, "exa_web_search_advanced_exa");
-  assert.equal(zhMax[2]?.nativeArguments?.enableHighlights, true);
+  assert.equal(zhMax[1]?.name, "octen_search");
+  assert.deepEqual(zhMax[1]?.nativeArguments?.language, ["zh"]);
+  assert.equal(zhMax[2]?.name, "keenable_search");
+  assert.equal(zhMax[3]?.name, "serper_search");
+  assert.equal(zhMax[4]?.name, "exa_search");
+  assert.equal(zhMax[4]?.nativeArguments?.highlights, true);
+  assert.equal(zhMax[5]?.name, "exa_web_search_advanced_exa");
+  assert.equal(zhMax[5]?.nativeArguments?.enableHighlights, true);
 
   const codeMax = autoCandidates("code", "max", { query: "typescript abort signal" });
   const queritCode = codeMax.find((c) => c.name === "querit_search");
@@ -132,17 +144,19 @@ test("upgraded max routes unlock pro knowledge, octen premier, 8k brave context,
   const economy = autoCandidates("general", "balanced", { query: "singleword" }, keyless, "prefer");
   assert.equal(economy[0]?.name, "parallel_mcp_web_search");
   const fallback = autoCandidates("general", "balanced", { query: "three word query" }, keyless, "fallback");
-  assert.equal(fallback[0]?.name, "parallel_search");
+  assert.equal(fallback[0]?.name, "keenable_search");
+  assert.equal(fallback[1]?.name, "parallel_search");
   assert.equal(fallback[fallback.length - 1]?.name, "tavily_keyless_search");
 
   const fetchFallback = fetchCandidates("balanced", { url: "https://example.com" }, new Set(["parallel_mcp"]), "fallback");
   assert.equal(fetchFallback[0]?.name, "direct_markdown_fetch");
-  assert.equal(fetchFallback[1]?.name, "exa_web_fetch_exa");
+  assert.equal(fetchFallback[1]?.name, "keenable_fetch");
+  assert.equal(fetchFallback[2]?.name, "parallel_extract");
   assert.equal(fetchFallback[fetchFallback.length - 1]?.name, "parallel_mcp_web_fetch");
   const fetchEconomy = fetchCandidates("balanced", {}, new Set([...keyless, "firecrawl_mcp"]), "prefer");
   assert.deepEqual(fetchEconomy.slice(0, 6).map(({ name }) => name), [
     "direct_markdown_fetch", "parallel_mcp_web_fetch", "firecrawl_mcp_firecrawl_scrape",
-    "tavily_keyless_fetch", "you_mcp_you_extract", "exa_web_fetch_exa",
+    "tavily_keyless_fetch", "you_mcp_you_extract", "keenable_fetch",
   ]);
 });
 
@@ -316,9 +330,9 @@ test("thorough preset auto-enables crossCheck with error refill and honors expli
     const host = new URL(String(input)).hostname;
     hosts.push(host);
     if (host === "api.parallel.ai") return Response.json({ results: [{ url: "https://shared.example/", title: "Shared", excerpts: ["Parallel"] }] });
-    if (host === "google.serper.dev") return new Response("Service Unavailable", { status: 503 });
-    if (host === "api.search.brave.com") {
-      return Response.json({ web: { results: [{ url: "https://shared.example/", title: "Shared", description: "Brave" }] } });
+    if (host === "api.search.brave.com") return new Response("Service Unavailable", { status: 503 });
+    if (host === "google.serper.dev") {
+      return Response.json({ organic: [{ link: "https://shared.example/", title: "Shared", snippet: "Serper" }] });
     }
     throw new Error(`Unexpected host ${host}`);
   };
@@ -326,14 +340,15 @@ test("thorough preset auto-enables crossCheck with error refill and honors expli
     await withToolkit(
       { parallel: restProvider("parallel"), serper: restProvider("serper"), brave: restProvider("brave") },
       async (toolkit) => {
-        // Omitted crossCheck inherits thorough preset -> auto-corroborates and refills from Brave after Serper 503.
+        // Thorough checks the first two eligible indexes, then asks Serper after Brave returns 503.
         const autoChecked = await toolkit.callTool("search_auto", { query: "auto refill test" });
         const cc = autoMeta(autoChecked).crossCheck as { status: string; routes: Json[]; failed: string[]; corroborated: number };
         assert.equal(autoMeta(autoChecked).quality, "max");
         assert.equal(autoMeta(autoChecked).preset, "thorough");
         assert.equal(cc.status, "complete");
-        assert.deepEqual(cc.failed, ["serper"]);
-        assert.deepEqual(cc.routes.map((r) => r.provider), ["parallel", "brave"]);
+        assert.deepEqual(hosts, ["api.parallel.ai", "api.search.brave.com", "google.serper.dev"]);
+        assert.deepEqual(cc.failed, ["brave"]);
+        assert.deepEqual(cc.routes.map((r) => r.provider), ["parallel", "serper"]);
         assert.equal(cc.corroborated, 1);
 
         // Explicit crossCheck=false overrides the thorough preset.

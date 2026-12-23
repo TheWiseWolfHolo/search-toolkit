@@ -79,15 +79,20 @@ try {
       }
       friendPolicyChecked.grokMaxDenied = true;
     }
-    if (toolNames.has("linkup_linkup_search")) {
+    const linkupTool = toolNames.has("linkup_search")
+      ? "linkup_search"
+      : toolNames.has("linkup_linkup_search")
+        ? "linkup_linkup_search"
+        : undefined;
+    if (linkupTool) {
       // Wrong query type fails AJV validation after policy checks, proving depth=flash is allowed with zero paid quota spent.
       const linkupFlash = await client.callTool({
-        name: "linkup_linkup_search",
+        name: linkupTool,
         arguments: { query: 123, depth: "flash" },
       });
       const msg = textOf(linkupFlash, 0);
       if (linkupFlash.isError !== true || /not allowed for this token/i.test(msg)) {
-        throw new Error(`Expected friend linkup_linkup_search(depth=flash) to pass argument policy, got: ${msg}`);
+        throw new Error(`Expected friend ${linkupTool}(depth=flash) to pass argument policy, got: ${msg}`);
       }
       friendPolicyChecked.linkupFlashAllowedByPolicy = true;
     }

@@ -11,22 +11,26 @@ import {
   bodyText, combineBatchFetch, isUsableFetchResult, parseFetchUrls, readableFetchOutput, type TruncateOptions,
 } from "./fetching.js";
 import { runProbe } from "./probe.js";
-import { cleanError, registerKnownSecrets, result, updateAutoMetadata } from "./provenance.js";
-import { readAllQuotas, type QuotaRow } from "./quota.js";
+import { cleanError, redact, registerKnownSecrets, result, updateAutoMetadata } from "./provenance.js";
 import {
-  assessSearchScope, capSearchOutput, filterOutputByDomains, hasContextContent, itemsOf, succeeded,
+  DERIVED_CACHED_DIRECT_PROVIDERS, isEnvelopeFetchReader, providerDefinitionFor,
+} from "./providers/definitions.js";
+import { quotaEndpointFor, readAllQuotas, readQuota, type QuotaRow } from "./quota.js";
+import {
+  assessSearchScope, capSearchOutput, filterOutputByDomains, hasContextContent, hasCitableSearchItems, hasCitableImageItems, succeeded,
 } from "./result-postprocess.js";
 import { adapterFor } from "./rest/adapters.js";
 import { RestProvider } from "./rest/base.js";
-import { RotationStore } from "./rotation.js";
+import { keyFingerprint, RotationStore } from "./rotation.js";
 import {
-  autoCandidates, autoMode, cleanDomains, fetchCandidates, imageCandidates, quotedPhrases, WINDOW_SECONDS,
+  autoCandidates, autoMode, cleanDomains, fetchCandidates, imageCandidates, inferMode, quotedPhrases, WINDOW_SECONDS,
   type AutoCandidate, type AutoFreshness, type AutoQuality,
 } from "./routes.js";
 import {
-  configuredRoutes, crossCheck, keylessRoutes, routeCallOptions, runChain, searchIndex,
-  type ChainHistory, type ChainSpec, type RoutingContext,
+  adaptCandidateArguments, configuredRoutes, crossCheck, keylessRoutes, routeCallOptions, runBatchFetchChain, runChain,
+  searchIndex, type ChainHistory, type ChainSpec, type RoutingContext,
 } from "./routing-runner.js";
+import { resolveConfigHushkeySecrets, resolveHushkeyCli } from "./secrets.js";
 import { shapeTool } from "./shape.js";
 import { Singleflight } from "./singleflight.js";
 import { buildToolkitStatus, poolStatus } from "./status.js";
@@ -44,9 +48,6 @@ export { attachRouteMetadata } from "./provenance.js";
 export { autoCandidates, fetchCandidates, imageCandidates } from "./routes.js";
 export type { AutoCandidate, AutoFreshness, AutoMode, AutoQuality } from "./routes.js";
 
-/** Readers that return their JSON envelope as text. */
-const ENVELOPE_READERS = new Set(["tavily", "firecrawl", "firecrawl_mcp", "parallel_mcp", "you_mcp"]);
-
 export interface ToolkitOptions {
   profile?: ToolkitProfile;
   routingPreset?: RoutingPreset;
@@ -61,7 +62,7 @@ const DEFAULT_MAX_EXCERPT_CHARS = 1_800;
 const LEAN_TOOL_NAMES = new Set(MANAGEMENT_TOOL_NAMES);
 const CURATED_TOOL_NAMES = new Set([...MANAGEMENT_TOOL_NAMES, ...CURATED_SPECIALIST_TOOLS]);
 /** Direct provider tools whose answers are cached like search_auto results (multi-agent Grok calls are expensive). */
-const CACHED_DIRECT_PROVIDERS = new Set(["grok"]);
+const CACHED_DIRECT_PROVIDERS = DERIVED_CACHED_DIRECT_PROVIDERS;
 
 export class SearchToolkit {
   readonly config: ToolkitConfig;
@@ -82,6 +83,8 @@ export class SearchToolkit {
   private readonly catalog: ToolCatalogCache;
   private readonly inflight = new Map<string, Singleflight<unknown>>();
   private readonly fetchCoordinator: FetchCoordinator;
+  private readonly allowanceReadAt = new Map<string, number>();
+  private readonly allowanceAbort = new AbortController();
   private catalogGeneration = 0;
   private closed = false;
   private closePromise: Promise<void> | undefined;
@@ -94,9 +97,6 @@ export class SearchToolkit {
       if (provider.enabled) registerKnownSecrets(provider.keys);
     }
     this.rotation = new RotationStore(this.config.statePath);
-    this.rotation.adoptLegacyState(Object.fromEntries(
-      Object.entries(this.config.providers).map(([name, provider]) => [name, provider.keys]),
-    ));
     this.profile = options.profile ?? profileFromEnv() ?? this.config.profile ?? "full";
     const envPreset = options.routingPreset ?? parseRoutingPreset(process.env.SEARCH_TOOLKIT_ROUTING_PRESET);
     this.routingPolicy = resolveRoutingPolicy(this.config.routing, envPreset ? { envPreset } : {});
@@ -117,11 +117,26 @@ export class SearchToolkit {
       news: (cache.newsTtlSeconds ?? 300) * 1000,
       fetch: (cache.fetchTtlSeconds ?? 1800) * 1000,
     };
-    this.fetchCoordinator = new FetchCoordinator(this.cache, this.cacheTtl.fetch);
+    this.fetchCoordinator = new FetchCoordinator(
+      this.cache,
+      this.cacheTtl.fetch,
+      (provider) => providerDefinitionFor(provider, this.config.providers[provider])?.routing?.cappedFetch === true,
+    );
   }
 
   async initialize(): Promise<void> {
-    const providers = Object.entries(this.config.providers).filter(([, config]) => config.enabled);
+    const { failedProviders } = await resolveConfigHushkeySecrets(this.config, { continueOnError: true });
+    for (const [name, reason] of failedProviders) {
+      this.warnings.push(`${name}: ${redact(reason)}`);
+    }
+    const resolvedEntries = Object.entries(this.config.providers).filter(([name]) => !failedProviders.has(name));
+    for (const [, provider] of resolvedEntries) {
+      if (provider.enabled) registerKnownSecrets(provider.keys);
+    }
+    this.rotation.adoptLegacyState(Object.fromEntries(
+      resolvedEntries.map(([name, provider]) => [name, provider.keys]),
+    ));
+    const providers = resolvedEntries.filter(([, config]) => config.enabled);
     const pendingRefreshes: Array<() => void> = [];
     // Providers are independent, so connect and discover them concurrently.
     const settled = await Promise.all(providers.map(async ([name, config]) => {
@@ -174,7 +189,12 @@ export class SearchToolkit {
 
   /** Refresh live balance/quota readings from enabled providers' billing APIs. */
   async refreshQuotas(options?: { providers?: string[]; force?: boolean; signal?: AbortSignal }): Promise<QuotaRow[]> {
-    return readAllQuotas(this.config.providers, this.rotation, options);
+    const legacyMonidCli = resolveHushkeyCli(this.config);
+    return readAllQuotas(this.config.providers, this.rotation, {
+      ...options,
+      ...(this.config.secrets ? { secrets: this.config.secrets } : {}),
+      ...(legacyMonidCli ? { legacyMonidCli } : {}),
+    });
   }
 
   async callTool(
@@ -192,7 +212,7 @@ export class SearchToolkit {
     if (name === AUTO_TOOL.name) return this.callAuto(args, callOptions);
     if (name === FETCH_TOOL.name) return this.callFetch(args, callOptions);
     this.assertEffectiveArguments(binding.exposed, args, callOptions);
-    if (name === IMAGES_TOOL.name) return this.callImageSearch(args, callOptions?.signal);
+    if (name === IMAGES_TOOL.name) return this.callImageSearch(args, callOptions);
     if (name === GATEWAY_LIST_TOOL.name) return this.gatewayList(args, callOptions?.allowTool);
     if (name === GATEWAY_CALL_TOOL.name) return this.gatewayCall(args, callOptions);
     if (name === PROBE_TOOL.name) return this.probe(args, callOptions);
@@ -213,7 +233,8 @@ export class SearchToolkit {
   private async invokeBinding(binding: ToolBinding, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     if (signal?.aborted) throw abortError(signal.reason);
     const config = this.config.providers[binding.provider];
-    if (!CACHED_DIRECT_PROVIDERS.has(binding.provider) || !config
+    const def = providerDefinitionFor(binding.provider, config);
+    if (!def?.routing?.cacheDirectCalls || !CACHED_DIRECT_PROVIDERS.has(def.id) || !config
       || eligibleSlots(config, [binding.upstreamName, binding.exposed.name])?.length === 0) {
       return binding.call(args, routeCallOptions(this.config, binding, signal));
     }
@@ -228,8 +249,9 @@ export class SearchToolkit {
       const recheck = this.fromCache(key);
       if (recheck) return recheck;
       const output = await binding.call(args, routeCallOptions(this.config, binding, sharedSignal));
-      // Do not cache unsourced model-memory fallback answers from Grok.
-      if (binding.provider === "grok" && /^\[Grok no /m.test(bodyText(output))) return output;
+      if (def.routing?.shouldCacheDirectResult && !def.routing.shouldCacheDirectResult(bodyText(output))) {
+        return output;
+      }
       return this.remember(key, output, this.cacheTtl.search);
     }, signal);
   }
@@ -268,6 +290,7 @@ export class SearchToolkit {
     this.closed = true;
     this.closePromise ??= (async () => {
       this.listeners.clear();
+      this.allowanceAbort.abort();
       await Promise.allSettled(Array.from(this.upstreams.values(), (provider) => provider.close()));
       this.catalog.close();
       this.rotation.close();
@@ -319,7 +342,10 @@ export class SearchToolkit {
   ): Promise<{ shaped: ToolBinding[]; full: Tool[] }> {
     let bindings: ToolBinding[];
     const fingerprint = integrationFingerprint(config.integration);
-    this.resultSources.set(name, cacheKey(name, { fingerprint, options: config.options }));
+    this.resultSources.set(name, cacheKey(name, {
+      fingerprint, options: config.options, credentials: config.keys.map(keyFingerprint),
+      scopes: config.keyMeta, policy: config.toolPolicy, paidTools: config.paidTools, tier: config.defaultTier,
+    }));
     if (config.integration.kind === "rest") {
       bindings = new RestProvider(name, config, this.rotation, adapterFor(config.integration.adapter)).bindings();
     } else {
@@ -398,7 +424,7 @@ export class SearchToolkit {
     return [
       binding(STATUS_TOOL, async (args) => result(this.status(args.verbose === true))),
       binding(AUTO_TOOL, async (args, opts) => this.callAuto(args, opts?.signal ? { signal: opts.signal } : undefined)),
-      binding(IMAGES_TOOL, async (args, opts) => this.callImageSearch(args, opts?.signal)),
+      binding(IMAGES_TOOL, async (args, opts) => this.callImageSearch(args, opts)),
       binding(FETCH_TOOL, async (args, opts) => this.callFetch(args, opts?.signal ? { signal: opts.signal } : undefined)),
       binding(PROBE_TOOL, async (args, opts) => this.probe(args, opts?.signal ? { signal: opts.signal } : undefined)),
       binding(GATEWAY_LIST_TOOL, async (args) => this.gatewayList(args)),
@@ -423,17 +449,77 @@ export class SearchToolkit {
     return entry.join(callerSignal);
   }
 
+  private scopedCandidates(candidates: AutoCandidate[], options?: CallToolOptions): AutoCandidate[] {
+    if (!options?.assertEffectiveArguments && !options?.allowTool) return candidates;
+    return candidates.filter((candidate) => {
+      const binding = this.bindings.get(candidate.name);
+      if (!binding) return false;
+      // The HTTP allowlist grants unified retrieval independently of direct provider
+      // tools. Gateways requiring explicit auto entitlement still require allowTool().
+      const providerCfg = this.config.providers[binding.provider];
+      if (providerDefinitionFor(binding.provider, providerCfg)?.security?.requireExplicitAutoEntitlement
+        && options.allowTool && !options.allowTool(binding.exposed)) {
+        return false;
+      }
+      if (options.assertEffectiveArguments) {
+        const args = adaptCandidateArguments(binding.exposed, candidate.nativeArguments ?? {});
+        try { this.assertEffectiveArguments(binding.exposed, args, options); }
+        catch (error) {
+          if (error instanceof Error && /not allowed for this token/i.test(error.message)) return false;
+          throw error;
+        }
+      }
+      return true;
+    });
+  }
+
   private cacheSources(candidates: AutoCandidate[], capability: AutoCapability): string[] {
     return configuredRoutes({ config: this.config, bindings: this.bindings }, candidates, capability)
-      .map(({ binding }) => `${binding.exposed.name}:${this.resultSources.get(binding.provider)}`)
-      .sort();
+      .map(({ binding }) => `4:${binding.exposed.name}:${this.resultSources.get(binding.provider)}`);
+  }
+
+  /** Never block a search on a billing API or touch a provider that cannot run the task. */
+  private updateAllowances(candidates: AutoCandidate[], capability: AutoCapability): void {
+    if (this.closed || !this.config.routing?.refreshAllowances) return;
+    for (const entry of configuredRoutes(this.routingContext(), candidates.filter((c) => c.peer), capability)) {
+      const name = entry.binding.provider;
+      const config = this.config.providers[name];
+      if (!config) continue;
+      const def = providerDefinitionFor(name, config);
+      if (!def?.routing?.supportsRenewableAllowance || !quotaEndpointFor(name, config)) continue;
+      const interval = 12 * 60 * 60 * 1000;
+      const now = Date.now();
+      const state = this.rotation.status(name, config.keys);
+      const healthy = this.rotation.usableSlots(name, config.keys, entry.slots);
+      const slot = config.strategy === "drain" ? healthy[0] : healthy.find((s) => s >= state.nextSlot) ?? healthy[0];
+      if (slot === undefined) continue;
+      const id = name + ":" + slot;
+      const last = Math.max(this.allowanceReadAt.get(id) ?? 0, Number(state.keys[slot]?.status.quota_checked_at ?? 0));
+      if (now - last < interval) continue;
+      this.allowanceReadAt.set(id, now);
+      const signal = this.allowanceAbort.signal;
+      const legacyMonidCli = resolveHushkeyCli(this.config);
+      void readQuota(name, config, this.rotation, {
+        slot,
+        signal,
+        maxAgeMs: interval,
+        timeoutMs: 6000,
+        ...(this.config.secrets ? { secrets: this.config.secrets } : {}),
+        ...(legacyMonidCli ? { legacyMonidCli } : {}),
+      })
+        .then((rows) => {
+          if (!signal.aborted && rows.some((r) => !r.ok)) this.warnings.push(`${name}: allowance refresh unavailable`);
+        }).catch((error: unknown) => {
+          if (!signal.aborted) this.warnings.push(`${name}: ${cleanError(error)}`);
+        });
+    }
   }
 
   private async callAuto(args: Record<string, unknown>, callOptions?: CallToolOptions): Promise<unknown> {
     const signal = callOptions?.signal;
     if (signal?.aborted) throw abortError(signal.reason);
     const policy = this.effectiveRoutingPolicy(callOptions);
-    const mode = autoMode(args.mode);
+    const mode = args.mode === undefined ? inferMode(String(args.query ?? "")) : autoMode(args.mode);
     const quality: AutoQuality = args.quality === "max" || args.quality === "balanced"
       ? args.quality
       : policy.defaultSearchQuality;
@@ -470,8 +556,8 @@ export class SearchToolkit {
       }),
       ...(effectiveFreshness ? { freshness: effectiveFreshness } : {}),
     }, callOptions);
-    const candidates = autoCandidates(mode, quality, args, keylessRoutes(this.config, "search"), policy.keylessPolicy);
-    const key = cacheKey("search_auto:v5", {
+    const candidates = this.scopedCandidates(autoCandidates(mode, quality, args, keylessRoutes(this.config, "search"), policy.keylessPolicy), callOptions);
+    const key = cacheKey("search_auto:v6", {
       sources: this.cacheSources(candidates, "search"),
       query,
       mode,
@@ -494,10 +580,12 @@ export class SearchToolkit {
       const recheck = this.fromCache(key, policy.preset, ttl);
       if (recheck) return recheck;
       const hasDomainFilter = includeDomains.length > 0 || excludeDomains.length > 0;
+      this.updateAllowances(candidates, "search");
       const phrases = mode === "exact" ? quotedPhrases(query) : [];
       const transform = (output: unknown, provider: string): unknown => {
         const filtered = hasDomainFilter ? filterOutputByDomains(output, includeDomains, excludeDomains) : output;
-        return phrases.length || window ? assessSearchScope(filtered, phrases, window, provider === "exa") : filtered;
+        const requireMatch = providerDefinitionFor(provider, this.config.providers[provider])?.routing?.requireExactQuoteMatch === true;
+        return phrases.length || window ? assessSearchScope(filtered, phrases, window, requireMatch) : filtered;
       };
       const spec: ChainSpec = {
         tool: "search_auto",
@@ -509,7 +597,7 @@ export class SearchToolkit {
           ...(effectiveFreshness ? { freshness: effectiveFreshness } : {}),
         },
         emptyError: `No automatic provider is available for mode ${mode}`,
-        usable: mode === "context" ? hasContextContent : (output) => itemsOf(output)?.length !== 0,
+        usable: mode === "context" ? hasContextContent : hasCitableSearchItems,
         ...(hasDomainFilter || phrases.length || window ? { transform } : {}),
       };
       const ctx = this.routingContext();
@@ -537,7 +625,8 @@ export class SearchToolkit {
     return updateAutoMetadata(answer, { preset: policy.preset === "balanced" ? undefined : policy.preset });
   }
 
-  private async callImageSearch(args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+  private async callImageSearch(args: Record<string, unknown>, options?: CallToolOptions): Promise<unknown> {
+    const signal = options?.signal;
     if (signal?.aborted) throw abortError(signal.reason);
     const imageUrl = typeof args.imageUrl === "string" ? args.imageUrl.trim() : "";
     const query = typeof args.query === "string" ? args.query.trim() : "";
@@ -561,8 +650,8 @@ export class SearchToolkit {
         throw new InvalidRequestError("Invalid arguments for search_images: imageUrl must not contain embedded credentials");
       }
     }
-    const candidates = imageCandidates(args, keylessRoutes(this.config, "images"));
-    const key = cacheKey("search_images:v2", {
+    const candidates = this.scopedCandidates(imageCandidates(args, keylessRoutes(this.config, "images")), options);
+    const key = cacheKey("search_images:v3", {
       sources: this.cacheSources(candidates, "images"),
       query: imageUrl ? undefined : query,
       imageUrl: imageUrl || undefined,
@@ -581,7 +670,7 @@ export class SearchToolkit {
         maxProviders: 2,
         meta: { mode: imageUrl ? "reverse-image" : "images" },
         emptyError: "No automatic image-search provider is available",
-        usable: (output) => itemsOf(output)?.length !== 0,
+        usable: hasCitableImageItems,
       }, undefined, sharedSignal);
       return this.remember(key, capSearchOutput(output, undefined, Number(args.limit ?? 10), query), this.cacheTtl.search);
     }, signal);
@@ -611,38 +700,95 @@ export class SearchToolkit {
       ...(typeof args.continuation === "string" ? { continuation: args.continuation } : {}),
     };
     const keyless = keylessRoutes(this.config, "fetch");
-    const sources = this.cacheSources(fetchCandidates(quality, {}, keyless, policy.keylessPolicy), "fetch");
+    const readers = (url: string, maxChars: number) => this.scopedCandidates(
+      fetchCandidates(quality, { url, maxChars }, keyless, policy.keylessPolicy), callOptions,
+    );
     const runSingle = (url: string, budgetChars: number, isBatch: boolean) => this.fetchCoordinator.fetchSingleUrl(
       url,
       quality,
       budgetChars,
       truncateOpts,
       isBatch,
-      (requestChars, sharedSignal) => runChain(
-        this.routingContext(),
-        fetchCandidates(quality, { url, maxChars: requestChars }, keyless, policy.keylessPolicy),
-        {
+      (requestChars, sharedSignal) => {
+        const candidates = readers(url, requestChars);
+        this.updateAllowances(candidates, "fetch");
+        return runChain(this.routingContext(), candidates, {
           tool: "fetch_auto",
           capability: "fetch",
           maxProviders: 3,
           hedgeAfterMs: policy.fetchHedgeMs,
           meta: { mode: "fetch", quality, ...(policy.preset !== "balanced" ? { preset: policy.preset } : {}) },
           emptyError: "No automatic fetch provider is available",
-          usable: isUsableFetchResult,
+          usable: (output) => isUsableFetchResult(output, url),
           failover: isPageFailure,
-          transform: (candidate, provider) => ENVELOPE_READERS.has(provider) ? readableFetchOutput(candidate) : candidate,
-        },
-        undefined,
-        sharedSignal,
-      ),
+          transform: (candidate, provider) => isEnvelopeFetchReader(provider, this.config.providers[provider]) ? readableFetchOutput(candidate) : candidate,
+        }, undefined, sharedSignal);
+      },
       signal,
-      { ...policy, sources },
+      { ...policy, sources: this.cacheSources(readers(url, budgetChars), "fetch") },
     );
     if (urls.length === 1) {
       return runSingle(urls[0] as string, maxChars, false);
     }
     const perUrlChars = Math.floor(maxChars / urls.length);
-    const settled = await Promise.allSettled(urls.map((url) => runSingle(url, perUrlChars, true)));
+    const canRunArgs = callOptions?.assertEffectiveArguments
+      ? (binding: ToolBinding, effectiveArgs: Record<string, unknown>): boolean => {
+          try {
+            this.assertEffectiveArguments(binding.exposed, effectiveArgs, callOptions);
+            return true;
+          } catch (error) {
+            if (error instanceof Error && /not allowed for this token/i.test(error.message)) return false;
+            throw error;
+          }
+        }
+      : undefined;
+    const settled = await this.fetchCoordinator.fetchBatchUrls(
+      urls,
+      quality,
+      perUrlChars,
+      truncateOpts,
+      (uncachedUrls, requestChars, batchSignal) => {
+        // Keep readers allowed by allowTool (per-URL and batch argument policies are enforced by canRunArgs below).
+        const candidateCallOptions = callOptions
+          ? (() => {
+              const { assertEffectiveArguments: _ignored, ...rest } = callOptions;
+              return rest;
+            })()
+          : undefined;
+        const batchCandidates = this.scopedCandidates(
+          fetchCandidates(quality, { url: uncachedUrls[0]!, maxChars: requestChars }, keyless, policy.keylessPolicy),
+          candidateCallOptions,
+        );
+        this.updateAllowances(batchCandidates, "fetch");
+        return runBatchFetchChain(
+          this.routingContext(),
+          uncachedUrls,
+          batchCandidates,
+          {
+            maxProviders: 3,
+            meta: { mode: "fetch", quality, ...(policy.preset !== "balanced" ? { preset: policy.preset } : {}) },
+            emptyError: "No automatic fetch provider is available",
+            usable: (output, url) => isUsableFetchResult(output, url),
+            failover: isPageFailure,
+            transform: (candidate, provider) => isEnvelopeFetchReader(provider, this.config.providers[provider])
+              ? readableFetchOutput(candidate)
+              : candidate,
+            singleArgsForUrl: (candidate, url) => {
+              const single = fetchCandidates(quality, { url, maxChars: requestChars }, keyless, policy.keylessPolicy)
+                .find((item) => item.name === candidate.name);
+              return single?.nativeArguments ?? candidate.nativeArguments ?? { url };
+            },
+            ...(canRunArgs ? { canRunArgs } : {}),
+          },
+          batchSignal,
+        );
+      },
+      signal,
+      {
+        ...policy,
+        sourcesForUrl: (url) => this.cacheSources(readers(url, perUrlChars), "fetch"),
+      },
+    );
     if (signal?.aborted) throw abortError(signal.reason);
     const output = combineBatchFetch(urls, settled, quality);
     return policy.preset === "balanced" ? output : updateAutoMetadata(output, { preset: policy.preset });

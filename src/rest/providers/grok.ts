@@ -1,5 +1,5 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { abortError, HttpError } from "../../errors.js";
+import { abortError, HttpError, InvalidRequestError } from "../../errors.js";
 import type { ProviderConfig } from "../../types.js";
 import {
   baseUrlOf, cleanHosts, READ_ONLY_OPEN, requestJson, timeoutOf, validateFetchTargetUrl,
@@ -8,12 +8,16 @@ import {
 import { arrayArg, collectCitations, extractResponseText, numberArg, objectRecord, stringArg, stringValue } from "../normalize.js";
 
 const DEFAULT_BASE_URL = "https://api.x.ai/v1/responses";
+const OFFICIAL_XAI_HOST = /^(?:(?:[a-z0-9-]+\.)?api\.x\.ai|(?:[a-z0-9-]+\.)?api\.grok\.com)$/i;
 // Runs both native search tools on this non-reasoning model in 3-10 s; its reasoning and multi-agent
 // siblings take 45-65 s and cost 10-40x more for the same answer.
 const DEFAULT_MODEL = "grok-4.20-0309-non-reasoning";
 // Multi-agent runs 4 agents at reasoning effort low/medium and 16 at high/xhigh (docs.x.ai multi-agent).
 // Measured on 2026-10-22: 4 agents 45-55 s and $0.1-0.9; 16 agents about 50 s, 120 searches and $2.6.
-const MULTI_AGENT_MODEL = "grok-4.20-multi-agent-0309";
+const MULTI_AGENT_MODEL = "grok-4.20-multi-agent";
+const DEFAULT_LOW_REASONING_MODEL = /^grok-(?:4\.(?:[3-9]\d*)|[5-9]\d*(?:\.\d+)?)(?:$|-)/i;
+const VALID_REASONING_EFFORTS = new Set(["low", "medium", "high", "xhigh"]);
+const GROK_TOOLS = new Set(["grok_web_search", "grok_x_search", "grok_web_x_search"]);
 const DEPTHS = {
   fast: { effort: "", timeoutMs: 90_000 },
   deep: { effort: "low", timeoutMs: 180_000 },
@@ -75,6 +79,16 @@ async function postResponses(
   }
 }
 
+function normalizeGrokEndpoint(raw: string): string {
+  const parsed = new URL(raw);
+  const path = parsed.pathname.replace(/\/+$/, "");
+  if (path === "" || path === "/v1") {
+    parsed.pathname = "/v1/responses";
+    return parsed.toString();
+  }
+  return raw.replace(/\/+$/, "");
+}
+
 function resolveGrokUrl(config: ProviderConfig): string {
   const options = config.options ?? {};
   const rawCustom = typeof options.customUrl === "string" && options.customUrl.trim()
@@ -86,30 +100,29 @@ function resolveGrokUrl(config: ProviderConfig): string {
   let chosen: string;
   if (rawCustom) {
     validateFetchTargetUrl(rawCustom, "grok");
-    // Respect options.customUrl when integration.baseUrl is unset or still the example default;
+    // Respect options.customUrl when integration.baseUrl is unset or equivalent to the default origin/path;
     // an explicitly customized integration.baseUrl takes precedence.
-    chosen = configuredBase && configuredBase.replace(/\/+$/, "") !== DEFAULT_BASE_URL
+    chosen = configuredBase && normalizeGrokEndpoint(configuredBase) !== DEFAULT_BASE_URL
       ? configuredBase
       : rawCustom;
   } else {
     chosen = baseUrlOf(config, DEFAULT_BASE_URL);
   }
-  const parsed = new URL(chosen);
-  const path = parsed.pathname.replace(/\/+$/, "");
-  if (path === "" || path === "/v1") {
-    parsed.pathname = "/v1/responses";
-    return parsed.toString();
-  }
-  return chosen;
+  return normalizeGrokEndpoint(chosen);
 }
 
-function usageLine(depth: Depth, counts: { web: number; x: number; posts: number; hasDetails: boolean }, citationCount: number): string {
+function usageLine(
+  depth: Depth,
+  counts: { web: number; x: number; posts: number; users: number; hasDetails: boolean },
+  citationCount: number,
+): string {
   const agents = depth === "max" ? "16 agents" : depth === "deep" ? "4 agents" : "single model";
   if (!counts.hasDetails && citationCount > 0) {
     return `(Grok ${depth}, ${agents}: ${citationCount} cited source${citationCount === 1 ? "" : "s"})`;
   }
   const parts = [`${counts.web} web search${counts.web === 1 ? "" : "es"}`];
   if (counts.x || counts.posts) parts.push(`${counts.x} X search${counts.x === 1 ? "" : "es"} over ${counts.posts} posts`);
+  if (counts.users > 0) parts.push(`${counts.users} X user${counts.users === 1 ? "" : "s"}`);
   return `(Grok ${depth}, ${agents}: ${parts.join(", ")})`;
 }
 
@@ -220,7 +233,12 @@ export class GrokAdapter implements RestAdapter {
       },
       store: {
         type: "boolean",
-        description: "Whether xAI stores the response for 30 days (defaults to false on official api.x.ai for privacy)",
+        description: "Whether xAI stores the response for 30 days (defaults to false on official xAI / api.grok.com endpoints for privacy)",
+      },
+      promptCacheKey: {
+        type: "string",
+        minLength: 1,
+        description: "Optional cache routing key sent as prompt_cache_key for higher prompt cache hit rates across related calls",
       },
     };
     const webProps = {
@@ -265,6 +283,9 @@ export class GrokAdapter implements RestAdapter {
     config: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
+    if (!GROK_TOOLS.has(tool)) {
+      throw new InvalidRequestError(`Unsupported Grok tool: ${tool}`);
+    }
     const options = config.options ?? {};
     const base = resolveGrokUrl(config);
     const warnings: string[] = [];
@@ -272,7 +293,7 @@ export class GrokAdapter implements RestAdapter {
 
     const wantsWeb = tool !== "grok_x_search";
     const wantsX = tool !== "grok_web_search";
-    const isOfficialXai = new URL(base).hostname === "api.x.ai";
+    const isOfficialXai = OFFICIAL_XAI_HOST.test(new URL(base).hostname);
     const allowedDomains = cleanHosts(arrayArg(args, "allowedDomains"));
     const excludedDomains = cleanHosts(arrayArg(args, "excludedDomains"));
     const country = stringArg(args, "userLocationCountry").trim();
@@ -345,6 +366,7 @@ export class GrokAdapter implements RestAdapter {
         : isOfficialXai
           ? false
           : undefined;
+    const promptCacheKey = stringArg(args, "promptCacheKey").trim();
     const body: Record<string, unknown> = {
       model,
       instructions: systemPrompt,
@@ -364,14 +386,18 @@ export class GrokAdapter implements RestAdapter {
       tools,
       max_turns: numberArg(args, "maxTurns", 3),
       ...(storeSetting !== undefined ? { store: storeSetting } : {}),
+      ...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
     };
-    const configuredEffort = typeof options.reasoningEffort === "string" ? options.reasoningEffort.trim() : "";
+    const configuredEffort = typeof options.reasoningEffort === "string" ? options.reasoningEffort.trim().toLowerCase() : "";
+    if (configuredEffort && !VALID_REASONING_EFFORTS.has(configuredEffort)) {
+      throw new InvalidRequestError(`Grok options.reasoningEffort must be one of low, medium, high, xhigh (got "${configuredEffort}")`);
+    }
     const isNonReasoning = /non-reasoning/i.test(model);
     const effort = multiAgent
       ? DEPTHS[depth].effort
       : isNonReasoning
         ? ""
-        : (configuredEffort || (model.startsWith("grok-4.7") ? "low" : ""));
+        : (configuredEffort || (DEFAULT_LOW_REASONING_MODEL.test(model) ? "low" : ""));
     if (effort) body.reasoning = { effort };
     const data = await postResponses(base, {
       method: "POST",

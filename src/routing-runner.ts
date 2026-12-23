@@ -1,16 +1,21 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { prioritizeRenewable } from "./allowance.js";
 import {
-  abortError, classifyFailure, HttpError, InvalidRequestError, isQuotaExhausted,
-  shouldFailoverProvider, statusFromError, textOfContent, ToolResultError,
+  abortError, classifyFailure, HttpError, isQuotaExhausted, isSharedRateLimit, isTerminalPageError,
+  ProviderFaultError, retryAfterMsFromError, shouldFailoverProvider, statusFromError, TargetPageError, textOfContent, ToolResultError,
 } from "./errors.js";
-import { bodyText, isUsableFetchText } from "./fetching.js";
+import { bodyText, extractBatchPages, isUsableFetchText, wrapBatchPageResult } from "./fetching.js";
 import { eligibleSlots } from "./keys.js";
 import { mergeItems } from "./merge.js";
 import {
   attachRouteMetadata, bodyBlocks, cleanError, isToolErrorResult, routeBlock, type Route,
 } from "./provenance.js";
+import {
+  DERIVED_KEYLESS_FETCH_PROBES, DERIVED_KEYLESS_PROVIDER_NAMES, DERIVED_NON_ITEM_TOOLS,
+  PROVIDER_DEFINITIONS, providerDefinitionFor,
+} from "./providers/definitions.js";
 import { renderItems } from "./render.js";
-import { itemsOf } from "./result-postprocess.js";
+import { itemsOf, payloadRecordOf } from "./result-postprocess.js";
 import { isVercelParallelFree, isVercelParallelPromotionActive } from "./rest/providers/vercel-gateway.js";
 import { FLAKY_SCORE, penaltyFor, type RotationStore } from "./rotation.js";
 import type { AutoCandidate } from "./routes.js";
@@ -44,6 +49,7 @@ export interface RoutedCandidate {
   candidate: AutoCandidate;
   candidateRank: number;
   binding: ToolBinding;
+  slots?: readonly number[] | undefined;
 }
 
 export interface ChainHistory {
@@ -74,15 +80,10 @@ export interface RoutingContext {
   noteLatency: (provider: string, elapsedMs: number, capability: AutoCapability) => void;
 }
 
-const KEYLESS_PROVIDER_NAMES = ["parallel_mcp", "you_mcp", "tavily_keyless", "firecrawl_mcp"] as const;
-const KEYLESS_FETCH_PROBES = new Set([
-  "parallel_mcp_web_fetch",
-  "firecrawl_mcp_firecrawl_scrape",
-  "tavily_keyless_fetch",
-  "you_mcp_you_extract",
-]);
+const KEYLESS_PROVIDER_NAMES = DERIVED_KEYLESS_PROVIDER_NAMES;
+const KEYLESS_FETCH_PROBES = DERIVED_KEYLESS_FETCH_PROBES;
 /** Grounding tools that return prose chunks rather than item arrays and must never be paired in crossCheck. */
-const NON_ITEM_TOOLS = new Set(["brave_llm_context"]);
+const NON_ITEM_TOOLS = DERIVED_NON_ITEM_TOOLS;
 /** Maximum failed/empty keyless fetch probes that do not consume the billed `maxProviders` failover budget. */
 const MAX_KEYLESS_FETCH_PROBES = 2;
 /** Sustained EWMA latency above these thresholds softly demotes a provider behind healthy fast peers. */
@@ -110,11 +111,37 @@ export function routeCallOptions(config: ToolkitConfig, binding: ToolBinding, si
 }
 
 export function searchIndex(tool: string, provider: string): string {
-  if (tool === "vercel_parallel_fast" || provider === "parallel_mcp") return "parallel";
-  if (tool === "vercel_deepseek_search") return "deepseek";
-  if (provider === "you_mcp") return "you";
-  if (provider === "tavily_keyless") return "tavily";
+  const def = PROVIDER_DEFINITIONS[provider];
+  if (def?.routing?.resolveIndexFamily) return def.routing.resolveIndexFamily(tool);
+  if (def?.routing?.indexFamily) return def.routing.indexFamily;
+  if (tool === "vercel_parallel_fast") return "parallel";
+  if (tool === "vercel_deepseek_search" || tool === "vercel_deepseek_fetch") return "deepseek";
+  if (tool.startsWith("monid_")) return PROVIDER_DEFINITIONS.monid?.routing?.resolveIndexFamily?.(tool) ?? "monid";
   return provider;
+}
+
+function stopChainProvider(binding: ToolBinding, config: ToolkitConfig): boolean {
+  const providerCfg = config.providers[binding.provider];
+  return providerDefinitionFor(binding.provider, providerCfg)?.pool?.stopChainOnFailure === true;
+}
+
+function canRunConcurrently(binding: ToolBinding, config: ToolkitConfig): boolean {
+  const providerCfg = config.providers[binding.provider];
+  const def = providerDefinitionFor(binding.provider, providerCfg);
+  const { annotations } = binding.exposed;
+  return def?.pool?.concurrencySafe !== false && annotations?.readOnlyHint !== false
+    && annotations?.destructiveHint !== true && annotations?.idempotentHint !== false;
+}
+
+/** A policy rejection, bad input or potentially accepted job stops all further dispatch. */
+function stopsDispatch(error: unknown, failure: ReturnType<typeof classifyFailure>): boolean {
+  return (error instanceof ProviderFaultError && error.stopProviderFailover) || isTerminalPageError(error)
+    || failure.kind === "caller_abort" || failure.kind === "invalid_request" || failure.kind === "policy_block";
+}
+
+function missingEndpoint(error: unknown): boolean {
+  return error instanceof HttpError && error.status === 404
+    && !/policy|safety|permission|auth|denied|blocked|robots|restricted|forbidden|budget/i.test(error.message);
 }
 
 /**
@@ -132,12 +159,13 @@ export function adaptCandidateArguments(tool: Tool, args: Record<string, unknown
   return next;
 }
 
-function keylessCooldownMs(error: unknown, isKeyless: boolean): number | undefined {
+function channelCooldownMs(error: unknown, isKeyless: boolean): number | undefined {
+  const retryAfterMs = retryAfterMsFromError(error);
+  if (isSharedRateLimit(error)) return penaltyFor(429, 0, retryAfterMs)?.cooldownMs;
   if (!isKeyless) return undefined;
   const status = statusFromError(error);
   const exhausted = isQuotaExhausted(error);
-  const retryAfterMs = error instanceof HttpError ? error.retryAfterMs : undefined;
-  if (exhausted || status === 429 || status === 432 || status === 433 || status === 434 || status === 402) {
+  if (exhausted || status === 429 || status === 402) {
     return penaltyFor(status, 0, retryAfterMs, exhausted)?.cooldownMs;
   }
   return undefined;
@@ -155,6 +183,12 @@ export function configuredRoutes(
     if (candidate.name === "vercel_parallel_fast" && !isVercelParallelPromotionActive()) return [];
     const config = ctx.config.providers[binding.provider];
     if (!config?.enabled || !config.auto.includes(capability)) return [];
+    const def = providerDefinitionFor(binding.provider, config);
+    const allowedAuto = def?.routing?.allowedAutoTools;
+    if (allowedAuto) {
+      const permitted = allowedAuto[capability];
+      if (!permitted || !permitted.includes(candidate.name)) return [];
+    }
     const slots = eligibleSlots(config, [binding.upstreamName, binding.exposed.name]);
     if (slots?.length === 0) return [];
     return [{ candidate, candidateRank: index + 1, binding, slots }];
@@ -183,6 +217,10 @@ export function eligibleBuckets(
     const config = ctx.config.providers[provider];
     const keys = config?.keys ?? [];
     const { slots } = entry;
+    if (cooldowns.has(provider)) {
+      cooling.push(entry);
+      continue;
+    }
     if (keys.length > 0) {
       const allowExhausted = routeCallOptions(ctx.config, entry.binding)?.allowExhausted;
       const summary = ctx.rotation.slotSummary(provider, keys, slots, allowExhausted);
@@ -190,16 +228,13 @@ export function eligibleBuckets(
         (summary.sunk.length > 0 ? sunk : cooling).push(entry);
         continue;
       }
-    } else if (cooldowns.has(provider)) {
-      cooling.push(entry);
-      continue;
     }
     const isFlaky = (scores.get(provider) ?? 0) >= FLAKY_SCORE;
     const isSlow = (latencies.get(provider) ?? 0) >= slowThreshold;
     if (isFlaky || isSlow) flaky.push(entry);
     else ready.push(entry);
   }
-  return { active: [...ready, ...flaky, ...sunk], cooling };
+  return { active: [...prioritizeRenewable(ready, ctx, capability), ...flaky, ...sunk], cooling };
 }
 
 type LegOutcome =
@@ -230,10 +265,25 @@ export async function runChain(
 ): Promise<unknown> {
   if (signal?.aborted) throw abortError(signal.reason);
   const { active, cooling } = eligibleBuckets(ctx, candidates, spec.capability);
-  // Avoid selecting cooling providers when active providers exist (prevents pointless local errors);
-  // fall back to cooling only when nothing else exists so recovery-time diagnostics are surfaced.
-  const eligible = active.length > 0 || history ? active : cooling;
-  if (!eligible.length && !history) throw new Error(spec.emptyError);
+  // Cross-check fallback must obey the same restrictions as the original pair.
+  const eligible = history || spec.meta.crossCheck ? active.filter(({ binding }) => canRunConcurrently(binding, ctx.config)) : active;
+  if (!eligible.length && !history) {
+    if (cooling.length) {
+      // In particular, anonymous readers have no key selector to stop a request during cooldown.
+      const times = cooling.flatMap(({ binding }) => {
+        const config = ctx.config.providers[binding.provider]!;
+        const channelUntil = ctx.rotation.providerCooldownUntil(binding.provider, spec.capability);
+        if (channelUntil || !config.keys.length) return [channelUntil ?? Infinity];
+        const slots = eligibleSlots(config, [binding.upstreamName, binding.exposed.name]);
+        return ctx.rotation.slotStates(binding.provider, config.keys)
+          .map(({ until }, i) => !slots || slots.includes(i) ? until ?? Infinity : Infinity);
+      });
+      const recovery = Math.min(...times);
+      const hint = Number.isFinite(recovery) ? ` (next recovery at ${new Date(recovery).toISOString()})` : "";
+      throw new Error(`${spec.tool} has no healthy key slots available${hint}`);
+    }
+    throw new Error(spec.emptyError);
+  }
 
   const attempts = history ? [...history.attempts] : [];
   let lastError = history?.lastError;
@@ -264,6 +314,7 @@ export async function runChain(
     const provider = entry.binding.provider;
     const startedAt = Date.now();
     try {
+      if (legSignal?.aborted) throw abortError(legSignal.reason);
       const raw = await entry.binding.call(
         adaptCandidateArguments(entry.binding.exposed, entry.candidate.nativeArguments ?? {}),
         routeCallOptions(ctx.config, entry.binding, legSignal),
@@ -277,6 +328,10 @@ export async function runChain(
         throw new ToolResultError(textOfContent(bodyBlocks(output)).slice(0, 500), bodyBlocks(output));
       }
       if (spec.usable && !spec.usable(output)) {
+        if (stopChainProvider(entry.binding, ctx.config)) throw new ProviderFaultError(
+          `${provider} accepted the run but returned no usable content. No additional request was sent.`,
+          { scope: "provider", acceptance: "accepted", stopProviderFailover: true },
+        );
         return { kind: "empty", entry, output };
       }
       return { kind: "success", entry, output, latencyMs: Math.max(0, Date.now() - startedAt) };
@@ -295,13 +350,19 @@ export async function runChain(
     if (outcome.kind === "empty") {
       attempts.push({ ...base, outcome: "empty" });
       if (!consumeFetchProbeBudget(toolName)) realAttempts += 1;
-      if (!fallback || isBetterFallback(outcome.output, fallback.output)) fallback = { entry, output: outcome.output };
+      // Only a recognized empty list may stand in for a search miss. Never serve
+      // an unknown envelope or a list whose entries lack a citable source.
+      const emptyContext = toolName === "brave_llm_context" && !!payloadRecordOf(outcome.output)?.grounding;
+      if (spec.capability !== "fetch" && !emptyContext && itemsOf(outcome.output)?.length !== 0) {
+        lastError = new Error(`${toolName} returned no verifiable result links`);
+      } else if (!fallback || isBetterFallback(outcome.output, fallback.output)) {
+        fallback = { entry, output: outcome.output };
+      }
       return {};
     }
     const { error } = outcome;
     const failure = classifyFailure(error, signal ? { signal } : undefined);
     if (failure.kind === "caller_abort") throw error;
-    if (error instanceof InvalidRequestError || failure.kind === "policy_block") throw error;
     lastError = error;
     const status = failure.status;
     const isZeroCostProbe = toolName === "direct_markdown_fetch";
@@ -312,10 +373,11 @@ export async function runChain(
       outcome: skippedProbe ? "skipped" : "error",
       ...(status ? { status } : {}),
     });
+    if (stopChainProvider(entry.binding, ctx.config) || stopsDispatch(error, failure)) throw autoFailure(error, attempts, spec.tool);
     if (!skippedProbe) {
       if (!failover || !consumeFetchProbeBudget(toolName)) realAttempts += 1;
       if (failure.penalizeProvider) {
-        ctx.noteOutcome(provider, true, spec.capability, keylessCooldownMs(error, isKeyless));
+        ctx.noteOutcome(provider, true, spec.capability, channelCooldownMs(error, isKeyless));
       }
       if (failure.kind === "quota_exhausted") {
         providerExhausted.add(provider);
@@ -342,6 +404,7 @@ export async function runChain(
     return attachRouteMetadata(entry.binding, output, {
       ...spec.meta,
       ...(hedgeMeta ?? {}),
+      ...(entry.candidate.promotedByAllowance ? { selection: "renewable-allowance" } : {}),
       candidateRank: entry.candidateRank,
       providerAttempt: realAttempts,
       attempts,
@@ -359,17 +422,13 @@ export async function runChain(
   };
 
   const findHedgeBackupIndex = (primaryIndex: number, primary: RoutedCandidate): number => {
-    const primarySource = spec.capability === "search"
-      ? searchIndex(primary.binding.exposed.name, primary.binding.provider)
-      : primary.binding.provider;
+    const primarySource = searchIndex(primary.binding.exposed.name, primary.binding.provider);
     for (let j = primaryIndex + 1; j < eligible.length; j += 1) {
       if (attemptedIndices.has(j)) continue;
       const cand = eligible[j]!;
-      if (cand.binding.exposed.name === "direct_markdown_fetch") continue;
+      if (cand.binding.exposed.name === "direct_markdown_fetch" || !canRunConcurrently(cand.binding, ctx.config)) continue;
       if (!canTryEntry(cand)) continue;
-      const candSource = spec.capability === "search"
-        ? searchIndex(cand.binding.exposed.name, cand.binding.provider)
-        : cand.binding.provider;
+      const candSource = searchIndex(cand.binding.exposed.name, cand.binding.provider);
       if (candSource === primarySource) continue;
       return j;
     }
@@ -389,6 +448,7 @@ export async function runChain(
     const isZeroCostProbe = entry.binding.exposed.name === "direct_markdown_fetch";
     const hedgeEligible = hedgeAfterMs > 0
       && !isZeroCostProbe
+      && canRunConcurrently(entry.binding, ctx.config)
       && realAttempts + 1 < spec.maxProviders
       && findHedgeBackupIndex(idx, entry) >= 0;
 
@@ -478,8 +538,7 @@ export async function runChain(
         return finishSuccess(secondOutcome, backupWon ? { hedged: true, hedgedAgainst: entry.binding.provider } : { hedged: true });
       }
       const secondFatal = secondOutcome.kind !== "aborted_hedge" ? recordNonSuccess(secondOutcome).fatal : undefined;
-      // Only stop early with a non-failover error if neither leg produced a failover-eligible fault.
-      if (firstFatal && secondFatal) throw secondFatal;
+      if (firstFatal || secondFatal) throw firstFatal ?? secondFatal;
     } catch (error) {
       primaryLink.controller.abort(error);
       backupLink.controller.abort(error);
@@ -518,25 +577,59 @@ export async function crossCheck(
   const seen = new Set<string>();
   const { active } = eligibleBuckets(ctx, candidates, spec.capability);
   const distinct = active.filter((entry) => {
-    if (NON_ITEM_TOOLS.has(entry.binding.exposed.name)) return false;
+    if (NON_ITEM_TOOLS.has(entry.binding.exposed.name) || !canRunConcurrently(entry.binding, ctx.config)) return false;
     const index = searchIndex(entry.binding.exposed.name, entry.binding.provider);
     if (seen.has(index)) return false;
     seen.add(index);
     return true;
   });
-  const pair = distinct.slice(0, 2);
+  const pair = distinct.slice(0, Math.min(2, spec.maxProviders));
   if (pair.length < 2) return undefined;
 
-  const callTimed = async (entry: RoutedCandidate) => {
-    const startedAt = Date.now();
-    const raw = await entry.binding.call(
-      adaptCandidateArguments(entry.binding.exposed, entry.candidate.nativeArguments ?? {}),
-      routeCallOptions(ctx.config, entry.binding, signal),
-    );
-    return { value: raw, latencyMs: Math.max(0, Date.now() - startedAt) };
+  const history: ChainHistory = { attempts: [] };
+  const callGroup = async (entries: RoutedCandidate[]) => {
+    const { controller, detach } = linkAbortController(signal);
+    const groupSignal = controller.signal;
+    const pending: AutoAttempt[] = [];
+    try {
+      return await Promise.all(entries.map(async (entry): Promise<PromiseSettledResult<{ value: unknown; latencyMs: number }>> => {
+        const startedAt = Date.now();
+        const attempt: AutoAttempt = {
+          provider: entry.binding.provider, tool: entry.binding.exposed.name, candidateRank: entry.candidateRank, outcome: "cancelled",
+        };
+        try {
+          if (groupSignal.aborted) throw abortError(groupSignal.reason);
+          pending.push(attempt);
+          const raw = await entry.binding.call(
+            adaptCandidateArguments(entry.binding.exposed, entry.candidate.nativeArguments ?? {}),
+            routeCallOptions(ctx.config, entry.binding, groupSignal),
+          );
+          if (groupSignal.aborted) throw abortError(groupSignal.reason);
+          if (isToolErrorResult(raw)) throw new ToolResultError(textOfContent(bodyBlocks(raw)).slice(0, 500), bodyBlocks(raw));
+          const value = spec.transform ? spec.transform(raw, entry.binding.provider) : raw;
+          if (isToolErrorResult(value)) throw new ToolResultError(textOfContent(bodyBlocks(value)).slice(0, 500), bodyBlocks(value));
+          attempt.outcome = !itemsOf(value)?.length || spec.usable?.(value) === false ? "empty" : "success";
+          return { status: "fulfilled", value: { value, latencyMs: Math.max(0, Date.now() - startedAt) } };
+        } catch (error) {
+          if (signal?.aborted) throw abortError(signal.reason);
+          if (groupSignal.aborted) throw groupSignal.reason;
+          const failure = classifyFailure(error, { signal: groupSignal });
+          attempt.outcome = "error";
+          if (failure.status !== undefined) attempt.status = failure.status;
+          if (stopsDispatch(error, failure) && !missingEndpoint(error)) {
+            const fatal = autoFailure(error, [...history.attempts, ...pending], spec.tool);
+            controller.abort(fatal);
+            throw fatal;
+          }
+          return { status: "rejected", reason: error };
+        }
+      }));
+    } finally {
+      detach();
+    }
   };
 
-  const settled = await Promise.allSettled(pair.map((entry) => callTimed(entry)));
+  const settled = await callGroup(pair);
   if (signal?.aborted) throw abortError(signal.reason);
 
   const lists: Array<{ provider: string; index: string; items: SearchItem[] }> = [];
@@ -544,7 +637,6 @@ export async function crossCheck(
   const failed: string[] = [];
   const empty: string[] = [];
   const errors: unknown[] = [];
-  const history: ChainHistory = { attempts: [] };
 
   const recordSettled = (
     entry: RoutedCandidate,
@@ -553,7 +645,8 @@ export async function crossCheck(
     const { provider, upstreamName, exposed } = entry.binding;
     const isKeyless = (ctx.config.providers[provider]?.keys.length ?? 0) === 0;
     const base = { provider, tool: exposed.name, candidateRank: entry.candidateRank };
-    const recordFailure = (error: unknown): void => {
+    if (outcome.status === "rejected") {
+      const error: unknown = outcome.reason;
       history.lastError = error;
       errors.push(error);
       const failure = classifyFailure(error, signal ? { signal } : undefined);
@@ -561,25 +654,11 @@ export async function crossCheck(
       history.attempts.push({ ...base, outcome: "error", ...(status ? { status } : {}) });
       failed.push(provider);
       if (failure.penalizeProvider) {
-        ctx.noteOutcome(provider, true, spec.capability, keylessCooldownMs(error, isKeyless));
+        ctx.noteOutcome(provider, true, spec.capability, channelCooldownMs(error, isKeyless));
       }
-    };
-    if (outcome.status === "rejected") {
-      recordFailure(outcome.reason);
       return;
     }
-    const { value, latencyMs } = outcome.value;
-    if (isToolErrorResult(value)) {
-      recordFailure(new ToolResultError(textOfContent(bodyBlocks(value)).slice(0, 500), bodyBlocks(value)));
-      return;
-    }
-    let filtered: unknown;
-    try {
-      filtered = spec.transform ? spec.transform(value, provider) : value;
-    } catch (error) {
-      recordFailure(error);
-      return;
-    }
+    const { value: filtered, latencyMs } = outcome.value;
     const items = itemsOf(filtered) as SearchItem[] | undefined;
     if (!items) {
       const shapeErr = new Error(`${exposed.name} returned no structured search results`);
@@ -589,10 +668,11 @@ export async function crossCheck(
       failed.push(provider);
       return;
     }
-    if (items.length === 0) {
+    if (items.length === 0 || spec.usable?.(filtered) === false) {
       history.attempts.push({ ...base, outcome: "empty" });
       empty.push(provider);
-      history.fallback ??= { entry, output: filtered };
+      if (!items.length) history.fallback ??= { entry, output: filtered };
+      else history.lastError = new Error(`${exposed.name} returned no verifiable result links`);
       return;
     }
     history.attempts.push({ ...base, outcome: "success" });
@@ -607,9 +687,12 @@ export async function crossCheck(
 
   // Auto-refill: when one index succeeds and the other errors or returns empty, try the 3rd distinct
   // index within the provider budget so corroboration can still complete cleanly.
-  if (lists.length === 1 && distinct.length >= 3 && history.attempts.length < spec.maxProviders && !signal?.aborted) {
+  // A missing API endpoint does not invalidate a successful sibling, but it
+  // must not fan out to another provider or turn a partial answer into a cache hit.
+  const endpointError = errors.find(missingEndpoint);
+  if (!endpointError && lists.length === 1 && distinct.length >= 3 && history.attempts.length < spec.maxProviders && !signal?.aborted) {
     const refillEntry = distinct[2]!;
-    const [refillOutcome] = await Promise.allSettled([callTimed(refillEntry)]);
+    const [refillOutcome] = await callGroup([refillEntry]);
     if (signal?.aborted) throw abortError(signal.reason);
     if (refillOutcome) recordSettled(refillEntry, refillOutcome);
   }
@@ -629,7 +712,9 @@ export async function crossCheck(
     return {
       ...history,
       summary,
-      ...(allNonFailoverErrors ? { fatalError: autoFailure(history.lastError ?? new Error(spec.emptyError), history.attempts, spec.tool) } : {}),
+      ...(endpointError || allNonFailoverErrors
+        ? { fatalError: autoFailure(endpointError ?? history.lastError ?? new Error(spec.emptyError), history.attempts, spec.tool) }
+        : {}),
     };
   }
   const auto = { ...spec.meta, crossCheck: summary, attempts: history.attempts };
@@ -645,6 +730,387 @@ export async function crossCheck(
       _meta: { searchToolkit: { route, auto } },
     },
   };
+}
+
+export interface BatchFetchSpec {
+  maxProviders: number;
+  meta: Record<string, unknown>;
+  emptyError: string;
+  usable: (output: unknown, url: string) => boolean;
+  failover: (error: unknown) => boolean;
+  transform: (output: unknown, provider: string) => unknown;
+  singleArgsForUrl: (candidate: AutoCandidate, url: string) => Record<string, unknown>;
+  canRunArgs?: (binding: ToolBinding, args: Record<string, unknown>) => boolean;
+}
+
+/**
+ * Multi-URL fetch execution with native batch support and per-URL partial failover.
+ * - Native batch readers (`candidate.nativeBatch && candidate.batchArguments`) receive all remaining URLs in ONE request.
+ * - Single-URL readers (including zero-cost `direct_markdown_fetch`) run concurrently for remaining URLs.
+ * - Terminal per-URL page errors stop retrying that URL immediately without penalizing other URLs or API keys.
+ * - Only failed/unusable URLs fail over to the next reader.
+ */
+export async function runBatchFetchChain(
+  ctx: RoutingContext,
+  urls: string[],
+  candidates: AutoCandidate[],
+  spec: BatchFetchSpec,
+  signal?: AbortSignal,
+): Promise<Map<string, PromiseSettledResult<unknown>>> {
+  if (signal?.aborted) throw abortError(signal.reason);
+  const { active, cooling } = eligibleBuckets(ctx, candidates, "fetch");
+  const results = new Map<string, PromiseSettledResult<unknown>>();
+
+  if (!active.length) {
+    const err = cooling.length
+      ? new Error("fetch_auto has no healthy key slots available")
+      : new Error(spec.emptyError);
+    for (const url of urls) results.set(url, { status: "rejected", reason: err });
+    return results;
+  }
+
+  let remaining = [...urls];
+  const attemptsByUrl = new Map<string, AutoAttempt[]>(urls.map((url) => [url, []]));
+  const fallbackByUrl = new Map<string, { entry: RoutedCandidate; output: unknown }>();
+  const lastErrorByUrl = new Map<string, unknown>();
+  const providerWideFailed = new Set<string>();
+  const providerExhausted = new Set<string>();
+  let realRounds = 0;
+  let keylessProbes = 0;
+
+  for (const entry of active) {
+    if (!remaining.length) break;
+    if (signal?.aborted) throw abortError(signal.reason);
+    if (realRounds >= spec.maxProviders) break;
+
+    const provider = entry.binding.provider;
+    const toolName = entry.binding.exposed.name;
+    if (providerWideFailed.has(provider)) continue;
+    const callOpts = routeCallOptions(ctx.config, entry.binding, signal);
+    if (providerExhausted.has(provider) && !callOpts?.allowExhausted) continue;
+
+    const isZeroCostProbe = toolName === "direct_markdown_fetch";
+    const isKeyless = (ctx.config.providers[provider]?.keys.length ?? 0) === 0;
+    const isKeylessProbe = KEYLESS_FETCH_PROBES.has(toolName) && keylessProbes < MAX_KEYLESS_FETCH_PROBES;
+
+    const useNativeBatch = entry.candidate.nativeBatch === true
+      && typeof entry.candidate.batchArguments === "function"
+      && remaining.length > 1;
+
+    if (useNativeBatch) {
+      const batchArgs = adaptCandidateArguments(entry.binding.exposed, entry.candidate.batchArguments!(remaining));
+      if (spec.canRunArgs && !spec.canRunArgs(entry.binding, batchArgs)) {
+        continue;
+      }
+      const startedAt = Date.now();
+      let rawBatch: unknown;
+      try {
+        rawBatch = await entry.binding.call(batchArgs, callOpts);
+        if (signal?.aborted) throw abortError(signal.reason);
+        if (isToolErrorResult(rawBatch)) {
+          throw new ToolResultError(textOfContent(bodyBlocks(rawBatch)).slice(0, 500), bodyBlocks(rawBatch));
+        }
+      } catch (error) {
+        if (signal?.aborted) throw abortError(signal.reason);
+        const failure = classifyFailure(error, signal ? { signal } : undefined);
+        if (failure.kind === "caller_abort") throw error;
+
+        // Per-URL errors carried inside a TargetPageError (all URLs failed at target sites)
+        if (error instanceof TargetPageError && error.pageErrors?.length) {
+          const nextRemaining: string[] = [];
+          const errMap = new Map(error.pageErrors.map((e) => [e.url, e]));
+          let notedProviderFault = false;
+          for (const url of remaining) {
+            const perErr = errMap.get(url);
+            if (perErr?.providerFault) {
+              const pErr = new HttpError(perErr.error, perErr.status ?? 503);
+              const pFail = classifyFailure(pErr, signal ? { signal } : undefined);
+              lastErrorByUrl.set(url, pErr);
+              attemptsByUrl.get(url)!.push({
+                provider, tool: toolName, candidateRank: entry.candidateRank, outcome: "error",
+                ...(perErr.status ? { status: perErr.status } : {}),
+              });
+              if (!notedProviderFault) {
+                notedProviderFault = true;
+                if (pFail.penalizeProvider) ctx.noteOutcome(provider, true, "fetch", channelCooldownMs(pErr, isKeyless));
+                if (pFail.kind === "quota_exhausted") providerExhausted.add(provider);
+                else if (pFail.providerWide) providerWideFailed.add(provider);
+              }
+              nextRemaining.push(url);
+              continue;
+            }
+            const urlError = perErr
+              ? new TargetPageError(perErr.error, perErr.status)
+              : new TargetPageError(`${toolName} omitted target page from batch response`);
+            lastErrorByUrl.set(url, urlError);
+            attemptsByUrl.get(url)!.push({
+              provider, tool: toolName, candidateRank: entry.candidateRank, outcome: "error",
+              ...(perErr?.status ? { status: perErr.status } : {}),
+            });
+            if (isTerminalPageError(urlError)) {
+              results.set(url, { status: "rejected", reason: autoFailure(urlError, attemptsByUrl.get(url)!, "fetch_auto") });
+            } else {
+              nextRemaining.push(url);
+            }
+          }
+          remaining = nextRemaining;
+          if (isKeylessProbe) keylessProbes += 1;
+          else realRounds += 1;
+          continue;
+        }
+
+        const failover = failure.failoverProvider || spec.failover(error);
+        for (const url of remaining) {
+          lastErrorByUrl.set(url, error);
+          attemptsByUrl.get(url)!.push({
+            provider, tool: toolName, candidateRank: entry.candidateRank, outcome: "error",
+            ...(failure.status ? { status: failure.status } : {}),
+          });
+        }
+        if (stopChainProvider(entry.binding, ctx.config) || stopsDispatch(error, failure) || !failover) {
+          for (const url of remaining) {
+            results.set(url, { status: "rejected", reason: autoFailure(error, attemptsByUrl.get(url)!, "fetch_auto") });
+          }
+          remaining = [];
+          break;
+        }
+        if (isKeylessProbe) keylessProbes += 1;
+        else realRounds += 1;
+        if (failure.penalizeProvider) {
+          ctx.noteOutcome(provider, true, "fetch", channelCooldownMs(error, isKeyless));
+        }
+        if (failure.kind === "quota_exhausted") providerExhausted.add(provider);
+        else if (failure.providerWide) providerWideFailed.add(provider);
+        continue;
+      }
+
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      const extracted = extractBatchPages(rawBatch, remaining);
+      if (extracted) {
+        let anySucceeded = false;
+        const nextRemaining: string[] = [];
+        for (const url of remaining) {
+          const urlAttempts = attemptsByUrl.get(url)!;
+          const page = extracted.pages.get(url);
+          if (page) {
+            const pageMeta: Record<string, unknown> = {
+              ...spec.meta,
+              ...(entry.candidate.promotedByAllowance ? { selection: "renewable-allowance" } : {}),
+              candidateRank: entry.candidateRank,
+              providerAttempt: urlAttempts.filter((a) => a.outcome !== "skipped").length + 1,
+              attempts: [...urlAttempts, { provider, tool: toolName, candidateRank: entry.candidateRank, outcome: "success" as const }],
+            };
+            const wrapped = wrapBatchPageResult(entry.binding, page, pageMeta, rawBatch);
+            try {
+              if (spec.usable(wrapped, url)) {
+                anySucceeded = true;
+                urlAttempts.push({ provider, tool: toolName, candidateRank: entry.candidateRank, outcome: "success" });
+                results.set(url, { status: "fulfilled", value: wrapped });
+                continue;
+              }
+              urlAttempts.push({ provider, tool: toolName, candidateRank: entry.candidateRank, outcome: "empty" });
+              const currentFb = fallbackByUrl.get(url);
+              if (!currentFb || isBetterFallback(wrapped, currentFb.output)) {
+                fallbackByUrl.set(url, { entry, output: wrapped });
+              }
+              nextRemaining.push(url);
+            } catch (usableErr) {
+              lastErrorByUrl.set(url, usableErr);
+              const failStatus = statusFromError(usableErr) ?? (usableErr instanceof TargetPageError ? usableErr.pageStatus : undefined);
+              urlAttempts.push({
+                provider, tool: toolName, candidateRank: entry.candidateRank, outcome: "error",
+                ...(failStatus ? { status: failStatus } : {}),
+              });
+              if (isTerminalPageError(usableErr)) {
+                results.set(url, { status: "rejected", reason: autoFailure(usableErr, urlAttempts, "fetch_auto") });
+              } else {
+                nextRemaining.push(url);
+              }
+            }
+            continue;
+          }
+          const pageErr = extracted.errors.get(url);
+          if (pageErr?.providerFault) {
+            const pErr = new HttpError(pageErr.error, pageErr.status ?? 503);
+            const pFail = classifyFailure(pErr, signal ? { signal } : undefined);
+            lastErrorByUrl.set(url, pErr);
+            urlAttempts.push({
+              provider, tool: toolName, candidateRank: entry.candidateRank, outcome: "error",
+              ...(pageErr.status ? { status: pageErr.status } : {}),
+            });
+            if (pFail.penalizeProvider) ctx.noteOutcome(provider, true, "fetch", channelCooldownMs(pErr, isKeyless));
+            if (pFail.kind === "quota_exhausted") providerExhausted.add(provider);
+            else if (pFail.providerWide) providerWideFailed.add(provider);
+            nextRemaining.push(url);
+            continue;
+          }
+          const urlErr = pageErr
+            ? new TargetPageError(pageErr.error, pageErr.status)
+            : new TargetPageError(`${toolName} omitted target page from batch response`);
+          lastErrorByUrl.set(url, urlErr);
+          urlAttempts.push({
+            provider, tool: toolName, candidateRank: entry.candidateRank, outcome: "error",
+            ...(pageErr?.status ? { status: pageErr.status } : {}),
+          });
+          if (isTerminalPageError(urlErr)) {
+            results.set(url, { status: "rejected", reason: autoFailure(urlErr, urlAttempts, "fetch_auto") });
+          } else {
+            nextRemaining.push(url);
+          }
+        }
+        if (anySucceeded) ctx.noteOutcome(provider, false, "fetch", undefined, latencyMs);
+        remaining = nextRemaining;
+        if (isKeylessProbe) keylessProbes += 1;
+        else realRounds += 1;
+        continue;
+      }
+      // Fall through if an adapter marked nativeBatch did not emit canonical batchPages.
+    }
+
+    // Single-URL reader (or 1 remaining URL): fan out concurrently across remaining URLs
+    const roundUrls = [...remaining];
+    const allowedRoundUrls: string[] = [];
+    const policySkippedUrls: string[] = [];
+    const argsByUrl = new Map<string, Record<string, unknown>>();
+    for (const url of roundUrls) {
+      const argsForUrl = adaptCandidateArguments(entry.binding.exposed, spec.singleArgsForUrl(entry.candidate, url));
+      if (spec.canRunArgs && !spec.canRunArgs(entry.binding, argsForUrl)) {
+        policySkippedUrls.push(url);
+      } else {
+        allowedRoundUrls.push(url);
+        argsByUrl.set(url, argsForUrl);
+      }
+    }
+    if (!allowedRoundUrls.length) {
+      continue;
+    }
+    const concurrent = canRunConcurrently(entry.binding, ctx.config);
+    const runOneUrl = async (url: string): Promise<{ url: string; outcome: LegOutcome }> => {
+      const startedAt = Date.now();
+      try {
+        if (signal?.aborted) throw abortError(signal.reason);
+        const raw = await entry.binding.call(argsByUrl.get(url)!, callOpts);
+        if (signal?.aborted) throw abortError(signal.reason);
+        if (isToolErrorResult(raw)) {
+          throw new ToolResultError(textOfContent(bodyBlocks(raw)).slice(0, 500), bodyBlocks(raw));
+        }
+        const transformed = spec.transform(raw, provider);
+        if (isToolErrorResult(transformed)) {
+          throw new ToolResultError(textOfContent(bodyBlocks(transformed)).slice(0, 500), bodyBlocks(transformed));
+        }
+        if (!spec.usable(transformed, url)) {
+          if (stopChainProvider(entry.binding, ctx.config)) {
+            throw new ProviderFaultError(
+              `${provider} accepted the run but returned no usable content. No additional request was sent.`,
+              { scope: "provider", acceptance: "accepted", stopProviderFailover: true },
+            );
+          }
+          return { url, outcome: { kind: "empty", entry, output: transformed } };
+        }
+        return { url, outcome: { kind: "success", entry, output: transformed, latencyMs: Math.max(0, Date.now() - startedAt) } };
+      } catch (error) {
+        return { url, outcome: { kind: "error", entry, error } };
+      }
+    };
+
+    const legResults: Array<{ url: string; outcome: LegOutcome }> = [];
+    if (concurrent) {
+      legResults.push(...await Promise.all(allowedRoundUrls.map(runOneUrl)));
+    } else {
+      for (const url of allowedRoundUrls) {
+        if (signal?.aborted) throw abortError(signal.reason);
+        legResults.push(await runOneUrl(url));
+      }
+    }
+    if (signal?.aborted) throw abortError(signal.reason);
+
+    const nextRemaining: string[] = [...policySkippedUrls];
+    let anySucceeded = false;
+    let maxSuccessLatency = 0;
+    let providerFaultRecorded = false;
+    for (const { url, outcome } of legResults) {
+      const urlAttempts = attemptsByUrl.get(url)!;
+      if (outcome.kind === "success") {
+        anySucceeded = true;
+        maxSuccessLatency = Math.max(maxSuccessLatency, outcome.latencyMs);
+        urlAttempts.push({ provider, tool: toolName, candidateRank: entry.candidateRank, outcome: "success" });
+        results.set(url, {
+          status: "fulfilled",
+          value: attachRouteMetadata(entry.binding, outcome.output, {
+            ...spec.meta,
+            ...(entry.candidate.promotedByAllowance ? { selection: "renewable-allowance" } : {}),
+            candidateRank: entry.candidateRank,
+            providerAttempt: urlAttempts.filter((a) => a.outcome !== "skipped").length,
+            attempts: [...urlAttempts],
+          }),
+        });
+        continue;
+      }
+      if (outcome.kind === "empty") {
+        urlAttempts.push({ provider, tool: toolName, candidateRank: entry.candidateRank, outcome: "empty" });
+        const currentFb = fallbackByUrl.get(url);
+        if (!currentFb || isBetterFallback(outcome.output, currentFb.output)) {
+          fallbackByUrl.set(url, { entry, output: outcome.output });
+        }
+        nextRemaining.push(url);
+        continue;
+      }
+      if (outcome.kind !== "error") continue;
+      const { error } = outcome;
+      const failure = classifyFailure(error, signal ? { signal } : undefined);
+      if (failure.kind === "caller_abort") throw error;
+      lastErrorByUrl.set(url, error);
+      const skippedProbe = isZeroCostProbe && failure.failoverProvider;
+      const failover = failure.failoverProvider || spec.failover(error);
+      urlAttempts.push({
+        provider, tool: toolName, candidateRank: entry.candidateRank,
+        outcome: skippedProbe ? "skipped" : "error",
+        ...(failure.status ? { status: failure.status } : {}),
+      });
+      if (stopChainProvider(entry.binding, ctx.config) || stopsDispatch(error, failure) || !failover) {
+        results.set(url, { status: "rejected", reason: autoFailure(error, urlAttempts, "fetch_auto") });
+        continue;
+      }
+      if (!skippedProbe && !providerFaultRecorded) {
+        providerFaultRecorded = true;
+        if (failure.penalizeProvider) {
+          ctx.noteOutcome(provider, true, "fetch", channelCooldownMs(error, isKeyless));
+        }
+        if (failure.kind === "quota_exhausted") providerExhausted.add(provider);
+        else if (failure.providerWide) providerWideFailed.add(provider);
+      }
+      nextRemaining.push(url);
+    }
+
+    if (anySucceeded) ctx.noteOutcome(provider, false, "fetch", undefined, maxSuccessLatency);
+    remaining = nextRemaining;
+    if (!isZeroCostProbe) {
+      if (isKeylessProbe) keylessProbes += 1;
+      else realRounds += 1;
+    }
+  }
+
+  for (const url of remaining) {
+    const urlAttempts = attemptsByUrl.get(url)!;
+    const fb = fallbackByUrl.get(url);
+    if (fb) {
+      results.set(url, {
+        status: "fulfilled",
+        value: attachRouteMetadata(fb.entry.binding, fb.output, {
+          ...spec.meta,
+          candidateRank: fb.entry.candidateRank,
+          providerAttempt: urlAttempts.filter((a) => a.outcome !== "skipped").length,
+          attempts: urlAttempts,
+        }),
+      });
+    } else {
+      results.set(url, {
+        status: "rejected",
+        reason: autoFailure(lastErrorByUrl.get(url) ?? new Error(spec.emptyError), urlAttempts, "fetch_auto"),
+      });
+    }
+  }
+  return results;
 }
 
 export function isBetterFallback(candidate: unknown, current: unknown): boolean {

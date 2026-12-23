@@ -126,75 +126,115 @@ test("automatic route profiles keep their measured provider order", (t) => {
   const names = (mode: Parameters<typeof autoCandidates>[0], quality: Parameters<typeof autoCandidates>[1] = "balanced", extra = {}) =>
     autoCandidates(mode, quality, { ...request, ...extra }).map((item) => item.name);
   assert.deepEqual(names("general"), [
-    "parallel_search", "serper_search", "exa_web_search_advanced_exa", "you_search", "octen_search", "brave_web_search", "tavily_tavily_search", "deepseek_search", "vercel_deepseek_search", "querit_search", "vercel_parallel_fast",
+    "keenable_search", "parallel_search", "octen_search", "brave_web_search", "exa_search", "exa_web_search_advanced_exa",
+    "perplexity_search", "serper_search", "you_search", "tavily_search", "tavily_tavily_search", "firecrawl_search",
+    "linkup_search", "deepseek_search", "vercel_deepseek_search", "querit_search", "vercel_parallel_fast", "tinyfish_search", "monid_tinyfish_search",
   ]);
   // Providers are asked for two extra results; duplicates are dropped before the list is capped.
-  assert.deepEqual(autoCandidates("general", "balanced", request)[0]?.nativeArguments, {
+  assert.deepEqual(autoCandidates("general", "balanced", request)[1]?.nativeArguments, {
     query: "route contract", maxResults: 9, mode: "fast",
   });
-  assert.deepEqual(autoCandidates("general", "balanced", request)[2]?.nativeArguments, {
+  assert.deepEqual(autoCandidates("general", "balanced", request)[4]?.nativeArguments, {
+    query: "route contract", limit: 9, type: "lite",
+  });
+  assert.deepEqual(autoCandidates("general", "balanced", request)[5]?.nativeArguments, {
     query: "route contract", numResults: 9, type: "lite",
   });
   assert.deepEqual(names("general", "max"), [
-    "exa_web_search_advanced_exa", "parallel_search", "serper_search", "you_search", "octen_search", "brave_web_search", "tavily_tavily_search", "deepseek_search", "vercel_deepseek_search", "querit_search", "vercel_parallel_fast",
+    "exa_search", "exa_web_search_advanced_exa", "keenable_search", "parallel_search", "octen_search", "brave_web_search",
+    "perplexity_search", "serper_search", "you_search", "tavily_search", "tavily_tavily_search", "firecrawl_search",
+    "linkup_search", "deepseek_search", "vercel_deepseek_search", "querit_search", "vercel_parallel_fast", "tinyfish_search", "monid_tinyfish_search",
   ]);
   assert.deepEqual(autoCandidates("general", "max", request)[0]?.nativeArguments, {
+    query: "route contract", limit: 9, type: "auto", highlights: true,
+  });
+  assert.deepEqual(autoCandidates("general", "max", request)[1]?.nativeArguments, {
     query: "route contract", numResults: 9, type: "auto", enableHighlights: true,
   });
-  assert.equal(autoCandidates("general", "max", request)[1]?.nativeArguments?.mode, "advanced");
-  assert.equal(autoCandidates("general", "max", request)[3]?.nativeArguments?.contentLevel, "highlights");
+  assert.equal(autoCandidates("general", "max", request)[3]?.nativeArguments?.mode, "advanced");
+  assert.equal(autoCandidates("general", "max", request)[8]?.nativeArguments?.contentLevel, "highlights");
   assert.deepEqual(names("exact"), [
-    "parallel_search", "brave_web_search", "serper_search", "you_search", "tavily_tavily_search", "deepseek_search", "vercel_deepseek_search",
+    "brave_web_search", "you_search", "serper_search", "keenable_search", "parallel_search", "perplexity_search",
+    "tavily_search", "tavily_tavily_search", "linkup_search", "deepseek_search", "vercel_deepseek_search", "tinyfish_search", "monid_tinyfish_search",
   ]);
-  assert.deepEqual(autoCandidates("exact", "max", request)[4]?.nativeArguments, {
+  assert.deepEqual(autoCandidates("exact", "max", request)[6]?.nativeArguments, {
+    query: "route contract", limit: 9, searchDepth: "advanced", exactMatch: true,
+  });
+  assert.deepEqual(autoCandidates("exact", "max", request)[7]?.nativeArguments, {
     query: "route contract", max_results: 9, search_depth: "advanced", exact_match: true,
   });
   assert.deepEqual(names("official"), [
-    "exa_web_search_advanced_exa", "brave_web_search", "serper_search", "you_search", "deepseek_search", "vercel_deepseek_search", "vercel_parallel_fast",
+    "exa_search", "exa_web_search_advanced_exa", "keenable_search", "parallel_search", "brave_web_search", "perplexity_search",
+    "serper_search", "you_search", "firecrawl_search", "linkup_search", "deepseek_search", "vercel_deepseek_search",
+    "vercel_parallel_fast", "tinyfish_search", "monid_tinyfish_search",
   ]);
   assert.equal(autoCandidates("official", "balanced", request)[0]?.nativeArguments?.type, "lite");
   assert.equal(autoCandidates("official", "max", request)[0]?.nativeArguments?.type, "auto");
-  assert.equal(autoCandidates("official", "max", request)[1]?.nativeArguments?.extraSnippets, true);
+  assert.equal(autoCandidates("official", "max", request)[4]?.nativeArguments?.extraSnippets, true);
   assert.deepEqual(names("context"), [
-    "brave_llm_context", "parallel_search", "you_search", "tavily_tavily_search", "deepseek_search", "vercel_deepseek_search",
+    "brave_llm_context", "keenable_search", "parallel_search", "perplexity_search", "you_search",
+    "tavily_search", "tavily_tavily_search", "deepseek_search", "vercel_deepseek_search",
   ]);
   assert.deepEqual(autoCandidates("context", "balanced", request)[0]?.nativeArguments, {
     query: "route contract", count: 20, maximumNumberOfTokens: 4096,
   });
   assert.equal(autoCandidates("context", "max", request)[0]?.nativeArguments?.mode, "advanced");
   assert.deepEqual(names("current"), [
-    "you_search", "exa_web_search_advanced_exa", "octen_news_search", "serper_news", "brave_news_search", "tavily_tavily_search", "deepseek_search", "vercel_deepseek_search",
+    "you_search", "keenable_search", "exa_search", "exa_web_search_advanced_exa", "octen_news_search", "perplexity_search",
+    "serper_news", "brave_news_search", "tavily_search", "tavily_tavily_search", "firecrawl_search", "linkup_search",
+    "deepseek_search", "vercel_deepseek_search", "tinyfish_search", "monid_tinyfish_search",
   ]);
   const weekAgo = new Date(Date.now() - 604_800_000).toISOString().slice(0, 10);
-  assert.deepEqual(autoCandidates("current", "balanced", request).slice(0, 6).map((item) => item.nativeArguments), [
-    { query: "route contract", limit: 9, contentLevel: "snippets", freshness: "week", preferNews: true },
-    { query: "route contract", numResults: 9, type: "lite", category: "news", startPublishedDate: weekAgo },
-    { query: "route contract", limit: 9, freshness: "week" },
-    { query: "route contract", limit: 9, tbs: "qdr:w" },
-    { query: "route contract", limit: 9, freshness: "pw" },
-    { query: "route contract", max_results: 9, search_depth: "basic", topic: "news", time_range: "week" },
+  const currentBalanced = new Map(autoCandidates("current", "balanced", request).map((item) => [item.name, item.nativeArguments]));
+  assert.deepEqual(currentBalanced.get("you_search"), { query: "route contract", limit: 9, contentLevel: "snippets", freshness: "week", preferNews: true });
+  assert.deepEqual(currentBalanced.get("exa_search"), { query: "route contract", limit: 9, type: "lite", category: "news", startPublishedDate: weekAgo });
+  assert.deepEqual(currentBalanced.get("exa_web_search_advanced_exa"), { query: "route contract", numResults: 9, type: "lite", category: "news", startPublishedDate: weekAgo });
+  assert.deepEqual(currentBalanced.get("octen_news_search"), { query: "route contract", limit: 9, freshness: "week" });
+  assert.deepEqual(currentBalanced.get("serper_news"), { query: "route contract", limit: 9, tbs: "qdr:w" });
+  assert.deepEqual(currentBalanced.get("brave_news_search"), { query: "route contract", limit: 9, freshness: "pw" });
+  assert.deepEqual(currentBalanced.get("tavily_search"), { query: "route contract", limit: 9, searchDepth: "basic", topic: "news", timeRange: "week" });
+  assert.deepEqual(currentBalanced.get("tavily_tavily_search"), { query: "route contract", max_results: 9, search_depth: "basic", topic: "news", time_range: "week" });
+  const currentMax = new Map(autoCandidates("current", "max", { ...request, freshness: "month" }).map((item) => [item.name, item.nativeArguments]));
+  assert.equal(currentMax.get("exa_search")?.type, "auto");
+  assert.equal(currentMax.get("tavily_search")?.timeRange, "month");
+  assert.equal(currentMax.get("tavily_tavily_search")?.time_range, "month");
+  assert.deepEqual(names("scholar"), [
+    "parallel_search", "octen_search", "firecrawl_research_search_papers", "serper_scholar", "keenable_search",
+    "exa_search", "exa_web_search_advanced_exa", "perplexity_search", "you_search",
+    "vercel_parallel_fast", "tinyfish_search", "monid_tinyfish_search",
   ]);
-  assert.equal(autoCandidates("current", "max", { ...request, freshness: "month" })[1]?.nativeArguments?.type, "auto");
-  assert.equal(autoCandidates("current", "max", { ...request, freshness: "month" })[5]?.nativeArguments?.time_range, "month");
-  assert.deepEqual(names("scholar"), ["exa_web_search_advanced_exa", "parallel_search", "you_search", "serper_scholar", "vercel_parallel_fast"]);
-  assert.equal(autoCandidates("scholar", "balanced", request)[0]?.nativeArguments?.type, "lite");
-  assert.equal(autoCandidates("scholar", "balanced", request)[0]?.nativeArguments?.category, "publication");
-  assert.match(String(autoCandidates("scholar", "max", request)[0]?.nativeArguments?.objective), /Research papers.*route contract/);
-  assert.deepEqual(names("code"), ["exa_web_search_advanced_exa", "parallel_search", "serper_search", "querit_search", "deepseek_search", "vercel_deepseek_search", "vercel_parallel_fast"]);
-  assert.deepEqual(autoCandidates("code", "balanced", request)[0]?.nativeArguments?.includeDomains, ["github.com"]);
-  assert.equal(autoCandidates("code", "balanced", request)[0]?.nativeArguments?.category, undefined);
-  assert.equal(autoCandidates("code", "balanced", request)[0]?.nativeArguments?.type, "lite");
-  assert.equal(autoCandidates("code", "max", request)[0]?.nativeArguments?.type, "auto");
+  const scholarBalanced = new Map(autoCandidates("scholar", "balanced", request).map((item) => [item.name, item.nativeArguments]));
+  assert.equal(scholarBalanced.get("exa_search")?.type, "lite");
+  assert.equal(scholarBalanced.get("exa_search")?.category, "publication");
+  assert.equal(scholarBalanced.get("exa_web_search_advanced_exa")?.type, "lite");
+  assert.equal(scholarBalanced.get("exa_web_search_advanced_exa")?.category, "publication");
+  const scholarMax = new Map(autoCandidates("scholar", "max", request).map((item) => [item.name, item.nativeArguments]));
+  assert.equal(scholarMax.get("exa_search")?.type, "auto");
+  assert.equal(scholarMax.get("exa_search")?.category, "publication");
+  assert.match(String(scholarMax.get("exa_web_search_exa")?.objective), /Research papers.*route contract/);
+  assert.deepEqual(names("code"), [
+    "parallel_search", "firecrawl_developer_search", "brave_web_search", "keenable_search",
+    "exa_search", "exa_web_search_advanced_exa", "tavily_search", "tavily_tavily_search",
+    "perplexity_search", "serper_search", "querit_search", "deepseek_search", "vercel_deepseek_search", "vercel_parallel_fast",
+  ]);
+  const codeBalanced = new Map(autoCandidates("code", "balanced", request).map((item) => [item.name, item.nativeArguments]));
+  assert.deepEqual(codeBalanced.get("exa_search")?.includeDomains, ["github.com"]);
+  assert.equal(codeBalanced.get("exa_search")?.category, undefined);
+  assert.equal(codeBalanced.get("exa_search")?.type, "lite");
+  assert.equal(autoCandidates("code", "max", request).find((c) => c.name === "exa_search")?.nativeArguments?.type, "auto");
   assert.deepEqual(imageCandidates({ query: "route contract", limit: 9 }).map((item) => item.name), [
-    "brave_image_search", "serper_images", "parallel_image_search",
+    "parallel_image_search", "brave_image_search", "serper_images", "octen_image_search",
   ]);
   assert.deepEqual(imageCandidates({ query: "route contract", limit: 9 })[0]?.nativeArguments, {
+    query: "route contract", limit: 9, mode: "fast",
+  });
+  assert.deepEqual(imageCandidates({ query: "route contract", limit: 9 })[1]?.nativeArguments, {
     query: "route contract", limit: 9, country: "ALL", safesearch: "strict",
   });
   assert.deepEqual(imageCandidates({ query: "route contract", country: "SG" }), imageCandidates({ query: "route contract" }));
 });
 
-test("Chinese queries lead with Brave and Serper in Chinese-market settings", () => {
+test("Chinese general queries lead with Brave, Octen, Keenable and Serper in Chinese-market settings", () => {
   assert.equal(isChineseQuery("深圳地铁16号线二期开通时间"), true);
   assert.equal(isChineseQuery("MySQL 联合索引"), true);
   assert.equal(isChineseQuery("東京の天気"), false, "kana marks Japanese");
@@ -202,27 +242,34 @@ test("Chinese queries lead with Brave and Serper in Chinese-market settings", ()
   assert.equal(isChineseQuery("node 中"), false, "one character is not enough");
   const general = autoCandidates("general", "balanced", { query: "深圳地铁16号线", limit: 6 });
   assert.deepEqual(general.map((item) => item.name), [
-    "brave_web_search", "serper_search", "deepseek_search", "vercel_deepseek_search", "you_search", "parallel_search", "vercel_parallel_fast", "tavily_tavily_search", "querit_search",
+    "brave_web_search", "octen_search", "keenable_search", "serper_search", "perplexity_search",
+    "deepseek_search", "vercel_deepseek_search", "you_search", "parallel_search", "vercel_parallel_fast",
+    "tavily_search", "tavily_tavily_search", "firecrawl_search", "linkup_search", "querit_search", "tinyfish_search", "monid_tinyfish_search",
   ]);
   assert.deepEqual(general[0]?.nativeArguments, { query: "深圳地铁16号线", limit: 8, searchLang: "zh-hans", country: "CN" });
-  assert.deepEqual(general[1]?.nativeArguments, { query: "深圳地铁16号线", limit: 8, gl: "cn", hl: "zh-cn" });
+  assert.deepEqual(general[1]?.nativeArguments, { query: "深圳地铁16号线", limit: 8, language: ["zh"], resultType: "dynamic", highlightMaxTokens: 300 });
+  assert.deepEqual(general[3]?.nativeArguments, { query: "深圳地铁16号线", limit: 8, gl: "cn", hl: "zh-cn" });
   assert.deepEqual(autoCandidates("exact", "balanced", { query: "报错 内存不足" }).map((item) => item.name), [
-    "brave_web_search", "serper_search", "deepseek_search", "vercel_deepseek_search", "you_search", "parallel_search",
+    "brave_web_search", "you_search", "serper_search", "keenable_search", "parallel_search", "perplexity_search",
+    "linkup_search", "deepseek_search", "vercel_deepseek_search", "tinyfish_search", "monid_tinyfish_search",
   ]);
   assert.deepEqual(autoCandidates("official", "balanced", { query: "微信小程序 开发文档" }).map((item) => item.name), [
-    "exa_web_search_advanced_exa", "serper_search", "deepseek_search", "vercel_deepseek_search", "parallel_search", "brave_web_search",
+    "exa_search", "exa_web_search_advanced_exa", "keenable_search", "parallel_search", "brave_web_search", "serper_search",
+    "perplexity_search", "deepseek_search", "vercel_deepseek_search", "firecrawl_search", "linkup_search", "tinyfish_search", "monid_tinyfish_search",
   ]);
-  // Chinese news leads with Exa news filtered by publish date (2026-10 eval), then You.com.
-  assert.equal(autoCandidates("current", "balanced", { query: "台风 预警" })[0]?.nativeArguments?.category, "news");
-  assert.deepEqual(autoCandidates("current", "balanced", { query: "台风 预警" })[2]?.nativeArguments, {
+  // Chinese news leads with Exa news filtered by publish date, then Keenable and You.com.
+  const zhCurrent = new Map(autoCandidates("current", "balanced", { query: "台风 预警" }).map((item) => [item.name, item.nativeArguments]));
+  assert.equal(autoCandidates("current", "balanced", { query: "台风 预警" })[0]?.name, "exa_search");
+  assert.equal(zhCurrent.get("exa_search")?.category, "news");
+  assert.deepEqual(zhCurrent.get("octen_news_search"), {
     query: "台风 预警", limit: 8, freshness: "week", language: ["zh"],
   });
-  assert.deepEqual(autoCandidates("current", "balanced", { query: "台风 预警" })[3]?.nativeArguments, {
+  assert.deepEqual(zhCurrent.get("serper_news"), {
     query: "台风 预警", limit: 8, tbs: "qdr:w", gl: "cn", hl: "zh-cn",
   });
   assert.equal(autoCandidates("context", "balanced", { query: "大模型 评测" })[0]?.nativeArguments?.searchLang, "zh-hans");
   assert.equal(autoCandidates("context", "balanced", { query: "大模型 评测" })[0]?.nativeArguments?.country, "CN");
-  assert.deepEqual(autoCandidates("current", "balanced", { query: "台风 预警" })[1]?.nativeArguments, {
+  assert.deepEqual(zhCurrent.get("you_search"), {
     query: "台风 预警", limit: 8, language: "zh-hans", country: "CN", contentLevel: "snippets", freshness: "week", preferNews: true,
   });
 });
@@ -248,7 +295,15 @@ test("autoCandidates translates domain filters, freshness, and maxCharsPerResult
     includeDomains: ["modelcontextprotocol.io", "github.com/modelcontextprotocol"],
     excludeDomains: ["reddit.com"],
   });
-  // Exa Lite takes native domain (with path prefixes) and publish-date filters, but not contextMaxCharacters.
+  // Exa Lite takes native domain (with path prefixes) and publish-date filters, but not contextMaxCharacters / maxCharacters.
+  assert.deepEqual(byName.get("exa_search"), {
+    query: "mcp transport",
+    limit: 7,
+    type: "lite",
+    includeDomains: ["modelcontextprotocol.io", "github.com/modelcontextprotocol"],
+    excludeDomains: ["reddit.com"],
+    startPublishedDate: new Date(Date.now() - 2_592_000_000).toISOString().slice(0, 10),
+  });
   assert.deepEqual(byName.get("exa_web_search_advanced_exa"), {
     query: "mcp transport",
     numResults: 7,
@@ -268,6 +323,14 @@ test("autoCandidates translates domain filters, freshness, and maxCharsPerResult
     limit: 7,
     tbs: "qdr:m",
   });
+  assert.deepEqual(byName.get("tavily_search"), {
+    query: "mcp transport",
+    limit: 7,
+    searchDepth: "basic",
+    includeDomains: ["modelcontextprotocol.io", "github.com"],
+    excludeDomains: ["reddit.com"],
+    timeRange: "month",
+  });
   assert.deepEqual(byName.get("tavily_tavily_search"), {
     query: "mcp transport",
     max_results: 7,
@@ -285,6 +348,14 @@ test("autoCandidates translates domain filters, freshness, and maxCharsPerResult
     maxCharsPerResult: 1200,
   });
   assert.deepEqual(officialMax[0]?.nativeArguments, {
+    query: "StreamableHTTPServerTransport",
+    limit: 6,
+    type: "auto",
+    includeDomains: ["modelcontextprotocol.io"],
+    excludeDomains: ["legacy.example.com"],
+    maxCharacters: 1200,
+  });
+  assert.deepEqual(officialMax[1]?.nativeArguments, {
     query: "StreamableHTTPServerTransport",
     numResults: 6,
     includeDomains: ["modelcontextprotocol.io"],
@@ -414,12 +485,12 @@ test("cooling providers are excluded from crossCheck and local no-healthy-slots 
     // Bench parallel's only key so it is cooling.
     toolkit.rotation.record(toolkit.rotation.select("parallel", ["k1-123456"], true), { ok: false, latencyMs: 5, httpStatus: 429 });
 
-    // crossCheck picks active serper + brave and skips cooling parallel.
+    // crossCheck picks active Brave and Serper and skips cooling Parallel.
     const checked = await toolkit.callTool("search_auto", { query: "cooling test", crossCheck: true }) as {
       structuredContent: { searchAuto: { crossCheck: { status: string; routes: Array<{ provider: string }> } } };
     };
     assert.equal(checked.structuredContent.searchAuto.crossCheck.status, "complete");
-    assert.deepEqual(checked.structuredContent.searchAuto.crossCheck.routes.map((r) => r.provider), ["serper", "brave"]);
+    assert.deepEqual(checked.structuredContent.searchAuto.crossCheck.routes.map((r) => r.provider), ["brave", "serper"]);
     assert.equal(hosts.includes("api.parallel.ai"), false);
 
     // Bench serper & brave too so every provider is cooling; local slot exhaustion must NOT poison recentFailure EWMA.
@@ -759,6 +830,7 @@ test("keyless cooldown_until benches rate-limited keyless search providers and f
   const configPath = join(directory, "providers.json");
   writeFileSync(configPath, JSON.stringify({
     version: 2,
+    routing: { preset: "economy" },
     statePath: join(directory, "state.db"),
     providers: {
       tavily_keyless: { enabled: true, auto: ["search", "fetch"], keys: [], integration: { kind: "rest", adapter: "tavily_keyless" } },
@@ -771,6 +843,8 @@ test("keyless cooldown_until benches rate-limited keyless search providers and f
   const original = globalThis.fetch;
   let tavilySearchHits = 0;
   let octenFetchHits = 0;
+  let targetDenied = true;
+  let parallelFetchHits = 0;
   globalThis.fetch = async (input) => {
     const url = String(input);
     if (url.includes("api.tavily.com/search")) {
@@ -781,10 +855,13 @@ test("keyless cooldown_until benches rate-limited keyless search providers and f
       return Response.json({ results: [{ title: "DeepSeek OK", url: "https://deepseek.example/ok", summary: "hit" }] });
     }
     if (url.includes("api.tavily.com/extract")) {
-      return Response.json({ results: [], failed_results: [{ url: "https://target.example/a", error: "403 Forbidden", status_code: 403 }] });
+      return Response.json({ results: [], failed_results: [{
+        url: "https://target.example/a", error: targetDenied ? "403 Forbidden" : "503 unavailable", status_code: targetDenied ? 403 : 503,
+      }] });
     }
     if (url.includes("api.parallel.ai/v1/extract")) {
-      return Response.json({ extract_id: "e1", results: [], errors: [{ url: "https://target.example/a", error: "blocked" }] });
+      parallelFetchHits += 1;
+      return Response.json({ extract_id: "e1", results: [], errors: [{ url: "https://target.example/a", error: "unavailable" }] });
     }
     if (url.includes("ydc-index.io/v1/extract")) {
       return Response.json({ url: "https://target.example/a", title: "Thin", contents: { full_page: { markdown: "short" } } });
@@ -821,11 +898,17 @@ test("keyless cooldown_until benches rate-limited keyless search providers and f
     await toolkit.callTool("search_auto", { query: "python async runtime comparison" });
     assert.equal(tavilySearchHits, 1, "cooling keyless provider must be skipped while cooldown_until > now");
 
-    // 2. fetch_auto: tavily_keyless_fetch failure does NOT consume paid maxProviders=3, so parallel(1) + you(2) + octen(3) all get tried.
+    // 2. A target refusal terminates fetch even when a free probe has not spent a paid attempt.
+    await assert.rejects(toolkit.callTool("fetch_auto", { url: "https://target.example/a" }), /403 Forbidden/);
+    assert.equal(parallelFetchHits, 0);
+    assert.equal(octenFetchHits, 0);
+    targetDenied = false;
+    // 3. A transient keyless fetch failure does not consume the paid reader budget.
     const fetched = await toolkit.callTool("fetch_auto", { url: "https://target.example/a" }) as {
       structuredContent: { route: { provider: string } };
     };
     assert.equal(fetched.structuredContent.route.provider, "octen");
+    assert.equal(parallelFetchHits, 1);
     assert.equal(octenFetchHits, 1);
   } finally {
     globalThis.fetch = original;

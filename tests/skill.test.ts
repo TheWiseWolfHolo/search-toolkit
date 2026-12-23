@@ -66,20 +66,10 @@ function allKnownToolNames(): Set<string> {
   return names;
 }
 
-const TOOL_PREFIX = /^(?:search|fetch|provider|brave|serper|parallel|you|octen|deepseek|vercel|direct_markdown|tinyfish|jina|querit|grok|doubao|exa|firecrawl|tavily|linkup|anysearch)_[a-z0-9_]+$/;
+const TOOL_PREFIX = /^(?:search|fetch|provider|brave|serper|parallel|you|octen|deepseek|vercel|direct_markdown|tinyfish|jina|querit|grok|doubao|exa|firecrawl|tavily|linkup|anysearch|keenable|perplexity)_[a-z0-9_]+$/;
 const BANNED_PHANTOM_TOOLS = [
-  "firecrawl_crawl",
-  "firecrawl_map",
-  "firecrawl_search",
-  "firecrawl_scrape",
   "firecrawl_extract",
   "firecrawl_check_crawl_status",
-  "tavily_search",
-  "tavily_extract",
-  "tavily_research",
-  "linkup_search",
-  "linkup_fetch",
-  "linkup_research",
   "get_sub_domains",
   "web_search_exa",
   "web_search_advanced_exa",

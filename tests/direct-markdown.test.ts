@@ -318,17 +318,18 @@ test("DirectMarkdownAdapter enforces one total deadline across DNS, redirects, a
 
 test("DirectMarkdownAdapter rejects non-2xx, HTML, binary payloads, and thin or challenge markdown", async () => {
   const lookup: DnsLookupFn = async () => [{ address: "93.184.216.34" }];
-  const cases: Array<{ name: string; response: DirectHttpResponse; pattern: RegExp }> = [
+  const cases: Array<{ name: string; response: DirectHttpResponse; pattern: RegExp; status?: number }> = [
     {
       name: "3xx missing location",
       response: makeResponse("", { status: 301 }),
       pattern: /without Location header/,
     },
-    {
-      name: "non-2xx",
-      response: makeResponse("forbidden", { status: 403 }),
-      pattern: /got HTTP 403/,
-    },
+    ...[401, 403, 404, 410, 429, 451].map((status) => ({
+      name: `target HTTP ${status}`,
+      response: makeResponse("refused", { status }),
+      pattern: new RegExp(`got HTTP ${status}`),
+      status,
+    })),
     {
       name: "non-markdown content-type",
       response: makeResponse("<html><body>hi</body></html>", { headers: { "content-type": "text/html; charset=utf-8" } }),
@@ -348,13 +349,14 @@ test("DirectMarkdownAdapter rejects non-2xx, HTML, binary payloads, and thin or 
       name: "cloudflare challenge markdown",
       response: makeResponse("# Just a moment...\n\nChecking your browser before accessing docs.example.com. Enable JavaScript and cookies to continue."),
       pattern: /thin or challenge markdown/,
+      status: 403,
     },
   ];
   for (const item of cases) {
     const adapter = new DirectMarkdownAdapter(lookup, async () => item.response);
     await assert.rejects(
       adapter.call("direct_markdown_fetch", { url: "https://docs.example.com/page" }, "direct", directConfig()),
-      (err: unknown) => err instanceof TargetPageError && item.pattern.test(err.message),
+      (err: unknown) => err instanceof TargetPageError && item.pattern.test(err.message) && err.pageStatus === item.status,
       item.name,
     );
   }
@@ -420,12 +422,15 @@ test("pinnedHttpGet connects to the pinned IP while preserving Host, decompresse
     }
 
     const hugeRes = await pinnedHttpGet(targetFor("/huge"), { Accept: "text/markdown" }, signal);
-    const hugeBody = await hugeRes.bodyText();
+    let cuts = 0;
+    const hugeBody = await hugeRes.bodyText(() => { cuts += 1; });
+    assert.equal(cuts, 1);
     assert.equal(Buffer.byteLength(hugeBody, "utf8"), 1_000_000);
 
     // Decompressed stream truncation resolves the capped prefix cleanly even after destroying gunzip + socket.
     const hugeGzipRes = await pinnedHttpGet(targetFor("/huge-gzip"), { Accept: "text/markdown" }, signal);
-    const hugeGzipBody = await hugeGzipRes.bodyText();
+    const hugeGzipBody = await hugeGzipRes.bodyText(() => { cuts += 1; });
+    assert.equal(cuts, 2);
     assert.equal(Buffer.byteLength(hugeGzipBody, "utf8"), 1_000_000);
     assert.equal(hugeGzipBody.startsWith("zzzzzz"), true);
   } finally {
@@ -545,7 +550,7 @@ test("pinnedHttpGet rejects cleanly on immediate connection refusal and pre-abor
   );
 });
 
-test("parseContentSignal and DirectMarkdownAdapter parse Content-Signal directives and warn on ai-input=no or search=no", async () => {
+test("DirectMarkdownAdapter respects Content-Signal restrictions before reading any page text", async () => {
   assert.deepEqual(parseContentSignal("ai-train=no, search=yes, ai-input=NO"), {
     "ai-train": "no",
     search: "yes",
@@ -555,30 +560,26 @@ test("parseContentSignal and DirectMarkdownAdapter parse Content-Signal directiv
   assert.deepEqual(parseContentSignal("malformed, =missing, ok=yes"), { ok: "yes" });
 
   const lookup: DnsLookupFn = async () => [{ address: "93.184.216.34" }];
-  let signalHeader = "ai-train=no, ai-input=no, search=no";
+  let signalHeader = "";
+  let read = 0;
+  let discarded = 0;
   const transport: DirectMarkdownTransport = async () => makeResponse(VALID_MARKDOWN, {
     headers: { "content-signal": signalHeader },
+    bodyText: async () => { read += 1; return VALID_MARKDOWN; },
+    onDiscard: () => { discarded += 1; },
   });
   const adapter = new DirectMarkdownAdapter(lookup, transport);
 
-  const restricted = await adapter.call(
-    "direct_markdown_fetch",
-    { url: "https://docs.example.com/restricted" },
-    "",
-    directConfig(),
-  ) as {
-    contentSignal?: string;
-    contentSignalDirectives?: Record<string, string>;
-    warnings?: string[];
-  };
-  assert.equal(restricted.contentSignal, "ai-train=no, ai-input=no, search=no");
-  assert.deepEqual(restricted.contentSignalDirectives, {
-    "ai-train": "no",
-    "ai-input": "no",
-    search: "no",
-  });
-  assert.equal(restricted.warnings?.length, 1);
-  assert.match(restricted.warnings?.[0] ?? "", /restricts ai-input and search/i);
+  const restrictions = ["ai-train=no, ai-input=no, search=no", "ai-input=no, ai-input=yes", "search=no"];
+  for (const header of restrictions) {
+    signalHeader = header;
+    await assert.rejects(
+      adapter.call("direct_markdown_fetch", { url: "https://docs.example.com/restricted" }, "", directConfig()),
+      (error: unknown) => error instanceof TargetPageError && error.pageStatus === 403 && /Content-Signal/.test(error.message),
+    );
+  }
+  assert.equal(read, 0);
+  assert.equal(discarded, restrictions.length);
 
   // Permitted ai-input=yes and search=yes emit directives without warnings.
   signalHeader = "ai-train=no, ai-input=yes, search=yes";
@@ -597,4 +598,5 @@ test("parseContentSignal and DirectMarkdownAdapter parse Content-Signal directiv
     search: "yes",
   });
   assert.equal(allowed.warnings, undefined);
+  assert.equal(read, 1);
 });

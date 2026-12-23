@@ -1,12 +1,14 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { InvalidRequestError, TargetPageError } from "../../errors.js";
-import { extractPageStatus } from "../../fetching.js";
+import { InvalidRequestError } from "../../errors.js";
 import type { ProviderConfig } from "../../types.js";
 import {
-  cleanHosts, collectValidatedUrls, endpointOf, formatExtractedPage, MAX_FETCH_URL_LENGTH, READ_ONLY_OPEN,
-  requestJson, searchTool, timeoutOf, type RestAdapter, type RestAdapterContext,
+  collectValidatedUrls, endpointOf, MAX_FETCH_URL_LENGTH, READ_ONLY_OPEN, requestJson, searchTool, timeoutOf,
+  type RestAdapter, type RestAdapterContext,
 } from "../base.js";
-import { arrayArg, normalizeItem, numberArg, objectRecord, stringArg, stringValue } from "../normalize.js";
+import {
+  buildTavilySearchBody, normalizeTavilySearchResults, parseTavilyExtractResponse, rethrowTargetUnsupported,
+  TAVILY_API_ROOT,
+} from "./tavily.js";
 
 const FETCH_TOOL: Tool = {
   name: "tavily_keyless_fetch",
@@ -50,49 +52,46 @@ export class TavilyKeylessAdapter implements RestAdapter {
       throw new InvalidRequestError(`Unknown Tavily Keyless tool: ${tool}`);
     }
     const search = tool === "tavily_keyless_search";
-    const limit = Math.min(20, Math.max(1, Math.round(numberArg(args, "limit", 6))));
     let body: Record<string, unknown>;
+    let limit = 6;
+    let includeRawContent = false;
+    let extractUrls: string[] = [];
     if (search) {
-      const includeDomains = cleanHosts(arrayArg(args, "includeDomains"));
-      const excludeDomains = cleanHosts(arrayArg(args, "excludeDomains"));
-      const searchDepth = stringArg(args, "searchDepth", "basic").trim() || "basic";
-      const topic = stringArg(args, "topic").trim();
-      const timeRange = stringArg(args, "timeRange").trim();
-      const language = stringArg(args, "language").trim();
-      body = {
-        query: stringArg(args, "query"),
-        max_results: limit,
-        search_depth: searchDepth,
-        ...(topic ? { topic } : {}),
-        ...(timeRange ? { time_range: timeRange } : {}),
-        ...(includeDomains.length ? { include_domains: includeDomains } : {}),
-        ...(excludeDomains.length ? { exclude_domains: excludeDomains } : {}),
-        ...(language ? { language } : {}),
+      const keylessArgs: Record<string, unknown> = {
+        query: args.query,
+        ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        ...(args.searchDepth !== undefined ? { searchDepth: args.searchDepth } : {}),
+        ...(args.topic === "general" || args.topic === "news" ? { topic: args.topic } : {}),
+        ...(args.timeRange !== undefined ? { timeRange: args.timeRange } : {}),
+        ...(args.includeDomains !== undefined ? { includeDomains: args.includeDomains } : {}),
+        ...(args.excludeDomains !== undefined ? { excludeDomains: args.excludeDomains } : {}),
+        ...(args.language !== undefined ? { language: args.language } : {}),
       };
+      const built = buildTavilySearchBody(keylessArgs, tool);
+      body = built.body;
+      limit = built.limit;
+      includeRawContent = built.includeRawContent;
     } else {
-      body = { urls: collectValidatedUrls(args, tool, 1), extract_depth: "basic", format: "markdown" };
+      extractUrls = collectValidatedUrls(args, tool, 1);
+      body = { urls: extractUrls, extract_depth: "basic", format: "markdown" };
     }
-    const data = await requestJson(endpointOf(config, "https://api.tavily.com", search ? "/search" : "/extract"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Tavily-Access-Mode": "keyless" },
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs: timeoutOf(config, search ? 15_000 : 30_000),
-      ...(context?.signal ? { signal: context.signal } : {}),
-    });
-    const results = Array.isArray(data.results) ? data.results : [];
-    if (search) return { items: results.slice(0, limit).map((row) => normalizeItem(row)) };
+    let data: Record<string, unknown>;
+    try {
+      data = await requestJson(endpointOf(config, TAVILY_API_ROOT, search ? "/search" : "/extract"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Tavily-Access-Mode": "keyless" },
+        body: JSON.stringify(body),
+      }, {
+        timeoutMs: timeoutOf(config, search ? 15_000 : 30_000),
+        ...(context?.signal ? { signal: context.signal } : {}),
+      });
+    } catch (error) {
+      if (!search) rethrowTargetUnsupported(error, "Tavily Keyless Extract", extractUrls);
+      throw error;
+    }
+    if (search) return { items: normalizeTavilySearchResults(data, limit, includeRawContent) };
 
-    const page = objectRecord(results[0]);
-    const text = stringValue(page.raw_content) ?? stringValue(page.markdown) ?? stringValue(page.content);
-    if (!text) {
-      const failures = Array.isArray(data.failed_results) ? data.failed_results : [];
-      const firstFailure = objectRecord(failures[0]);
-      const detail = stringValue(firstFailure.error) ?? stringValue(firstFailure.message) ?? "no content";
-      const pageStatus = extractPageStatus(firstFailure, detail);
-      throw new TargetPageError(`Tavily Keyless Extract could not read the target: ${detail}`, pageStatus);
-    }
-    const url = stringValue(page.url);
-    return { text: formatExtractedPage({ ...(url ? { url } : {}), body: text }) };
+    const parsed = parseTavilyExtractResponse(data, extractUrls, "Tavily Keyless Extract");
+    return { text: parsed.text };
   }
 }

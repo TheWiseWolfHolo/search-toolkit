@@ -1,6 +1,8 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { abortError, isAbortError } from "./errors.js";
+import { abortError, CapabilityGateError, isAbortError, isPolicyBlock, isSharedRateLimit, isTerminalPageError } from "./errors.js";
+import { eligibleSlots } from "./keys.js";
 import { cleanError, isToolErrorResult, result } from "./provenance.js";
+import { providerDefinitionFor } from "./providers/definitions.js";
 import { routeCallOptions } from "./routing-runner.js";
 import type { CallToolOptions, ProviderConfig, ToolBinding, ToolkitConfig } from "./types.js";
 
@@ -23,24 +25,42 @@ export async function runProbe(
   if (!config?.enabled) throw new Error(`Provider is not enabled: ${provider}`);
   const providerTools = Array.from(ctx.bindings.values()).filter((item) => item.provider === provider);
   const requested = typeof args.tool === "string" ? ctx.bindings.get(args.tool) : undefined;
+  if (args.tool !== undefined && !requested) throw new Error(`Unknown probe tool: ${String(args.tool)}`);
   const selected = requested
     ?? providerTools.find((item) => item.exposed.name === `${provider}_search`)
     ?? providerTools.find((item) => item.upstreamName === "search")
-    ?? providerTools.find((item) => /search/i.test(item.exposed.name))
-    ?? providerTools[0];
+    ?? providerTools.find((item) => /search/i.test(item.exposed.name));
   if (!selected || selected.provider !== provider) throw new Error(`No callable tool found for provider: ${provider}`);
   if (scope?.allowTool && !scope.allowTool(selected.exposed)) {
     throw new Error(`Tool ${selected.exposed.name} is not available for this token`);
+  }
+  if (selected.exposed.annotations?.readOnlyHint !== true || selected.exposed.annotations.destructiveHint === true) {
+    throw new CapabilityGateError("Rotation probes require a read-only retrieval tool");
   }
   // Each call is pinned to one slot, walking the pool, so sticky and drain pools are probed key by key.
   const requestedSlot = typeof args.slot === "number" && Number.isInteger(args.slot) ? args.slot : undefined;
   if (requestedSlot !== undefined && (requestedSlot < 0 || requestedSlot >= config.keys.length)) {
     throw new Error(`${provider} has no key slot ${requestedSlot}`);
   }
+  const probePolicy = providerDefinitionFor(provider, config)?.pool?.probe;
+  if (probePolicy) {
+    const toolAllowed = !probePolicy.allowedTools || (typeof args.tool === "string" && probePolicy.allowedTools.includes(args.tool));
+    if ((probePolicy.ownerOnly && scope?.isOwner === false)
+      || (probePolicy.requireExplicitSlot && requestedSlot === undefined)
+      || !toolAllowed) {
+      const label = providerDefinitionFor(provider, config)?.displayName ?? provider;
+      const toolHint = probePolicy.allowedTools?.length ? ` and tool ${probePolicy.allowedTools.join(" or ")}` : "";
+      throw new CapabilityGateError(`${label} probes require owner access, one explicit slot${toolHint}`);
+    }
+  }
+  const allowed = eligibleSlots(config, [selected.upstreamName, selected.exposed.name]);
+  if (allowed && (!allowed.length || (requestedSlot !== undefined && !allowed.includes(requestedSlot)))) {
+    throw new CapabilityGateError(`No permitted key slot for this probe of ${selected.exposed.name}`);
+  }
   const slots = requestedSlot !== undefined
     ? [requestedSlot]
     : config.keys.length
-      ? Array.from({ length: Math.min(Number(args.calls ?? config.keys.length), config.keys.length, 12) }, (_, index) => index)
+      ? (allowed ?? config.keys.map((_, slot) => slot)).slice(0, Math.min(Number(args.calls ?? config.keys.length), 12))
       : [undefined];
   const attempts: unknown[] = [];
   const effectiveArgs = ctx.validateArguments(selected.exposed, probeArguments(selected.exposed, String(args.query ?? ""), 1));
@@ -53,10 +73,13 @@ export async function runProbe(
     };
     try {
       const output = await selected.call(effectiveArgs, options);
+      if (signal?.aborted) throw abortError(signal.reason);
       attempts.push({ index: index + 1, ...(slot !== undefined ? { slot } : {}), ok: !isToolErrorResult(output), meta: extractMeta(output) });
+      if (isToolErrorResult(output)) break;
     } catch (error) {
       if (isAbortError(error, signal)) throw error;
       attempts.push({ index: index + 1, ...(slot !== undefined ? { slot } : {}), ok: false, error: cleanError(error) });
+      if (isPolicyBlock(error) || isSharedRateLimit(error) || isTerminalPageError(error)) break;
     }
   }
   return result({
@@ -69,8 +92,9 @@ export async function runProbe(
 
 export function extractMeta(value: unknown): unknown {
   if (!value || typeof value !== "object") return undefined;
-  const record = value as Record<string, unknown>;
-  return record._meta ?? record.structuredContent;
+  // A probe serializes this field into visible content. Never copy the upstream envelope.
+  const latencyMs = (value as { _meta?: { searchToolkit?: { latencyMs?: unknown } } })._meta?.searchToolkit?.latencyMs;
+  return typeof latencyMs === "number" ? { searchToolkit: { latencyMs } } : undefined;
 }
 
 export function probeArguments(tool: Tool, query: string, limit: number): Record<string, unknown> {

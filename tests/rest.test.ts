@@ -236,7 +236,7 @@ test("Grok adapter targets grok2api Console: default model, filter hints, citati
     assert.deepEqual((body.tools as Array<Record<string, unknown>>).map((tool) => tool.type), ["x_search"]);
 
     await new GrokAdapter().call("grok_web_x_search", { query: "q", depth: "max" }, "k", config);
-    assert.equal(body.model, "grok-4.20-multi-agent-0309");
+    assert.equal(body.model, "grok-4.20-multi-agent");
     assert.deepEqual(body.reasoning, { effort: "high" });
     await new GrokAdapter().call("grok_web_search", { query: "q", depth: "deep" }, "k", config);
     assert.deepEqual(body.reasoning, { effort: "low" });

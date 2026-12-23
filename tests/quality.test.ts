@@ -8,7 +8,7 @@ import { cacheKey, ResultCache } from "../src/cache.js";
 import { TargetPageError } from "../src/errors.js";
 import { cleanExcerpt, focusExcerpt, queryTerms } from "../src/excerpt.js";
 import { FetchCoordinator } from "../src/fetch-cache.js";
-import { isUsableFetchText, readableFetchOutput, truncateBody } from "../src/fetching.js";
+import { isUsableFetchResult, isUsableFetchText, readableFetchOutput, truncateBody } from "../src/fetching.js";
 import { canonicalUrl, dedupeItems, nearDuplicateKey } from "../src/merge.js";
 import { assessSearchScope, filterOutputByDomains, hasContextContent } from "../src/result-postprocess.js";
 import { extractUpstreamSearchItems } from "../src/rest/normalize.js";
@@ -82,6 +82,10 @@ test("AnySearch Markdown results are parsed into items with dates", () => {
     { title: "深圳地铁16号线二期年内开通", url: "https://www.lg.gov.cn/a.html", text: "工程将于年内开通", date: "Aug 25, 2025" },
     { title: "Second", url: "https://example.com/b", text: "body text" },
   ]);
+  const current = extractUpstreamSearchItems("search", {
+    content: [{ type: "text", text: "### 1. Test\n- **URL**: https://example.com/a\n- **Published**: 2026-12-04\n- New text" }],
+  });
+  assert.deepEqual(current, [{ title: "Test", url: "https://example.com/a", text: "New text", date: "2026-12-04" }]);
 });
 
 test("cache keys ignore argument order and undefined fields", () => {
@@ -217,6 +221,17 @@ test("Octen sends its native filters, restores spacing, and treats a business er
     assert.deepEqual(bodies[0], { query: "pier", count: 3, include_domains: ["example.com"], language: ["zh"], time_range: "week" });
     assert.equal(result.items[0]?.text, "Reopened in 2016. It hosts a dinner.");
     assert.equal(result.items[0]?.date, "2024-10-15");
+    reply = {
+      code: 0,
+      data: { results: [], subjects: [{ url: "https://omitted.example/forbidden" }] },
+      meta: { usage: { num_search_queries: 1, full_content_extra_count: 0 } },
+    };
+    const scoped = await adapter.call("octen_news_search", {
+      query: "pier", includeDomains: ["example.com"], subjects: true,
+    }, "k", config) as Json;
+    assert.deepEqual(bodies[1]?.subjects, { enable: false });
+    assert.equal(scoped.subjects, undefined);
+    assert.deepEqual(scoped.usage, { num_search_queries: 1, full_content_extra_count: 0 });
     reply = { code: 403, msg: "Insufficient balance in account" };
     await assert.rejects(adapter.call("octen_search", { query: "pier" }, "k", config), (error: { status?: number }) => error.status === 402);
   } finally {
@@ -228,8 +243,12 @@ test("search_images searches by image through Google Lens and explains an empty 
   const { imageCandidates } = await import("../src/routes.js");
   assert.deepEqual(imageCandidates({ imageUrl: " https://example.com/a.jpg ", limit: 5 }), [
     { name: "serper_lens", nativeArguments: { url: "https://example.com/a.jpg", limit: 5 } },
+    { name: "octen_image_search", nativeArguments: { imageUrl: "https://example.com/a.jpg", limit: 5 } },
   ]);
-  assert.equal(imageCandidates({ query: "pier" })[0]?.name, "brave_image_search");
+  assert.equal(imageCandidates({ query: "pier" })[0]?.name, "parallel_image_search");
+  assert.equal(imageCandidates({ query: "码头" })[0]?.name, "serper_images");
+  assert.equal(imageCandidates({ query: "pier", language: "en" })[0]?.name, "brave_image_search");
+  assert.equal(imageCandidates({ query: "pier", safesearch: "strict" })[0]?.name, "brave_image_search");
   const { SerperAdapter, LENS_NO_MATCHES } = await import("../src/rest/providers/serper.js");
   const original = globalThis.fetch;
   const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
@@ -261,22 +280,29 @@ test("search_images searches by image through Google Lens and explains an empty 
   }
 });
 
-test("a time-bounded request sends Exa to its advanced tool with a publish-date filter", (t) => {
+test("a time-bounded request sends Exa to native exa_search and legacy advanced tool with a publish-date filter", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-10-15T12:00:00Z") });
   const since = "2026-10-08";
   const official = autoCandidates("official", "balanced", { query: "Node.js release schedule", freshness: "week" });
-  assert.equal(official[0]?.name, "exa_web_search_advanced_exa");
+  assert.equal(official[0]?.name, "exa_search");
   assert.equal(official[0]?.nativeArguments?.startPublishedDate, since);
-  assert.equal(official[0]?.nativeArguments?.objective, undefined);
+  assert.equal(official[1]?.name, "exa_web_search_advanced_exa");
+  assert.equal(official[1]?.nativeArguments?.startPublishedDate, since);
+  assert.equal(official[1]?.nativeArguments?.objective, undefined);
   const scholarMax = autoCandidates("scholar", "max", { query: "retrieval augmented generation", freshness: "year" });
-  assert.equal(scholarMax[0]?.name, "exa_web_search_advanced_exa");
+  assert.equal(scholarMax[0]?.name, "exa_search");
   assert.equal(scholarMax[0]?.nativeArguments?.type, "auto");
   assert.equal(scholarMax[0]?.nativeArguments?.category, "publication");
   assert.equal(scholarMax[0]?.nativeArguments?.startPublishedDate, "2025-10-15");
-  assert.equal(scholarMax[0]?.nativeArguments?.objective, undefined);
+  assert.equal(scholarMax[1]?.name, "exa_web_search_advanced_exa");
+  assert.equal(scholarMax[1]?.nativeArguments?.startPublishedDate, "2025-10-15");
+  assert.equal(scholarMax[1]?.nativeArguments?.objective, undefined);
   const plain = autoCandidates("scholar", "max", { query: "retrieval augmented generation" });
-  assert.equal(plain[0]?.name, "exa_web_search_exa");
-  assert.equal(plain[0]?.nativeArguments?.startPublishedDate, undefined);
+  assert.equal(plain[0]?.name, "parallel_search");
+  const exa = plain.find((candidate) => candidate.name === "exa_web_search_exa");
+  assert.ok(exa);
+  assert.equal(exa.nativeArguments?.startPublishedDate, undefined);
+  assert.match(String(exa.nativeArguments?.objective), /retrieval augmented generation/);
 });
 
 function assertNoLoneSurrogates(value: string): void {
@@ -386,6 +412,17 @@ test("isUsableFetchText rejects 2-4KB Cloudflare/WAF interstitials while passing
   ].join("\n");
   assert.ok(wafPage.length > 1_500 && wafPage.length < 6_000);
   assert.equal(isUsableFetchText(wafPage), false);
+  const paddedChallenge = `Verify you are human${" ".repeat(6_000)}Checking if the site connection is secure.`;
+  assert.equal(isUsableFetchText(paddedChallenge), false);
+  assert.throws(
+    () => isUsableFetchResult({ content: [{ type: "text", text: paddedChallenge }] }),
+    (error: unknown) => error instanceof TargetPageError && error.pageStatus === 403,
+  );
+  const short = { content: [{ type: "text", text: "Dummy PDF file" }] };
+  assert.equal(isUsableFetchResult(short, "https://example.com/document.pdf"), true);
+  assert.equal(isUsableFetchResult(short, "https://example.com/page"), false);
+  assert.equal(isUsableFetchText("No content found", "https://example.com/document.pdf"), false);
+  assert.equal(isUsableFetchText("本次系统维护已经结束。"), true);
 
   const realArticle = [
     "# Debugging HTTP Clients Behind Edge Firewalls",
@@ -704,6 +741,18 @@ test("FetchCoordinator never overwrites wider or uncapped cache entries with nar
     const raceKey = cacheKey("fetch_auto:v3", { url: "https://guard.example/race", quality: "balanced", keylessPolicy: "standard" });
     const stored = cache.get(raceKey)?.value as { requestChars?: number; providerCapped?: boolean };
     assert.ok((stored.requestChars ?? 0) >= 3_001, "wider capped cache entry must survive a slower narrower finish");
+
+    // A delayed uncapped response must not roll the snapshot back to an older document.
+    const raceUrl = "https://guard.example/uncapped-race";
+    const earlier = coordinator.fetchSingleUrl(raceUrl, "balanced", 500, {}, false,
+      () => new Promise((resolve) => { resolveNarrow = resolve; }));
+    const later = coordinator.fetchSingleUrl(raceUrl, "balanced", 1_000, {}, false, async () => makeOutput("you", "new text ".repeat(150)));
+    await later;
+    resolveNarrow(makeOutput("you", "old text ".repeat(150)));
+    await earlier;
+    const newest = await coordinator.fetchSingleUrl(raceUrl, "balanced", 500, {}, false,
+      async () => { throw new Error("expected a cache hit"); }) as { content: Array<{ text: string }> };
+    assert.match(newest.content[1]?.text ?? "", /^new text/);
   } finally {
     cache.close();
     db.close();
@@ -712,6 +761,19 @@ test("FetchCoordinator never overwrites wider or uncapped cache entries with nar
 });
 
 test("quote checks ignore missing fields and domain filters preserve Brave grounding metadata", () => {
+  const highlights = extractUpstreamSearchItems("web_search_advanced_exa", {
+    structuredContent: { results: [
+      { title: "Spec", url: "https://a.example/doc", highlights: ["first paragraph", "next section"] },
+      { title: "Spec", url: "https://b.example/doc", highlights: ["paragraph next"] },
+    ] },
+  }, "exa");
+  assert.equal(highlights?.[0]?.text, "first paragraph\nnext section");
+  assert.deepEqual(highlights?.[0]?.highlights, ["first paragraph", "next section"]);
+  const exact = assessSearchScope({ structuredContent: { data: { items: highlights } } }, ["paragraph next"], undefined, true) as {
+    structuredContent: { data: { items: Array<{ url: string }> } };
+  };
+  assert.deepEqual(exact.structuredContent.data.items.map((item) => item.url), ["https://b.example/doc"]);
+
   const exactOutput = {
     content: [
       { type: "text", text: JSON.stringify({ searchToolkitRoute: { provider: "exa", tool: "exa_web_search_advanced_exa" } }) },

@@ -75,9 +75,9 @@ test("duplicate keys are caught across string and object forms; bad fields are r
   assert.throws(() => normalizeConfig(base([{ tier: "free" }])), /string key/);
 });
 
-test("fetch chains move past Exa crawl codes and Firecrawl unsupported sites", () => {
+test("fetch chains stop on Exa access denial but can switch readers for unsupported formats", () => {
   const exa = (code: string) => new ToolResultError(`Error fetching URL(s): https://example.com/a: ${code}`, []);
-  assert.equal(isPageFailure(exa("CRAWL_HTTP_403")), true);
+  assert.equal(isPageFailure(exa("CRAWL_HTTP_403")), false);
   assert.equal(isPageFailure(exa("CRAWL_EMPTY_CONTENT")), true);
   assert.equal(isPageFailure(exa("CRAWL_UNKNOWN_ERROR")), true);
   assert.equal(isPageFailure(exa("CRAWL_HTTP_404")), false, "a missing page stays missing");

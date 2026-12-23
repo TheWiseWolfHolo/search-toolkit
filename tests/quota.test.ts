@@ -33,9 +33,9 @@ function mcpProvider(overrides: Partial<ProviderConfig> = {}): ProviderConfig {
   };
 }
 
-test("QUOTA_ENDPOINTS covers all 8 billing providers and enforces redirect: error with expected headers and units", async () => {
+test("QUOTA_ENDPOINTS covers all ten billing providers with expected headers and units and refuses redirects", async () => {
   assert.deepEqual(Object.keys(QUOTA_ENDPOINTS).sort(), [
-    "deepseek", "firecrawl", "linkup", "serper", "tavily", "tinyfish", "vercel_gateway", "you",
+    "deepseek", "firecrawl", "keenable", "linkup", "monid", "serper", "tavily", "tinyfish", "vercel_gateway", "you",
   ]);
 
   const original = globalThis.fetch;
@@ -61,6 +61,18 @@ test("QUOTA_ENDPOINTS covers all 8 billing providers and enforces redirect: erro
       });
     }
     if (url.includes("api.linkup.so/v1/credits/balance")) return Response.json({ balance: 1.5 });
+    if (url.includes("api.keenable.ai/v1/billing")) {
+      return Response.json({
+        account: {
+          plan: { monthly_credit_usd: 400 },
+          balance: { available: { amount: 382.5, currency: "USD" } },
+          billing_period: { end: "2027-01-01T00:00:00Z" },
+        },
+      });
+    }
+    if (url === "https://api.monid.ai/v1/wallet/balance") {
+      return Response.json({ balance: { value: "0.125000" }, held: { value: "0.003000" } });
+    }
     if (url.includes("api.you.com/v1/billing/account_balance")) {
       return Response.json({ data: { attributes: { balance: 1234 } } });
     }
@@ -109,6 +121,24 @@ test("QUOTA_ENDPOINTS covers all 8 billing providers and enforces redirect: erro
     assert.equal(linkup.remaining, 1.5);
     assert.equal(linkup.unit, "USD");
     assert.equal(linkup.lowBalance, true); // < $2
+
+    const keenable = (await readQuota("keenable", restProvider("keenable")))[0]!;
+    assert.equal(keenable.ok, true);
+    assert.equal(keenable.remaining, 382.5);
+    assert.equal(keenable.planLimit, 400);
+    assert.equal(keenable.billingPeriodEnd, "2027-01-01T00:00:00Z");
+    assert.equal(keenable.unit, "USD");
+    assert.equal(keenable.lowBalance, false);
+    assert.equal(requests.at(-1)?.url, "https://api.keenable.ai/v1/billing");
+    assert.equal(requests.at(-1)?.headers.get("x-api-key"), "sk-quota-key-1234567890");
+
+    const monid = (await readQuota("monid", restProvider("monid")))[0]!;
+    assert.equal(monid.ok, true);
+    assert.equal(monid.remaining, 0.125);
+    assert.equal(monid.quota?.held, 0.003);
+    assert.equal(monid.unit, "USD");
+    assert.equal(requests.at(-1)?.url, "https://api.monid.ai/v1/wallet/balance");
+    assert.equal(requests.at(-1)?.headers.get("authorization"), "Bearer sk-quota-key-1234567890");
 
     const you = (await readQuota("you", restProvider("you")))[0]!;
     assert.equal(you.ok, true);

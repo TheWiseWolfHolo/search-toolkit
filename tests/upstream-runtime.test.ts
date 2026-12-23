@@ -419,7 +419,7 @@ test("remote_mcp supports bearer, header, query, and keyless auth plus paginated
   }
 });
 
-test("remote_mcp enforces integration.timeoutMs, protects fetch keys on 401/429, maps Firecrawl index_daily_limit to 402, and defers dropClient while sibling calls are inFlight", async () => {
+test("remote_mcp enforces integration.timeoutMs, protects fetch keys on 401/429 and shared index limits, and defers dropClient while sibling calls are inFlight", async () => {
   let flakyAttempts = 0;
   let nonIdempotentAttempts = 0;
   let rpcFetchCalls = 0;
@@ -528,7 +528,7 @@ test("remote_mcp enforces integration.timeoutMs, protects fetch keys on 401/429,
       await fetcher.close();
     }
 
-    // 3. Firecrawl structuredKeyFault maps index_daily_limit -> 402 exhausted and retries key 2.
+    // 3. A shared Firecrawl index limit cannot be retried on another key.
     const firecrawl = new UpstreamMcpProvider("firecrawl", {
       enabled: true,
       auto: ["search"],
@@ -539,12 +539,13 @@ test("remote_mcp enforces integration.timeoutMs, protects fetch keys on 401/429,
       const tools = await firecrawl.discover();
       const fcSearch = firecrawl.bindingsFor(tools).find((b) => b.upstreamName === "firecrawl_search");
       assert.ok(fcSearch);
-      const res = await fcSearch.call({});
-      assert.match(bodyText(res), /ok:fc-key-2/);
+      await assert.rejects(fcSearch.call({}), /index_daily_limit/);
       const fcStatus = rotation.status("firecrawl", ["fc-key-1", "fc-key-2"]);
-      assert.equal(fcStatus.keys[0]?.status.status, "exhausted");
+      assert.equal(fcStatus.keys[0]?.status.status, "healthy");
+      assert.equal(fcStatus.keys[0]?.status.failures, 0);
       assert.equal(fcStatus.keys[0]?.status.last_http_status, 402);
       assert.equal(fcStatus.keys[1]?.status.status, "healthy");
+      assert.equal(fcStatus.keys[1]?.status.requests, 0);
     } finally {
       await firecrawl.close();
     }

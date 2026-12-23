@@ -1,4 +1,5 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { PROVIDER_DEFINITIONS } from "./providers/definitions.js";
 
 const READ_ONLY_OPEN = { readOnlyHint: true, destructiveHint: false, openWorldHint: true } as const;
 
@@ -24,7 +25,7 @@ export const STATUS_TOOL: Tool = {
 export const AUTO_TOOL: Tool = {
   name: "search_auto",
   title: "Search with the recommended provider",
-  description: "Quality-first web search that picks the best enabled provider by mode, quality, and query language; Chinese queries use Chinese-market settings. Repeats within a few minutes are served from cache and marked cached. balanced suits routine work; max uses deeper retrieval for complex or multi-hop questions. Supports domain filtering, time windows, per-result excerpt budgets, and crossCheck=true across independent indexes. Never selects Doubao, research, crawl, or agentic tools.",
+  description: "Search the web for citable links and passages. Routes by intent, language, health and renewable quota. Use fetch_auto on a result when exact wording matters. Cached results are marked.",
   inputSchema: {
     type: "object",
     properties: {
@@ -32,13 +33,12 @@ export const AUTO_TOOL: Tool = {
       mode: {
         type: "string",
         enum: ["general", "exact", "current", "official", "context", "scholar", "code"],
-        default: "general",
-        description: "exact: quoted strings and error messages; current: news (past week by default); official: vendor or government sites; context: grounding chunks; scholar: papers (call serper_scholar directly when citation counts are required); code: repositories and code examples",
+        description: "Omit for intent detection. Choose exact for error strings, current for news, official for primary sites, context for passages, scholar for papers, code for repositories.",
       },
       quality: {
         type: "string",
         enum: ["balanced", "max"],
-        description: "Omit to use the server's active routing preset. balanced uses fast low-cost settings; max selects deeper retrieval (Exa Auto/highlights, Parallel Advanced, DeepSeek needContent, Brave extra snippets/8k context, You.com highlights+pro knowledge, Octen premier, Tavily Advanced)",
+        description: "Omit for server preset. max requests deeper retrieval and longer excerpts.",
       },
       freshness: {
         type: "string",
@@ -91,7 +91,7 @@ export const AUTO_TOOL: Tool = {
 export const IMAGES_TOOL: Tool = {
   name: "search_images",
   title: "Search for images",
-  description: "Find images by text (`query`: Brave Images, then Serper Google Images and Parallel), or by image (`imageUrl`: Google Lens reverse search for pages showing the same or a similar picture, to identify it or trace where it came from). Provide either `query` or `imageUrl` (not both). Returns image URLs, source pages, and publishers. imageUrl must be publicly reachable; local files are not supported.",
+  description: "Find images by query or trace a public imageUrl with reverse search. Returns image and source-page URLs. Supply one input.",
   inputSchema: {
     type: "object",
     properties: {
@@ -109,7 +109,7 @@ export const IMAGES_TOOL: Tool = {
 export const FETCH_TOOL: Tool = {
   name: "fetch_auto",
   title: "Read one or more known URLs",
-  description: "Fetch the readable content of one known URL (`url`) or up to 5 URLs concurrently (`urls`) through enabled page readers (always trying zero-cost Direct Markdown first when enabled), falling back when a reader returns nothing usable or hits a challenge wall. Supports `offset` pagination and `section` filtering for large pages. quality=max leads after Direct Markdown with JavaScript-rendered readers (Firecrawl, TinyFish).",
+  description: "Read one known URL or up to five pages. Use section for targeted reading. Follow nextOffset and continuation together. Stop on access refusal. A partial response may omit content.",
   inputSchema: {
     type: "object",
     properties: {
@@ -192,19 +192,6 @@ export const MANAGEMENT_TOOL_NAMES = new Set([
  * exposed directly in the curated profile. Redundant fetch wrappers and heavy async research/agent
  * jobs remain callable via provider_tools + provider_call without inflating curated tool-list tokens.
  */
-export const CURATED_SPECIALIST_TOOLS = new Set([
-  "brave_llm_context",
-  "parallel_search",
-  "you_search",
-  "deepseek_search",
-  "vercel_deepseek_search",
-  "vercel_parallel_fast",
-  "serper_scholar",
-  "exa_web_search_advanced_exa",
-  "grok_x_search",
-  "grok_web_x_search",
-  "doubao_search",
-  "anysearch_batch_search",
-  "firecrawl_firecrawl_map",
-  "firecrawl_firecrawl_crawl",
-]);
+export const CURATED_SPECIALIST_TOOLS = new Set(
+  Object.values(PROVIDER_DEFINITIONS).flatMap((def) => def.routing?.curatedTools ?? []),
+);

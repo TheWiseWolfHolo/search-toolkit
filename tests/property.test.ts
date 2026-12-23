@@ -87,7 +87,7 @@ property("failure matrix preserves cancellation, key attribution, and retry guar
   const genericKinds = {
     400: "invalid_request", 401: "key_auth", 402: "quota_exhausted", 403: "key_auth", 404: "invalid_request",
     408: "timeout", 410: "transient_upstream", 422: "invalid_request", 425: "transient_upstream", 429: "rate_limit",
-    432: "quota_exhausted", 433: "quota_exhausted", 434: "rate_limit", 451: "transient_upstream",
+    432: "policy_block", 433: "policy_block", 434: "shared_rate_limit", 451: "policy_block",
     500: "transient_upstream", 502: "transient_upstream", 503: "transient_upstream",
   } as Record<number, ReturnType<typeof classifyFailure>["kind"]>;
   const quiet = { benchKey: false, retryNextKey: false, failoverProvider: false, penalizeProvider: false };
@@ -113,7 +113,7 @@ property("failure matrix preserves cancellation, key attribution, and retry guar
             assert.equal(shouldFailoverProvider(error), classifyFailure(error).failoverProvider);
             if (!callerAborted && bodyClass === "generic") {
               assert.equal(classified.kind, status === undefined ? "tool_error" : genericKinds[status]);
-              assert.equal(classified.failoverProvider, status !== undefined && ![400, 404, 410, 422].includes(status));
+              assert.equal(classified.failoverProvider, idempotent && status !== undefined && ![400, 404, 410, 422, 432, 433, 451].includes(status));
             }
             if (classified.kind === "quota_exhausted") assert.deepEqual(flags, { exhausted: true });
             if (classified.kind === "plan_limit") assert.deepEqual(flags, { planLimit: true });
@@ -121,14 +121,19 @@ property("failure matrix preserves cancellation, key attribution, and retry guar
               assert.equal(classified.kind, "caller_abort");
               assert.deepEqual(actions(classified), quiet);
               assert.deepEqual(flags, {});
-            } else if (bodyClass === "policyBlock" && status === 403) {
+            } else if (classified.kind === "shared_rate_limit") {
+              assert.equal(classified.benchKey, false);
+              assert.equal(classified.retryNextKey, false);
+              assert.deepEqual(flags, { nonKeyError: true });
+            } else if ((bodyClass === "policyBlock" && status === 403) || (bodyClass !== "targetPage" && (status === 433 || status === 451))) {
               assert.equal(classified.kind, "policy_block");
               assert.deepEqual(actions(classified), quiet);
               assert.deepEqual(flags, { nonKeyError: true });
               assert.equal(shouldFailoverProvider(error), false);
             } else if (error instanceof TargetPageError) {
               assert.equal(classified.kind, "target_page");
-              assert.deepEqual(actions(classified), { ...quiet, failoverProvider: status !== 404 && status !== 410 });
+              const terminal = status !== undefined && [401, 403, 404, 410, 429, 451].includes(status);
+              assert.deepEqual(actions(classified), { ...quiet, failoverProvider: idempotent && !terminal });
               assert.deepEqual(flags, { nonKeyError: true });
             } else if (status !== undefined && status >= 500 && !idempotent) {
               assert.equal(classified.retryNextKey, false);
@@ -154,7 +159,8 @@ property("failure matrix preserves cancellation, key attribution, and retry guar
       sample({ error: message, intent, idempotent: false });
       const failure = classifyFailure(new Error(message), { intent, signal: active, idempotent: false });
       assert.equal(failure.retryNextKey, false);
-      assert.equal(failure.failoverProvider, true);
+      assert.equal(failure.failoverProvider, false);
+      assert.equal(classifyFailure(new Error(message), { intent, signal: active, idempotent: true }).failoverProvider, true);
     }
   }
 });
@@ -165,9 +171,13 @@ type Slot = {
   strikes: number;
   last_penalty_at: number | null;
   probe_until: number | null;
+  health_version: number;
+  health_changed_at: number | null;
+  quota_checked_at: number | null;
 };
 const healthySlot = (): Slot => ({
   status: "healthy", cooldown_until: null, strikes: 0, last_penalty_at: null, probe_until: null,
+  health_version: 0, health_changed_at: null, quota_checked_at: null,
 });
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -183,8 +193,18 @@ property("rotation agrees with a seeded state machine across all strategies", (t
   const store = new RotationStore(":memory:");
   t.after(() => store.close());
   const read = store.database().prepare(
-    "SELECT status, cooldown_until, strikes, last_penalty_at, probe_until FROM key_state WHERE provider = ? AND fp = ?",
+    "SELECT status, cooldown_until, strikes, last_penalty_at, probe_until, health_version, health_changed_at, quota_checked_at FROM key_state WHERE provider = ? AND fp = ?",
   );
+  function changeHealth(row: Slot, status: Slot["status"]) {
+    row.health_version += 1;
+    row.health_changed_at = now;
+    row.probe_until = null;
+    row.status = status;
+    if (status === "healthy") {
+      row.cooldown_until = null;
+      row.strikes = 0;
+    }
+  }
   const keys = ["test-slot-1", "test-slot-2", "test-slot-3", "test-slot-4"];
   const strategies: KeyStrategy[] = ["round_robin", "sticky", "drain"];
   for (const strategy of strategies) {
@@ -237,8 +257,10 @@ property("rotation agrees with a seeded state machine across all strategies", (t
           if (lease !== undefined) {
             coverage.canaryLeases += 1;
             selected.probe_until = lease;
+            selected.health_version += 1;
             leases.push(chosen);
           }
+          assert.equal(chosen.healthVersion, selected.health_version);
           if (!eligible || eligible.length === keys.length) {
             if (strategy === "sticky") cursor = expected;
             if (strategy === "round_robin") cursor = (expected + 1) % keys.length;
@@ -255,14 +277,13 @@ property("rotation agrees with a seeded state machine across all strategies", (t
         if (op === "quotaAuth") store.recordQuotaAuthError(provider, selection.key, status, "advisory billing error");
         else store.record(selection, { ok, latencyMs: 1, httpStatus: status, planLimit, nonKeyError, preserveExhausted: kind === "preserveExhausted" });
 
-        state.probe_until = null;
         if (!nonKeyError && now - (state.last_penalty_at ?? now) > 24 * HOUR) state.strikes = 0;
         if (ok && !(kind === "preserveExhausted" && before.status === "exhausted")) {
-          Object.assign(state, healthySlot(), { last_penalty_at: before.last_penalty_at });
+          if (before.status !== "healthy") changeHealth(state, "healthy");
         } else if (status !== 500) {
           const penalty = testPenalties[status];
           const until = now + penalty.windows[Math.min(state.strikes, 2)]!;
-          state.status = penalty.status;
+          changeHealth(state, penalty.status);
           state.strikes += 1;
           state.cooldown_until = op === "quotaAuth" ? Math.max(before.cooldown_until ?? 0, until) : until;
           state.last_penalty_at = now;
@@ -274,14 +295,17 @@ property("rotation agrees with a seeded state machine across all strategies", (t
         const readStartedAt = (before.last_penalty_at ?? now) + (step === 1 || random.coin() ? -1 : 1);
         sample({ strategy, step, op, slot, now, before, remaining, exhaustOnZero, preserveStatusOnPositive, readStartedAt });
         store.recordQuota(provider, selection.key, remaining, { exhaustOnZero, preserveStatusOnPositive, readStartedAt });
-        if (remaining === 0 && exhaustOnZero && before.status !== "disabled") {
-          Object.assign(state, {
-            status: "exhausted", cooldown_until: Math.max(before.cooldown_until ?? 0, now + 6 * HOUR),
-            last_penalty_at: now, probe_until: null, strikes: Math.max(1, before.strikes),
-          });
+        const checkedAt = Math.min(readStartedAt, now);
+        const current = checkedAt >= Math.max(before.health_changed_at ?? 0, before.quota_checked_at ?? 0);
+        state.quota_checked_at = Math.max(before.quota_checked_at ?? 0, checkedAt);
+        if (remaining === 0 && exhaustOnZero && current && (before.status === "healthy" || before.status === "exhausted")) {
+          changeHealth(state, "exhausted");
+          state.cooldown_until = Math.max(before.cooldown_until ?? 0, now + 6 * HOUR);
+          state.last_penalty_at = now;
+          state.strikes = Math.max(1, before.strikes);
         } else if (remaining > 0 && before.status === "exhausted" && !preserveStatusOnPositive) {
-          if (readStartedAt >= (before.last_penalty_at ?? 0)) {
-            Object.assign(state, healthySlot(), { last_penalty_at: before.last_penalty_at });
+          if (current) {
+            changeHealth(state, "healthy");
           } else {
             coverage.stalePositive += 1;
           }
@@ -290,13 +314,18 @@ property("rotation agrees with a seeded state machine across all strategies", (t
         const lease = leases.length ? random.pick(leases) : selection;
         store.releaseProbeLease(lease);
         const row = model[lease.slot]!;
-        if (row.probe_until === lease.probeUntil) row.probe_until = null;
+        if (row.probe_until === lease.probeUntil && row.health_version === lease.healthVersion) {
+          row.probe_until = null;
+          row.health_version += 1;
+        }
       } else if (op === "reset") {
         const resetSlot = random.coin() ? slot : undefined;
         store.reset(provider, keys, resetSlot);
         for (const index of resetSlot === undefined ? slots : [resetSlot]) {
           const row = model[index]!;
-          Object.assign(row, healthySlot(), { last_penalty_at: row.last_penalty_at });
+          if (row.status !== "healthy" || row.probe_until !== null || row.cooldown_until !== null || row.strikes > 0) {
+            changeHealth(row, "healthy");
+          }
         }
       } else {
         now += step === 2 ? HOUR : step === 5 ? 6 * MINUTE : step === 8 ? 25 * HOUR : random.pick([1, 30_001, MINUTE, HOUR, 25 * HOUR]);

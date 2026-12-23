@@ -3,7 +3,8 @@ import type { KeylessPolicy } from "./config.js";
 import { abortError } from "./errors.js";
 import { selectedText, truncateBody, type TruncateOptions } from "./fetching.js";
 import { updateAutoMetadata } from "./provenance.js";
-import { succeeded } from "./result-postprocess.js";
+import { DERIVED_CAPPED_FETCH_PROVIDERS } from "./providers/definitions.js";
+import { payloadRecordOf, succeeded } from "./result-postprocess.js";
 import type { AutoQuality } from "./routes.js";
 import { Singleflight } from "./singleflight.js";
 import type { RoutingPreset } from "./types.js";
@@ -12,10 +13,11 @@ export interface FetchCacheEntry {
   output?: unknown;
   requestChars?: number;
   providerCapped?: boolean;
+  startedUs?: number;
 }
 
 /** Fetch providers that accept and enforce a max-characters cap on their response. */
-export const CAPPED_FETCH_PROVIDERS = new Set(["exa", "parallel"]);
+export const CAPPED_FETCH_PROVIDERS: ReadonlySet<string> = DERIVED_CAPPED_FETCH_PROVIDERS;
 
 interface FetchInflightEntry {
   requestChars: number;
@@ -47,10 +49,12 @@ export function markCached(output: unknown, ageMs: number, preset?: RoutingPrese
  */
 export class FetchCoordinator {
   private readonly inflight = new Map<string, FetchInflightEntry>();
+  private latestStartUs = 0;
 
   constructor(
     private readonly cache: ResultCache | undefined,
     private readonly fetchTtlMs: number,
+    private readonly isProviderCapped: (provider: string) => boolean = (provider) => CAPPED_FETCH_PROVIDERS.has(provider),
   ) {}
 
   async fetchSingleUrl(
@@ -85,13 +89,16 @@ export class FetchCoordinator {
     const activeFetch = this.inflight.get(key);
     let tracker = activeFetch;
     if (!tracker || tracker.requestChars < requestChars) {
+      // Compare dispatch times across instances in the same host's cache. Break local clock ties in request order.
+      const startedUs = Math.max(this.latestStartUs + 1, Math.round((performance.timeOrigin + performance.now()) * 1000));
+      this.latestStartUs = startedUs;
       const flight = new Singleflight(async (sharedSignal) => {
         const output = await runChainForChars(requestChars, sharedSignal);
         const readable = succeeded(output);
         const provider = (output as { structuredContent?: { route?: { provider?: string } } })?.structuredContent?.route?.provider;
-        const providerCapped = provider ? CAPPED_FETCH_PROVIDERS.has(provider) : true;
-        if (readable && !sharedSignal.aborted) {
-          this.writeCacheIfWider(key, { output, requestChars, providerCapped });
+        const providerCapped = provider ? this.isProviderCapped(provider) : true;
+        if (readable && !sharedSignal.aborted && payloadRecordOf(output)?.truncated !== true) {
+          this.writeCacheIfWider(key, { output, requestChars, providerCapped, startedUs });
         }
         return { output, readable, providerCapped };
       }, () => {
@@ -102,19 +109,146 @@ export class FetchCoordinator {
     }
     const { output, readable, providerCapped } = await tracker.flight.join(signal);
     const scoped = policy ? updateAutoMetadata(output, { preset: policy.preset === "balanced" ? undefined : policy.preset }) : output;
+    const prefixOnly = payloadRecordOf(output)?.truncated === true;
     return truncateBody(scoped, maxChars, truncateOpts, readable ? "readable" : "partial", {
-      ...hintContext, previous: cached?.output, fullDocument: !providerCapped,
+      ...hintContext, previous: cached?.output, fullDocument: !providerCapped && !prefixOnly, prefixOnly,
     });
   }
 
-  private writeCacheIfWider(key: string, next: FetchCacheEntry): void {
-    if (next.providerCapped === false) {
-      this.cache?.set(key, next, this.fetchTtlMs);
-      return;
+  /**
+   * Coordinates multi-URL batch fetching:
+   * 1. Serves per-URL cache hits immediately.
+   * 2. Joins any already in-flight single-URL fetches whose budget covers the request.
+   * 3. Dispatches all remaining uncached URLs through `runBatchUncached` (which uses native batch APIs),
+   *    caching each readable page under the exact same single-URL cache key so later pagination/section reads hit cache.
+   */
+  async fetchBatchUrls(
+    urls: string[],
+    quality: AutoQuality,
+    perUrlChars: number,
+    truncateOpts: TruncateOptions,
+    runBatchUncached: (
+      uncachedUrls: string[],
+      requestChars: number,
+      signal: AbortSignal,
+    ) => Promise<Map<string, PromiseSettledResult<unknown>>>,
+    signal?: AbortSignal,
+    policy?: { keylessPolicy: KeylessPolicy; preset: RoutingPreset; sourcesForUrl?: (url: string) => string[] },
+  ): Promise<PromiseSettledResult<unknown>[]> {
+    if (signal?.aborted) throw abortError(signal.reason);
+    const baseChars = Math.max(500, (truncateOpts.offset ?? 0) + perUrlChars + 1);
+    const requestChars = truncateOpts.section ? Math.max(baseChars, 100_000) : baseChars;
+    const outcomes = new Map<string, PromiseSettledResult<unknown>>();
+    const inflightJoins: Array<Promise<void>> = [];
+    const uncachedUrls: string[] = [];
+    const cacheKeys = new Map<string, string>();
+    const previousCached = new Map<string, unknown>();
+
+    for (const url of urls) {
+      const hintContext = {
+        url,
+        isBatch: true,
+        ...(truncateOpts.section ? { section: truncateOpts.section } : {}),
+      };
+      const key = cacheKey("fetch_auto:v3", {
+        url,
+        quality,
+        sources: policy?.sourcesForUrl?.(url),
+        keylessPolicy: policy?.keylessPolicy ?? "standard",
+      });
+      cacheKeys.set(url, key);
+      const hit = this.cache?.get(key, this.fetchTtlMs);
+      const cached = hit?.value as FetchCacheEntry | undefined;
+      if (cached?.output) previousCached.set(url, cached.output);
+      if (hit && cached?.output && coversRequest(cached.output, cached.requestChars ?? 0, requestChars, cached.providerCapped)) {
+        outcomes.set(url, {
+          status: "fulfilled",
+          value: truncateBody(markCached(cached.output, hit.ageMs, policy?.preset), perUrlChars, truncateOpts, "readable", {
+            ...hintContext, fullDocument: cached.providerCapped === false,
+          }),
+        });
+        continue;
+      }
+      const activeFetch = this.inflight.get(key);
+      if (activeFetch && activeFetch.requestChars >= requestChars) {
+        inflightJoins.push(
+          activeFetch.flight.join(signal).then(
+            ({ output, readable, providerCapped }) => {
+              const scoped = policy ? updateAutoMetadata(output, { preset: policy.preset === "balanced" ? undefined : policy.preset }) : output;
+              const prefixOnly = payloadRecordOf(output)?.truncated === true;
+              outcomes.set(url, {
+                status: "fulfilled",
+                value: truncateBody(scoped, perUrlChars, truncateOpts, readable ? "readable" : "partial", {
+                  ...hintContext, previous: cached?.output, fullDocument: !providerCapped && !prefixOnly, prefixOnly,
+                }),
+              });
+            },
+            (reason: unknown) => {
+              outcomes.set(url, { status: "rejected", reason });
+            },
+          ),
+        );
+        continue;
+      }
+      uncachedUrls.push(url);
     }
+
+    if (uncachedUrls.length) {
+      const startedUs = Math.max(this.latestStartUs + 1, Math.round((performance.timeOrigin + performance.now()) * 1000));
+      this.latestStartUs = startedUs;
+      const batchController = new AbortController();
+      const onAbort = () => batchController.abort(signal?.reason);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        const batchResults = await runBatchUncached(uncachedUrls, requestChars, batchController.signal);
+        for (const url of uncachedUrls) {
+          const outcome = batchResults.get(url);
+          if (!outcome) {
+            outcomes.set(url, { status: "rejected", reason: new Error(`No fetch outcome recorded for ${url}`) });
+            continue;
+          }
+          if (outcome.status === "rejected") {
+            outcomes.set(url, outcome);
+            continue;
+          }
+          const output = outcome.value;
+          const readable = succeeded(output);
+          const provider = (output as { structuredContent?: { route?: { provider?: string } } })?.structuredContent?.route?.provider;
+          const providerCapped = provider ? this.isProviderCapped(provider) : true;
+          const key = cacheKeys.get(url)!;
+          if (readable && !batchController.signal.aborted && payloadRecordOf(output)?.truncated !== true) {
+            this.writeCacheIfWider(key, { output, requestChars, providerCapped, startedUs });
+          }
+          const scoped = policy ? updateAutoMetadata(output, { preset: policy.preset === "balanced" ? undefined : policy.preset }) : output;
+          const prefixOnly = payloadRecordOf(output)?.truncated === true;
+          outcomes.set(url, {
+            status: "fulfilled",
+            value: truncateBody(scoped, perUrlChars, truncateOpts, readable ? "readable" : "partial", {
+              url,
+              isBatch: true,
+              ...(truncateOpts.section ? { section: truncateOpts.section } : {}),
+              previous: previousCached.get(url),
+              fullDocument: !providerCapped && !prefixOnly,
+              prefixOnly,
+            }),
+          });
+        }
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
+    }
+
+    if (inflightJoins.length) await Promise.all(inflightJoins);
+    if (signal?.aborted) throw abortError(signal.reason);
+    return urls.map((url) => outcomes.get(url) ?? { status: "rejected", reason: new Error(`Missing fetch result for ${url}`) });
+  }
+
+  private writeCacheIfWider(key: string, next: FetchCacheEntry): void {
     this.cache?.set(key, next, this.fetchTtlMs, (current) => {
       const existing = current as FetchCacheEntry | undefined;
       if (!existing?.output) return true;
+      if ((existing.startedUs ?? 0) >= (next.startedUs ?? 0)) return false;
+      if (next.providerCapped === false) return true;
       return existing.providerCapped !== false && (existing.requestChars ?? 0) <= (next.requestChars ?? 0);
     });
   }

@@ -10,13 +10,15 @@ import { cleanHighlightText } from "../src/rest/normalize.js";
 import { RotationStore } from "../src/rotation.js";
 import { SearchToolkit } from "../src/toolkit.js";
 
-test("Brave exposes Web, News, Images, and LLM Context as distinct tools", () => {
+test("Brave exposes Web, News, Images, LLM Context, Videos, and Answer as distinct tools", () => {
   const tools = new BraveAdapter().tools();
   assert.deepEqual(tools.map((tool) => tool.name), [
     "brave_web_search",
     "brave_news_search",
     "brave_image_search",
     "brave_llm_context",
+    "brave_video_search",
+    "brave_answer",
   ]);
   const context = tools[3];
   assert.ok(context);

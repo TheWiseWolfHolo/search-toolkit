@@ -1,7 +1,8 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { HttpError, InvalidRequestError, keyFaultStatusFromToolText, TargetPageError } from "../../errors.js";
+import { extractPageStatus } from "../../fetching.js";
 import { redact } from "../../provenance.js";
-import type { ProviderConfig } from "../../types.js";
+import type { NormalizedFetchPage, NormalizedFetchPageError, ProviderConfig } from "../../types.js";
 import {
   cleanHosts, collectValidatedUrls, endpointOf, formatExtractedPage, READ_ONLY_OPEN, requestJson, searchTool, timeoutOf,
   type RestAdapter, type RestAdapterContext,
@@ -123,7 +124,10 @@ export class QueritAdapter implements RestAdapter {
     context?: RestAdapterContext,
   ): Promise<unknown> {
     if (tool === "querit_contents") return this.callContents(args, key, config, context);
-    const limit = Math.max(1, Math.round(numberArg(args, "limit", 6)));
+    if (tool !== "querit_search") {
+      throw new InvalidRequestError(`Unsupported Querit tool: ${tool}`);
+    }
+    const limit = Math.min(20, Math.max(1, Math.round(numberArg(args, "limit", 6))));
     const body: Record<string, unknown> = { query: stringArg(args, "query"), count: limit };
     const filters: Record<string, unknown> = {};
     const include = cleanHosts(arrayArg(args, "sitesInclude"));
@@ -137,9 +141,12 @@ export class QueritAdapter implements RestAdapter {
     if (timeRange) filters.timeRange = { date: QUERIT_TIME[timeRange.toLowerCase()] ?? timeRange };
     const vertical = stringArg(args, "vertical").trim().toLowerCase();
     if (vertical) filters.vertical = vertical;
-    const resourceTags = arrayArg(args, "resourceTags")
-      .map((tag) => tag.trim().toLowerCase())
-      .filter((tag) => RESOURCE_TAGS.has(tag));
+    const rawResourceTags = arrayArg(args, "resourceTags").map((tag) => tag.trim().toLowerCase()).filter(Boolean);
+    const invalidTag = rawResourceTags.find((tag) => !RESOURCE_TAGS.has(tag));
+    if (invalidTag) {
+      throw new InvalidRequestError(`querit_search resourceTags must only contain "github" or "qa" (got "${invalidTag}")`);
+    }
+    const resourceTags = rawResourceTags;
     if (resourceTags.length) {
       if (vertical !== "code") {
         throw new InvalidRequestError("querit_search resourceTags requires vertical=\"code\"");
@@ -214,7 +221,10 @@ export class QueritAdapter implements RestAdapter {
   ): Promise<unknown> {
     const urls = collectValidatedUrls(args, "querit_contents", 10);
     const rawFormat = stringArg(args, "format").trim().toLowerCase();
-    const format = CONTENTS_FORMATS.has(rawFormat) ? rawFormat : "markdown";
+    if (rawFormat && !CONTENTS_FORMATS.has(rawFormat)) {
+      throw new InvalidRequestError(`querit_contents format must be "markdown", "text", or "html" (got "${rawFormat}")`);
+    }
+    const format = rawFormat || "markdown";
     const crawlTimeout = typeof args.crawlTimeout === "number" && Number.isFinite(args.crawlTimeout)
       ? Math.min(60, Math.max(1, Math.round(args.crawlTimeout)))
       : undefined;
@@ -242,32 +252,149 @@ export class QueritAdapter implements RestAdapter {
     }));
     const rawResults = (data.results as Record<string, unknown> | undefined)?.result ?? data.results ?? data.data;
     const pages = Array.isArray(rawResults) ? rawResults.map(objectRecord) : [];
-    const formatted = pages.map((page) => {
+    const statuses = Array.isArray(data.statuses) ? data.statuses : undefined;
+    const matchRequestedUrl = buildRequestedUrlMatcher(urls);
+    const statusErrorsByUrl = parseQueritStatusErrors(statuses, urls, matchRequestedUrl);
+    const batchPages: NormalizedFetchPage[] = [];
+    const batchErrors: NormalizedFetchPageError[] = [];
+    const seenPageUrls = new Set<string>();
+    const seenErrorUrls = new Set<string>();
+    const formatted: string[] = [];
+    for (const page of pages) {
       const meta = objectRecord(page.extrasMeta);
       const title = stringValue(meta.title) ?? stringValue(page.title);
-      const url = stringValue(page.url) ?? stringValue(meta.url);
+      const rawUrl = stringValue(page.url) ?? stringValue(meta.url);
+      const finalUrl = stringValue(page.finalUrl) ?? stringValue(page.final_url) ?? stringValue(meta.finalUrl);
+      const canonicalUrl = matchRequestedUrl(rawUrl)
+        ?? matchRequestedUrl(finalUrl)
+        ?? (pages.length === 1 && urls.length === 1 ? urls[0] : undefined);
       const date = stringValue(meta.publishTime) ?? stringValue(page.publishTime);
       const content = stringValue(page.content) ?? stringValue(page.markdown) ?? stringValue(page.text) ?? "";
       const highlightBody = joinStringList(page.highlights, "\n\n");
       const pageBody = content.trim() ? content : highlightBody;
-      if (!pageBody.trim()) return "";
-      return formatExtractedPage({
+      if (!pageBody.trim()) {
+        if (canonicalUrl && !seenPageUrls.has(canonicalUrl) && !seenErrorUrls.has(canonicalUrl)) {
+          seenErrorUrls.add(canonicalUrl);
+          batchErrors.push(statusErrorsByUrl.get(canonicalUrl) ?? {
+            url: canonicalUrl,
+            error: "Querit returned no content for the page",
+          });
+        }
+        continue;
+      }
+      if (canonicalUrl && !seenPageUrls.has(canonicalUrl)) {
+        seenPageUrls.add(canonicalUrl);
+        batchPages.push({
+          url: canonicalUrl,
+          ...(finalUrl && finalUrl !== canonicalUrl ? { finalUrl } : {}),
+          ...(title ? { title } : {}),
+          ...(date ? { date } : {}),
+          text: pageBody.trim(),
+        });
+      }
+      formatted.push(formatExtractedPage({
         ...(title ? { title } : {}),
-        ...(url ? { url } : {}),
+        ...(rawUrl ? { url: rawUrl } : canonicalUrl ? { url: canonicalUrl } : {}),
         ...(date ? { date } : {}),
         body: pageBody,
-      });
-    }).filter(Boolean);
-    if (!formatted.length) throw new TargetPageError("Querit returned no content for the page");
-    const statuses = Array.isArray(data.statuses) ? data.statuses : undefined;
+      }));
+    }
+    for (const [errUrl, err] of statusErrorsByUrl) {
+      if (seenPageUrls.has(errUrl) || seenErrorUrls.has(errUrl)) continue;
+      seenErrorUrls.add(errUrl);
+      batchErrors.push(err);
+    }
+    if (!formatted.length) {
+      for (const reqUrl of urls) {
+        if (!seenErrorUrls.has(reqUrl)) {
+          seenErrorUrls.add(reqUrl);
+          batchErrors.push({
+            url: reqUrl,
+            error: "Querit returned no content for the page",
+          });
+        }
+      }
+      const firstErr = batchErrors[0];
+      throw new TargetPageError(
+        firstErr?.error ?? "Querit returned no content for the page",
+        firstErr?.status,
+        batchErrors.length ? batchErrors : undefined,
+      );
+    }
     const cost = parseQueritCost(data.cost);
     return {
       text: formatted.join("\n\n---\n\n"),
       pages,
+      batchPages,
+      batchErrors,
       ...(statuses ? { statuses } : {}),
       ...(cost ? { cost } : {}),
     };
   }
+}
+
+function validQueritPageStatus(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599 ? value : undefined;
+}
+
+function buildRequestedUrlMatcher(urls: readonly string[]): (candidate: string | undefined) => string | undefined {
+  const byCanonical = new Map<string, string>();
+  for (const reqUrl of urls) {
+    try {
+      byCanonical.set(new URL(reqUrl).toString(), reqUrl);
+    } catch {
+      byCanonical.set(reqUrl, reqUrl);
+    }
+  }
+  return (candidate: string | undefined): string | undefined => {
+    if (!candidate) return undefined;
+    if (urls.includes(candidate)) return candidate;
+    try {
+      return byCanonical.get(new URL(candidate).toString()) ?? candidate;
+    } catch {
+      return candidate;
+    }
+  };
+}
+
+function parseQueritStatusErrors(
+  statuses: readonly unknown[] | undefined,
+  urls: readonly string[],
+  matchRequestedUrl: (candidate: string | undefined) => string | undefined,
+): Map<string, NormalizedFetchPageError> {
+  const errors = new Map<string, NormalizedFetchPageError>();
+  if (!statuses) return errors;
+  for (const entry of statuses) {
+    const rec = objectRecord(entry);
+    const statusStr = stringValue(rec.status)?.trim().toLowerCase();
+    const errVal = rec.error;
+    const isOk = (statusStr === "ok" || statusStr === "success" || statusStr === "succeeded") && !errVal;
+    if (isOk) continue;
+    const url = matchRequestedUrl(stringValue(rec.url))
+      ?? (statuses.length === 1 && urls.length === 1 ? urls[0] : undefined);
+    if (!url || errors.has(url)) continue;
+    const errRec = errVal && typeof errVal === "object" ? objectRecord(errVal) : {};
+    const rawMsg = typeof errVal === "string" && errVal.trim()
+      ? errVal.trim()
+      : (stringValue(errRec.message)
+        ?? stringValue(errRec.tag)
+        ?? stringValue(rec.message)
+        ?? stringValue(rec.error_msg)
+        ?? statusStr
+        ?? "fetch failed");
+    const httpStatus = validQueritPageStatus(errRec.httpStatusCode)
+      ?? validQueritPageStatus(rec.httpStatusCode)
+      ?? extractPageStatus(errRec, rawMsg)
+      ?? extractPageStatus(rec, rawMsg);
+    const safeMsg = redact(rawMsg).slice(0, 300);
+    const hasStatusInMsg = httpStatus !== undefined && new RegExp(`\\b${httpStatus}\\b`).test(safeMsg);
+    errors.set(url, {
+      url,
+      error: `Querit contents failed: ${safeMsg}${httpStatus !== undefined && !hasStatusInMsg ? ` (page answered ${httpStatus})` : ""}`,
+      ...(httpStatus !== undefined ? { status: httpStatus } : {}),
+    });
+  }
+  return errors;
 }
 
 function checkedQuerit(data: Record<string, unknown>): Record<string, unknown> {
@@ -283,11 +410,8 @@ function checkedQuerit(data: Record<string, unknown>): Record<string, unknown> {
     let status: number | undefined;
     if (errorCode >= 400 && errorCode < 600) {
       status = errorCode;
-    } else if (errorCode >= 4_000) {
-      const prefix = Number(String(errorCode).slice(0, 3));
-      if (prefix >= 400 && prefix < 600) status = prefix;
-    }
-    if (status === undefined) {
+    } else {
+      // Check semantic text faults before prefix-slicing 5-digit error codes so quota/rate errors map accurately.
       status = keyFaultStatusFromToolText(safeMsg, "search")
         ?? (/balance|quota|insufficient|credit/i.test(safeMsg)
           ? 402
@@ -297,7 +421,12 @@ function checkedQuerit(data: Record<string, unknown>): Record<string, unknown> {
               ? 401
               : /invalid[\s_-]?param|missing[\s_-]?param|bad[\s_-]?request/i.test(safeMsg)
                 ? 422
-                : 502);
+                : undefined);
+      if (status === undefined && errorCode >= 4_000) {
+        const prefix = Number(String(errorCode).slice(0, 3));
+        if (prefix >= 400 && prefix < 600) status = prefix;
+      }
+      status ??= 502;
     }
     throw new HttpError(`HTTP ${status}: ${safeMsg} (error_code ${errorCode})`, status);
   }

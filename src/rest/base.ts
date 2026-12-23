@@ -1,17 +1,23 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { recordIncludedCredits } from "../allowance.js";
 import {
-  abortError, HttpError, InvalidRequestError, isAbortError, parseRetryAfter, statusFromError, TargetPageError,
+  abortError, classifyFailure, HttpError, InvalidRequestError, isAbortError, parseRetryAfter, ProviderFaultError,
+  retryAfterMsFromError, statusFromError, TargetPageError,
 } from "../errors.js";
 import { callWithRotation, failureFlags } from "../keys.js";
 import { dedupeItems } from "../merge.js";
 import { cleanError, redact, routeBlock } from "../provenance.js";
+import { providerDefinitionFor } from "../providers/definitions.js";
 import { renderPayload } from "../render.js";
-import type { RotationStore } from "../rotation.js";
-import type { CallOptions, KeySelection, MonthlyRequestQuota, ProviderConfig, SearchItem, ToolBinding } from "../types.js";
+import { keyFingerprint, maskKey, type RotationStore } from "../rotation.js";
+import type {
+  CallOptions, KeySelection, MonthlyRequestQuota, PassiveAllowanceReport, PassiveBalanceReport,
+  ProviderConfig, QuotaReportScope, SearchItem, ToolBinding,
+} from "../types.js";
 import { cleanDomains } from "../url-utils.js";
-import { isKeylessRestAdapter } from "./adapter-names.js";
+import { allowsEmptyKeysRestAdapter, isKeylessRestAdapter } from "./adapter-names.js";
 
-export { isKeylessRestAdapter } from "./adapter-names.js";
+export { allowsEmptyKeysRestAdapter, isKeylessRestAdapter } from "./adapter-names.js";
 export { cleanDomains } from "../url-utils.js";
 
 export const READ_ONLY_OPEN = {
@@ -21,14 +27,22 @@ export const READ_ONLY_OPEN = {
   openWorldHint: true,
 } as const;
 
-export const KNOWN_ENDPOINT_SUFFIX = /\/(?:(?:res\/)?v\d+\/(?:web\/search|news\/search|images\/search|llm\/context|tools\/(?:search|fetch)|search-premier|news-search|search|extract|contents|scrape|fetch|chat\/completions|responses|ai\/language-model)|api\/v3\/contents\/search|web\/search|news\/search|images\/search|llm\/context|search-premier|news-search|search|extract|contents|scrape|fetch|chat\/completions|responses|(?:res\/)?v\d+)$/i;
+export const KNOWN_ENDPOINT_SUFFIX = /\/(?:(?:res\/)?v\d+\/(?:web\/search|news\/search|images\/search|videos\/search|llm\/context|tools\/(?:search|fetch)|time-machine\/(?:search|fetch|versions)|search\/(?:developer|gov|public|research\/papers)|fetch\/public|batch\/scrape|search-premier|news-search|broad-search|image-search|search|extract|contents|scrape|fetch|map|crawl|agent|research|context|answer|billing|usage|chat\/completions|responses|ai\/language-model)|api\/v3\/contents\/search|web\/search|news\/search|images\/search|videos\/search|llm\/context|search-premier|news-search|broad-search|image-search|search|extract|contents|scrape|fetch|map|crawl|agent|research|context|answer|places|patents|videos|chat\/completions|responses|(?:res\/)?v\d+)$/i;
 
 export const DEFAULT_MAX_JSON_BYTES = 10 * 1024 * 1024;
 export const MAX_FETCH_URL_LENGTH = 8_192;
 
 export interface RestAdapterContext {
   signal?: AbortSignal;
-  recordMonthlyRequestQuota?: (quota: MonthlyRequestQuota) => void;
+  /** Borrow the rotation database for durable run receipts. The adapter must not close it. */
+  database?: ReturnType<RotationStore["database"]>;
+  /** Selected key slot's configured org/account identifier, if any. */
+  account?: string;
+  /** Passively persist a live balance/credit reading observed on a normal API response. */
+  recordBalance?: (report: PassiveBalanceReport) => void;
+  /** Passively persist a live recurring included-allowance reading for renewable-allowance routing. */
+  recordAllowance?: (report: PassiveAllowanceReport) => void;
+  recordMonthlyRequestQuota?: (quota: MonthlyRequestQuota & { scope?: QuotaReportScope | undefined }) => void;
   recordFailure?: (error: unknown) => void;
 }
 
@@ -52,24 +66,28 @@ export class RestProvider {
   ) {}
 
   bindings(): ToolBinding[] {
-    return this.adapter.tools(this.name, this.config).map((tool) => ({
-      provider: this.name,
-      upstreamName: tool.name,
-      exposed: tool,
-      call: async (arguments_: Record<string, unknown>, options?: CallOptions) => this.call(tool.name, arguments_, options),
-    }));
+    return this.adapter.tools(this.name, this.config).map((tool) => {
+      const idempotent = tool.annotations?.idempotentHint !== false && tool.annotations?.readOnlyHint !== false;
+      return {
+        provider: this.name,
+        upstreamName: tool.name,
+        exposed: tool,
+        call: async (arguments_: Record<string, unknown>, options?: CallOptions) => this.call(tool.name, arguments_, options, idempotent),
+      };
+    });
   }
 
   private call(
     tool: string,
     args: Record<string, unknown>,
     options: CallOptions & { signal?: AbortSignal } = {},
+    idempotent = true,
   ): Promise<unknown> {
     if (options.signal?.aborted) {
       return Promise.reject(abortError(options.signal.reason));
     }
-    if (this.config.keys.length === 0 && this.config.integration.kind === "rest" && isKeylessRestAdapter(this.config.integration.adapter)) {
-      return this.callWith({ provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" }, tool, args, false, options.signal, false);
+    if (this.config.keys.length === 0 && this.config.integration.kind === "rest" && allowsEmptyKeysRestAdapter(this.config.integration.adapter)) {
+      return this.callWith({ provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" }, tool, args, false, options.signal, false, idempotent);
     }
     const allowExhausted = options.allowExhausted === true;
     return callWithRotation(
@@ -78,11 +96,12 @@ export class RestProvider {
       this.config,
       {
         tools: [tool],
+        idempotent,
         ...(options.slot !== undefined ? { pin: options.slot } : {}),
         ...(allowExhausted ? { allowExhausted: true } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       },
-      (selection) => this.callWith(selection, tool, args, true, options.signal, allowExhausted),
+      (selection) => this.callWith(selection, tool, args, true, options.signal, allowExhausted, idempotent),
     );
   }
 
@@ -94,16 +113,76 @@ export class RestProvider {
     }
   }
 
-  private recordError(selection: KeySelection, error: unknown, latencyMs: number): void {
+  private recordError(selection: KeySelection, error: unknown, latencyMs: number, idempotent = true): void {
     const status = statusFromError(error);
-    this.safeRecord(selection, {
+    const retryAfterMs = retryAfterMsFromError(error);
+    const ctx = { idempotent };
+    const flags = failureFlags(error, ctx);
+    const failure = classifyFailure(error, ctx);
+    const outcome: Parameters<RotationStore["record"]>[1] = {
       ok: false,
       latencyMs,
       ...(status ? { httpStatus: status } : {}),
-      ...(error instanceof HttpError && error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
-      ...failureFlags(error),
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      ...flags,
       error: cleanError(error),
-    });
+    };
+    this.safeRecord(selection, outcome);
+
+    // Propagate account-scoped exhaustion and workspace-scoped 402/429 to sibling slots sharing the same account
+    // so subsequent requests skip already-exhausted/cooling accounts instead of re-hitting them.
+    const account = selection.account ?? this.config.keyMeta?.[selection.slot]?.account;
+    if (!account) return;
+    const def = providerDefinitionFor(this.name, this.config);
+    const isAccountScoped = (error instanceof ProviderFaultError && error.accountScoped === true)
+      || (!(error instanceof ProviderFaultError) && def?.quota?.accountScopedBalance === true);
+    const workspaceQuotaOrRate = error instanceof ProviderFaultError
+      && !error.stopProviderFailover
+      && error.scope === "workspace"
+      && (error.status === 402 || error.status === 429);
+    const accountExhausted = failure.kind === "quota_exhausted" && isAccountScoped;
+    if (!accountExhausted && !workspaceQuotaOrRate) return;
+
+    const siblingOutcome: Parameters<RotationStore["record"]>[1] = workspaceQuotaOrRate
+      ? {
+          ok: false,
+          latencyMs,
+          httpStatus: error.status === 402 ? 402 : 429,
+          ...(error.status === 402 ? { exhausted: true } : {}),
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          error: cleanError(error),
+        }
+      : outcome;
+
+    const effectiveSelection: KeySelection = selection.account ? selection : { ...selection, account };
+    if (workspaceQuotaOrRate) {
+      // Persist cooldown/exhausted on the triggering slot as well (recordError above marked it nonKeyError).
+      this.safeRecord(effectiveSelection, siblingOutcome);
+    }
+    for (const { slot, key } of this.keysForScope(effectiveSelection, "account")) {
+      if (slot === effectiveSelection.slot) continue;
+      this.safeRecord({
+        provider: this.name,
+        slot,
+        key,
+        masked: maskKey(key),
+        fingerprint: keyFingerprint(key),
+        account,
+      }, siblingOutcome);
+    }
+  }
+
+  private keysForScope(selection: KeySelection, scope: QuotaReportScope): Array<{ slot: number; key: string }> {
+    if (scope === "account" && selection.account) {
+      const matched: Array<{ slot: number; key: string }> = [];
+      this.config.keys.forEach((key, slot) => {
+        if (this.config.keyMeta?.[slot]?.account === selection.account) {
+          matched.push({ slot, key });
+        }
+      });
+      if (matched.length) return matched;
+    }
+    return [{ slot: selection.slot, key: selection.key }];
   }
 
   private async callWith(
@@ -113,17 +192,75 @@ export class RestProvider {
     trackRotation: boolean,
     signal?: AbortSignal,
     preserveExhausted = false,
+    idempotent = true,
   ): Promise<unknown> {
     const started = performance.now();
+    const callStartedAt = Date.now();
     let partialFatalError: unknown;
+    const def = providerDefinitionFor(this.name, this.config);
+    const account = selection.account ?? this.config.keyMeta?.[selection.slot]?.account;
+    const effectiveSelection: KeySelection = account && !selection.account ? { ...selection, account } : selection;
     const context: RestAdapterContext = {
       ...(signal ? { signal } : {}),
+      ...(def?.pool?.requiresJournal ? { database: this.rotation.database() } : {}),
+      ...(account ? { account } : {}),
+      recordBalance: (report) => {
+        if (!trackRotation) return;
+        const scope: QuotaReportScope = report.scope ?? "key";
+        const observedAt = report.observedAt ?? callStartedAt;
+        for (const { key } of this.keysForScope(effectiveSelection, scope)) {
+          try {
+            this.rotation.recordQuota(this.name, key, report.remaining, {
+              unit: report.unit,
+              exhaustOnZero: report.exhaustOnZero ?? true,
+              preserveStatusOnPositive: report.preserveStatusOnPositive ?? false,
+              readStartedAt: observedAt,
+            });
+          } catch {
+            // Advisory passive balance; a busy or read-only DB must never abort a live HTTP 200 response.
+          }
+        }
+      },
+      recordAllowance: (report) => {
+        if (!trackRotation) return;
+        const scope: QuotaReportScope = report.scope ?? (account ? "account" : "key");
+        const observedAt = report.observedAt ?? callStartedAt;
+        for (const { key } of this.keysForScope(effectiveSelection, scope)) {
+          try {
+            recordIncludedCredits(
+              this.rotation,
+              this.name,
+              key,
+              report.remaining,
+              report.capacity,
+              observedAt,
+              report.renewsAt,
+              report.unit ?? "credits",
+            );
+          } catch {
+            // Advisory allowance tracking; never fail a live response.
+          }
+        }
+      },
       recordMonthlyRequestQuota: (quota) => {
         if (!trackRotation) return;
-        try {
-          this.rotation.recordMonthlyRequestQuota(selection, quota);
-        } catch {
-          // Advisory header quota; a busy or read-only DB must never abort a live HTTP 200 response.
+        const scope: QuotaReportScope = quota.scope ?? "key";
+        for (const { slot, key } of this.keysForScope(effectiveSelection, scope)) {
+          try {
+            const target: KeySelection = slot === effectiveSelection.slot
+              ? effectiveSelection
+              : {
+                  provider: this.name,
+                  slot,
+                  key,
+                  masked: maskKey(key),
+                  fingerprint: keyFingerprint(key),
+                  ...(account ? { account } : {}),
+                };
+            this.rotation.recordMonthlyRequestQuota(target, quota);
+          } catch {
+            // Advisory header quota; a busy or read-only DB must never abort a live HTTP 200 response.
+          }
         }
       },
       recordFailure: (error) => {
@@ -155,7 +292,7 @@ export class RestProvider {
             // The lease expires on its own if the state file is unavailable.
           }
         } else {
-          this.recordError(selection, partialFatalError, latencyMs);
+          this.recordError(selection, partialFatalError, latencyMs, idempotent);
         }
       }
       const route = { provider: this.name, tool, upstreamTool: tool };
@@ -193,7 +330,7 @@ export class RestProvider {
             ...(preserveExhausted ? { preserveExhausted: true } : {}),
           });
         } else {
-          this.recordError(selection, error, latencyMs);
+          this.recordError(selection, error, latencyMs, idempotent);
         }
       }
       throw error;
@@ -340,6 +477,8 @@ export function formatExtractedLink(entry: unknown): string {
 export interface ReadLimitedTextOptions {
   /** When true (default), throw HttpError(502) if body exceeds maxBytes; when false, return the truncated prefix. */
   throwOnLimit?: boolean;
+  /** Called only when returning a shortened response body. */
+  onTruncated?: (() => void) | undefined;
 }
 
 /** Read a Response body as UTF-8 while enforcing a strict streaming byte cap. */
@@ -355,13 +494,14 @@ export async function readLimitedText(
     const declared = Number(contentLengthHeader);
     if (Number.isFinite(declared) && declared > maxBytes) {
       await response.body?.cancel().catch(() => undefined);
-      throw new HttpError(`HTTP 502: response body exceeded ${maxBytes}-byte limit`, 502);
+      throw new HttpError(`HTTP 502: response body exceeded ${maxBytes}-byte limit`, 502, undefined, { noKeyRetry: response.ok });
     }
   }
   if (!response.body) {
     const text = await response.text();
     if (Buffer.byteLength(text, "utf8") > maxBytes) {
-      if (throwOnLimit) throw new HttpError(`HTTP 502: response body exceeded ${maxBytes}-byte limit`, 502);
+      if (throwOnLimit) throw new HttpError(`HTTP 502: response body exceeded ${maxBytes}-byte limit`, 502, undefined, { noKeyRetry: response.ok });
+      options.onTruncated?.();
       return Buffer.from(text, "utf8").subarray(0, maxBytes).toString("utf8");
     }
     return text;
@@ -380,8 +520,9 @@ export async function readLimitedText(
         const kept = value.subarray(0, Math.max(0, value.byteLength - overflow));
         await reader.cancel().catch(() => undefined);
         if (throwOnLimit) {
-          throw new HttpError(`HTTP 502: response body exceeded ${maxBytes}-byte limit`, 502);
+          throw new HttpError(`HTTP 502: response body exceeded ${maxBytes}-byte limit`, 502, undefined, { noKeyRetry: response.ok });
         }
+        options.onTruncated?.();
         text += decoder.decode(kept, { stream: false });
         return text;
       }
@@ -500,10 +641,16 @@ export async function requestJson(
     parsed = JSON.parse(text) as unknown;
   } catch {
     // A 200 with a non-JSON body is a gateway or captive-page problem, not a request error.
-    throw new HttpError(`HTTP 502: non-JSON response (${redact(text.slice(0, 120).replace(/\s+/g, " "))})`, 502);
+    // Redact before slicing so a secret split across the 120-char boundary is never leaked.
+    throw new HttpError(
+      `HTTP 502: non-JSON response (${redact(text).replace(/\s+/g, " ").slice(0, 120)})`,
+      502,
+      undefined,
+      { noKeyRetry: true },
+    );
   }
   if (parsed === null || typeof parsed !== "object" || (!opts.allowArray && Array.isArray(parsed))) {
-    throw new HttpError("HTTP 502: unexpected non-object JSON response", 502);
+    throw new HttpError("HTTP 502: unexpected non-object JSON response", 502, undefined, { noKeyRetry: true });
   }
   return parsed as Record<string, unknown>;
 }

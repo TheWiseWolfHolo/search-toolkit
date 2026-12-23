@@ -1,27 +1,84 @@
-# Web Retrieval Routing Reference
+# Search Toolkit routing reference
 
-Agent reference for routing orders, result metadata, and specialist parameters. For deployment, config schema, key rotation backoff, billing endpoints, and historical notes, see `docs/operator-guide.md` and `docs/search-eval-2026-10.md`.
+## Reading a result
 
-## Reading a Result
-
-Every result begins with one compact JSON route block followed by readable text:
+The first text block gives the route. Readable text follows. For example,
 
 ```json
 {"searchToolkitRoute":{"provider":"parallel","tool":"parallel_search"},"searchToolkitAuto":{"mode":"general","quality":"balanced"}}
 ```
 
-| Field | Meaning |
+| Field under `searchToolkitAuto` | Interpretation |
 | --- | --- |
-| `searchToolkitAuto.attempts` | Fallback or hedged routes. `cancelled` indicates local cancellation. A single route can use multiple keys. Cached results retain their original routing history. |
-| `searchToolkitAuto.preset` | Active non-default routing preset (`economy`, `quality`, `thorough`). Omitted under default `balanced`. |
-| `searchToolkitAuto.hedged` | `true` when hedged failover launched a speculative backup after the primary exceeded `searchHedgeMs`/`fetchHedgeMs` (`hedgedAgainst` names the slower primary if the backup won). |
-| `searchToolkitAuto.cached` | Reused recent answer (`"12s"`, `"4m"`). Default TTLs: 15m search (and direct Grok), 5m `mode: current`, 30m fetch. |
-| `searchToolkitAuto.crossCheck` | `{ providers, failed?, empty?, status: "complete" \| "partial" \| "unavailable", corroborated }`. Items list `found by: ...`. |
-| `searchToolkitAuto.page` | A single URL returns `readable`, `partial`, `end`, `section-not-found` or `changed`. Clipped readable text includes `nextOffset` and `continuation`. |
-| `searchToolkitAuto.batch` | Multi-URL `fetch_auto` returns `{ total, succeeded, partial?, notices?, failed? }`. Only `readable` pages count in `succeeded`. Check `notices` for missing sections, ends and changed pages. |
-| `_meta.searchToolkit` | Upstream tool name, candidate rank, latency, and full attempt records; model text lives in `content`. |
+| `attempts`, `hedged` | Other tools tried and their outcomes. A cancelled request may still count against upstream quota. |
+| `cached` | Age of the local answer. The publisher or reader may have a different copy. |
+| `crossCheck` | `complete`, `partial` or `unavailable`. `corroborated` counts displayed URLs found by both indexes. A quoted passage belongs to the source shown for that result. |
+| `page` | Read `status`, `nextOffset` and `continuation` before asking for more text. |
+| `batch` | Count only `succeeded` as readable. Review `partial`, `notices` and `failed` individually. |
 
-## CLI Reference (Without MCP)
+`_meta.searchToolkit` contains diagnostics such as attempt details. Use the original URLs for citations. A matching title, a second index, a knowledge card or an excerpt alone does not establish an independent witness.
+
+## Automatic search
+
+`search_auto` takes a query and defaults to six results. Omit `mode` to use query clues, or pass it explicitly. The table describes candidate order before health, permissions and monthly allowances. Only enabled providers with `search` in `auto` can run. The toolkit tries up to three providers. Empty or unusable results can advance the chain. Invalid input, explicit refusals and uncertain Monid execution stop it.
+
+### Mode Order
+
+| Mode | Intent | English | Chinese |
+| --- | --- | --- | --- |
+| `general` | Everyday lookup | (Parallel MCP*) -> Keenable -> Parallel Fast -> Octen -> Brave -> Exa Lite -> Perplexity -> Serper -> You -> (You.com MCP*) -> (Tavily Keyless*) -> Tavily -> Firecrawl -> Linkup -> DeepSeek -> Vercel DeepSeek -> Querit -> Vercel Parallel Fast -> TinyFish -> Monid TinyFish | Brave -> Octen -> Keenable -> Serper -> (Exa Auto, max only) -> Perplexity -> DeepSeek -> Vercel DeepSeek -> You -> Parallel -> Vercel Parallel Fast -> Tavily -> Firecrawl -> Linkup -> Querit -> TinyFish -> Monid TinyFish |
+| `exact` | Quoted strings and errors | Brave -> You -> Serper -> Keenable -> Parallel -> Exa Auto (quoted only) -> Perplexity -> Tavily -> Linkup -> DeepSeek -> Vercel DeepSeek -> TinyFish -> Monid TinyFish | Brave -> You -> Serper -> Keenable -> Parallel -> Perplexity -> Linkup -> DeepSeek -> Vercel DeepSeek -> TinyFish -> Monid TinyFish |
+| `official` | Publisher or agency | Exa Lite -> Keenable -> Parallel -> Brave -> Perplexity -> Serper -> You -> (Octen, max only) -> Firecrawl -> Linkup -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast -> TinyFish -> Monid TinyFish | Exa Lite -> Keenable -> Parallel -> Brave -> Serper -> Perplexity -> DeepSeek -> Vercel DeepSeek -> (Octen, max only) -> Firecrawl -> Linkup -> TinyFish -> Monid TinyFish |
+| `current` | News, last week by default | You -> Keenable -> Exa Lite news -> Octen News -> Perplexity -> Serper News -> Brave News -> Tavily news -> Firecrawl -> Linkup -> DeepSeek -> Vercel DeepSeek -> TinyFish -> Monid TinyFish | Exa Lite news -> Keenable -> You -> Octen News -> Perplexity -> Serper News -> Brave News -> Tavily news -> Firecrawl -> Linkup -> DeepSeek -> Vercel DeepSeek -> TinyFish -> Monid TinyFish |
+| `scholar` | Papers and reviews | Parallel -> Octen -> Firecrawl Papers -> Serper Scholar -> Keenable -> Exa Lite -> Perplexity -> You -> Vercel Parallel Fast -> TinyFish -> Monid TinyFish | Same |
+| `code` | Repositories and examples | Parallel -> Firecrawl Developer -> Brave -> Keenable -> Exa Lite -> Tavily -> Perplexity -> Serper -> Querit -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Same |
+| `context` | Grounding passages | Brave LLM Context -> Keenable -> Parallel Basic -> Perplexity -> You highlights -> Tavily Basic -> DeepSeek -> Vercel DeepSeek | Same |
+
+The table uses balanced quality and notes candidates unique to max. Starred keyless options apply to clean, non-Chinese general queries of 3–6 words, at most 200 characters and at most 10 results, without domain or freshness filters. Economy and quality presets use wider eligibility and different insertion points. A gateway and a direct route can share one index.
+
+### What changes the order
+
+- Comparisons in general mode prefer Octen, then Exa when available and Parallel. With max quality, ordinary English general search starts with Exa Auto. Context starts with Parallel Advanced at max and Brave LLM Context at balanced. Set `maximumNumberOfTokens` only for Brave's context tool.
+- Outside economy mode, a fresh included monthly allowance can promote a comparable candidate. Eligible cases include Brave for ordinary non-Chinese general searches without filters, Tavily for code or news without domain restrictions, and Firecrawl for selected balanced reads. `selection: "renewable-allowance"` signals this promotion. Stale or missing readings give no preference.
+- `includeDomains` and `excludeDomains` accept hosts or case-sensitive paths. Use `github.com/org` to scope a known project. Mixed path rules favor native support. Locale selection distinguishes Simplified Chinese and Traditional Chinese, including Hong Kong cues. Long queries can exceed provider limits after operators are added.
+- Use `freshness` of `day`, `week`, `month` or `year`. Check dates in the original. A query window can contain undated hits. In exact mode, `quoteMatch` checks supplied title and passage text before display clipping. Time-filtered scholar searches prefer Exa, Parallel and Octen.
+- `crossCheck: true` combines two distinct item-producing indexes using reciprocal rank fusion. A third eligible index may replace a failed or empty leg. Context ignores cross-check. Monid is excluded from hedging and cross-check. Parallel REST, MCP and Vercel share one index.
+- Ordinary results use a default excerpt budget of 700 characters in balanced quality and 1,800 in max. Use `maxCharsPerResult` when a different cap helps. Max can consume extra quota. It does not start multi-step research.
+
+## Reading public pages
+
+Use `fetch_auto` for one URL or up to five. The default 12,000-character budget is shared across the batch. Use `section` on long pages. Continue one URL with the same section, `offset` from `page.nextOffset` and the matching `continuation`. Discard earlier fragments on `changed`. Missing sections and end notices have no next page. A partial page can omit important rows, code or footnotes. Stop on explicit denial or verification.
+
+When enabled, Direct Markdown negotiates `text/markdown` first. Balanced quality normally follows with Parallel and You.com. Economy can try keyless Parallel, Firecrawl, Tavily and You.com first. Max prioritizes Firecrawl and TinyFish for rendered pages. A local cache miss does not ensure an upstream live fetch. Never assume a PDF is complete just because the first page is readable.
+
+## Images
+
+Use `query` for text or `imageUrl` for reverse lookup. Without language or safety arguments, Chinese text prefers Serper Images and other text prefers Parallel Images. Explicit language or SafeSearch puts Brave first. Only Brave receives the SafeSearch setting. Parallel MCP is eligible for short queries without a language filter. Two provider attempts are available. Google Lens requires a public URL. Follow the source page for publication date and attribution.
+
+## Specialist calls
+
+`lean` exposes seven management and retrieval tools before token restrictions. `curated` adds up to 25 specialist tools, including Keenable, native Exa/Perplexity/Firecrawl vertical indexes, Brave/You answers, Octen broad/image search, and public YouTube/X search through Monid. `full` exposes provider tools directly and hides the gateway.
+
+Use `provider_tools` with `provider` to list a family or `name` to inspect one schema. For example, after inspecting the schema,
+
+```json
+{"name":"monid_youtube_search","arguments":{"query":"SQLite write ahead logging","limit":5}}
+```
+
+| Need | Suggested call |
+| --- | --- |
+| Original citation or source context | `serper_scholar` for citation counts, `parallel_search` with a full goal plus 1–3 short `searchQueries`, or `brave_llm_context` with a token cap |
+| Web plus passages | `you_search` with `contentLevel: "highlights"`. Reserve `extractionSource` for `full_page`. Use `you_contents` with `parseEffort: "lite"` for embedded PDF text. |
+| News or code | `octen_news_search` for news, `querit_search` with `vertical: "code"` for a software vertical. Verify repository identity and fork history with local Git or GitHub. |
+| Public platform search | `monid_youtube_search` and `monid_x_search` accept 1–10 results. X uses Google keywords and `after:YYYY-MM-DD` or `before:YYYY-MM-DD`. Native X operators are unreliable here. `grok_x_search` is a separate synthesis tool with its own charges. |
+| TinyFish via Monid | `monid_tinyfish_search` accepts `domainType` of `web`, `news` or `research_paper`. Use `recencyMinutes` for web/news and year bounds for papers. `monid_tinyfish_fetch` takes a single `url` and optional `ttl` in seconds. |
+| Keenable via Monid | `monid_keenable_search` accepts `site`, `mode`, `publishedAfter` and `publishedBefore`. `monid_keenable_fetch` accepts `live` and `maxChars`. Manual only while the promotion is zero-priced. Check for truncation. |
+| Direct conditional reads | `tinyfish_fetch` accepts validators and returns `notModified` when the origin reports no change. Reuse only the matching previous document. |
+| Other verticals | Inspect `anysearch_get_sub_domains` before an AnySearch vertical. Inspect Exa and Firecrawl paper tools before use. Doubao requires explicit permission. |
+
+Only the two TinyFish operations can join Monid auto routing. Search requires no domain filters, ≤400 characters and ≤10 results, and excludes code, context and time-filtered scholar modes. A Monid error or interrupted run means stop. Changing gateways, keys or providers can duplicate a request.
+
+## CLI without MCP
 
 ```text
 search-toolkit search "<query>" [--mode general|exact|current|official|scholar|code|context] [--quality balanced|max] [--limit 6] [--freshness day|week|month|year] [--domains a.com,b.com] [--exclude-domains x.com] [--max-chars 700] [--max-tokens 4096] [--cross] [--no-cache] [--json]
@@ -32,74 +89,4 @@ search-toolkit call <tool> '<json>' [--input - | @args.json] [--no-cache] [--jso
 search-toolkit status [--verbose]
 ```
 
-On Windows PowerShell, prefer `--input -` (stdin) or `@args.json` for complex JSON in `call`. Operator commands (`reset`, `quota`, `config`, `cache-clear`, `migrate-config`, `probe`) are not for routine agent use.
-
-## Automatic Search (`search_auto`)
-
-Uses only providers configured with `auto: ["search"]`. Tries up to **3 providers** (first eligible plus up to 2 fallbacks), failing over on availability faults (401/402/non-policy 403, 408/425/429/434, Tavily 432/433, 5xx, timeouts, network errors, plan limits, exhausted pools) **and** on empty results (`0` items or empty grounding). Request-shape errors (400/422) and policy/safety blocks stop the chain.
-
-### Mode Order (`balanced`)
-
-| Mode | Use for | English order | Chinese order |
-| --- | --- | --- | --- |
-| `general` | Everyday lookup | (Parallel MCP*) -> Parallel Fast -> Serper -> Exa Lite -> You -> (You.com MCP*) -> Octen -> Brave -> (Tavily Keyless*) -> Tavily -> DeepSeek -> Vercel DeepSeek -> Querit -> Vercel Parallel Fast | Brave -> Serper -> (Exa Auto, max only) -> DeepSeek -> Vercel DeepSeek -> You -> Parallel -> (Octen, max only) -> Vercel Parallel Fast -> Tavily -> Querit |
-| `exact` | Quoted strings, errors | Parallel -> Brave -> Exa Auto (quoted phrases only, verified) -> Serper -> You -> Tavily (`exact_match`) -> DeepSeek -> Vercel DeepSeek | Brave -> Serper -> DeepSeek -> Vercel DeepSeek -> You -> Parallel |
-| `official` | Vendor/gov sites | Exa Lite -> Brave -> Serper -> You -> (Octen, max only) -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Exa Lite -> Serper -> DeepSeek -> Vercel DeepSeek -> Parallel -> Brave -> (Octen, max only) |
-| `current` | News (default `week`) | You (`preferNews`) -> Exa Lite news -> Octen News (`octen_news_search`) -> Serper News -> Brave News -> Tavily news -> DeepSeek -> Vercel DeepSeek | Exa Lite news -> You (`preferNews`) -> Octen News (`octen_news_search`, `zh`) -> Serper News -> Brave News -> Tavily news -> DeepSeek -> Vercel DeepSeek |
-| `scholar` | Papers, reviews | Exa Lite (`publication`) -> Parallel -> You -> Serper Scholar -> Vercel Parallel Fast | Same |
-| `code` | Repos, API examples | Exa Lite (`github.com`) -> Parallel -> Serper -> Querit -> DeepSeek -> Vercel DeepSeek -> Vercel Parallel Fast | Same |
-| `context` | Grounding chunks | Brave LLM Context (4096) -> Parallel Basic -> You highlights -> Tavily Basic -> DeepSeek -> Vercel DeepSeek | Same |
-
-\* Opt-in keyless routes (`parallel_mcp_web_search`, `you_mcp_you_search`, `tavily_keyless_search`) join balanced English `general` only when enabled for short (3-6 word, <= 200 char) clean queries with `limit <= 10` and no domain or freshness filters.
-
-### `quality: max`, Routing Presets & Query Translation
-
-- **Routing presets (`routing.preset` / per-token `routingPreset`)**: `economy` (keyless-first, `balanced`, no hedging), `balanced` (default, standard keyless window, no hedging), `quality` (paid primaries first, default `search` quality `max`, `fetch` quality `balanced`, hedged failover at `2500ms`/`4500ms`), and `thorough` (default `max` for both search and fetch, automatic `crossCheck: true`, hedged failover). Explicit per-call `quality` or `crossCheck` arguments always override the preset.
-- **`quality: max`**: English `general` leads with Exa Auto (`enableHighlights: true`) then Parallel Advanced; Chinese `general` adds Exa Auto after Brave and Serper, and Octen after Parallel. `official` adds Octen after You in English and after Brave in Chinese. `context` puts Parallel Advanced ahead of Brave LLM Context (default `8192` tokens vs `4096` in balanced); `scholar` uses Exa Search with a research-paper objective (or Exa Auto + `category: publication` when `freshness` is set); elsewhere switches Parallel `fast` -> `advanced`, Exa `lite` -> `auto`, DeepSeek `needContent: true`, You `highlights` + `knowledgeMode: "pro"`, Octen `premier: true` + `resultType: "dynamic"`, Brave `extraSnippets: true`, Tavily `advanced`, and Querit `highlights: true` (when opted into `auto`). Never escalates to Research, Crawl, or agent jobs.
-- **Chinese locale**: >= 2 Han chars without kana/Hangul. Simplified sends `zh-hans`/`CN` (`gl: cn, hl: zh-cn` on Serper; `language: zh-cn` on Tavily fallback); Traditional sends `zh-hant`/`TW` or `HK` on Brave, Serper, You.com (`language: zh-tw` on Tavily fallback); Octen gets `language: ["zh"]`, DeepSeek gets `lang:zh`. Exa accepts no locale overrides.
-- **Domains (`includeDomains`, `excludeDomains`)**: Exa Advanced, Parallel, Vercel Parallel Fast, and `site:`/`-site:` providers (Brave, Serper, Exa basic, DeepSeek) preserve case-sensitive path prefixes (`github.com/org`, `reddit.com/r/LocalLLaMA`). Parallel natively combines `includeDomains` and `excludeDomains` (up to 200 entries; path prefixes require `fast`/`basic`/`advanced`, never `turbo`). You.com, Octen, Tavily, and Querit take hostnames only. Path-scoped `excludeDomains` are never widened to whole-host exclusions; path-capable providers are preferred for path prefixes or mixed include+exclude lists.
-- **Query length caps**: operator-expanded queries automatically skip providers past their limit (DeepSeek 128 Unicode code points, Serper 32 words, Brave Web/LLM 600 chars / 75 words, Brave News 400 / 50).
-- **Freshness**: `day`/`week`/`month`/`year` maps to Brave `pd/pw/pm/py`, Serper `qdr:d/w/m/y`, You/Octen/Tavily/Querit native freshness, Parallel `afterDate`, DeepSeek `after:YYYY-MM-DD`, Exa `startPublishedDate`. `serper_scholar` ignores `freshness`.
-- **Cross-check (`crossCheck: true`)**: runs the first two eligible distinct item-producing search indexes concurrently (skipping non-item grounding tools and deduping paid/keyless/gateway aliases of the same index), auto-refills from the 3rd distinct index if one leg fails or returns empty, and applies Reciprocal Rank Fusion (RRF) to distinct document URLs within the same scope rank. Separate releases and mirrors keep their own excerpts. `corroborated` counts displayed URLs found by both indexes. Ignored in `context` mode.
-
-## Known-URL Reading (`fetch_auto`)
-
-Accepts `url` (1) or `urls` (up to 5 concurrently; non-SPA `#fragments` stripped, `#/` and `#!` preserved).
-
-- **`balanced`**: Direct Markdown (opt-in zero-cost `Accept: text/markdown`) -> (Parallel MCP `parallel_mcp_web_fetch`, Firecrawl MCP `firecrawl_mcp_firecrawl_scrape` when enabled) -> Exa -> DeepSeek -> Vercel DeepSeek -> (Tavily Keyless `tavily_keyless_fetch` when enabled) -> Tavily -> Parallel Extract -> TinyFish -> You.com Extract -> (You.com MCP `you_mcp_you_extract` when enabled) -> Octen -> Firecrawl -> LinkUp -> Querit (`querit_contents`) -> AnySearch.
-- **`economy` preset**: Direct Markdown -> Parallel MCP -> Firecrawl MCP -> Tavily Keyless -> You.com MCP -> paid readers in the balanced order. With the `quality` preset's default `balanced` fetch, Direct Markdown still runs first and the other keyless readers move after the paid readers.
-- **`quality: max`**: Direct Markdown (zero-cost fast-path) -> Firecrawl -> TinyFish -> Tavily (`advanced`) -> Parallel Extract -> Exa -> DeepSeek -> Vercel DeepSeek -> You.com Extract -> Octen (`mode: auto`) -> LinkUp (`mode: "pro"`, `renderJs: true`) -> Querit (`querit_contents`) -> AnySearch.
-- **Notes**: `fetch_auto` sends `fullContent: true` to Parallel Extract in both `balanced` and `max`. Tries up to **3 standard/paid readers**; zero-cost `direct_markdown_fetch` skips and bounded keyless probes do **not** exhaust the billed reader budget. Fails over on site blocks (403/429/451 geo-blocks/5xx, captchas, Cloudflare/Vercel/SPA challenge shells, Exa `CRAWL_HTTP_403`, Firecrawl `unsupported_site`, DeepSeek 403/404, Tavily `failed_results`) or thin text (< 80 chars). Confirmed 404/410 or malformed URLs stop the chain.
-- **Slicing**: `maxChars` defaults to `12000` (split across batch `urls`). `section` matches Markdown ATX (`#`) and Setext (`===`/`---`) headings (ignores `#` in fenced code, prefers exact > word-boundary > substring). Continue one URL with the same section, `offset` from `nextOffset`, and the matching `continuation`. If `changed`, restart without either argument.
-
-## Image Discovery (`search_images`)
-
-- **Text (`query`)**: Brave Images -> Serper Images -> (Parallel MCP `parallel_mcp_image_search` when enabled, no `language` filter, query <= 200 chars) -> Parallel Images, capped at **2 runtime provider attempts** (`maxProviders: 2`; Parallel is reached automatically when Brave or Serper is disabled/benched beforehand). Country hints are ignored; call `brave_image_search`, `serper_images`, or `parallel_image_search` directly for country targeting.
-- **Reverse image (`imageUrl`)**: Google Lens (`serper_lens`, 3 Serper credits). Needs a public http(s) URL (no local files/chat uploads); some hosts (e.g. Wikimedia originals) block Google's fetcher, so a resized/re-hosted copy works better. Lens returns no dates; fetch candidate pages to establish earliest publication.
-
-## Specialist Provider Quick Reference
-
-| Provider / Tools | Direct use | Key parameters & limits |
-| --- | --- | --- |
-| **Exa** (`exa_web_search_advanced_exa`, `exa_web_fetch_exa`, `exa_agent_run`, `exa_agent_run_status`) | Semantic search, official sites, papers, GitHub code, quoted-phrase `exact` fallback | `category` (`news`, `publication`, `company`, `people`; `github`/`pdf` deprecated), `includeDomains` (path prefixes ok), `startPublishedDate`. `type: lite` rejects `contextMaxCharacters` and is weak on exact strings (`search_auto` uses `type: auto` + phrase verification for English quoted `exact`). `exa_agent_run` is billed multi-step research (explicit request only; poll via `exa_agent_run_status`). |
-| **Brave** (`brave_web_search`, `brave_news_search`, `brave_llm_context`, `brave_image_search`) | Independent web/news, Goggles, grounding chunks | Direct `brave_llm_context` defaults to **8192** tokens (`search_auto context` uses **4096**); prefer `maximumNumberOfTokens`, `maximumNumberOfTokensPerUrl`, `maximumNumberOfUrls`, and `includeFetchMetadata`. `extraSnippets: true` adds up to 5 excerpts. |
-| **You.com** (`you_search`, `you_contents`; keyless `you_mcp_you_search`, `you_mcp_you_extract`, `you_mcp_you_discover`) | Unified Web + News, live `knowledge` cards (`standard` or `pro` for people/companies), highlights, `/v1/extract` URL reading | `preferNews`, `contentLevel` (`snippets`/`highlights`/`full_page`), `extractionSource`, `knowledge` (`standard` or `pro` + count). `you_contents` uses `/v1/extract` (`parseEffort`: `lite`/`standard`, `crawlTimeout`: 2-100s default 30s, `maxAgeSeconds: 0` forces live fetch). |
-| **Parallel** (`parallel_search`, `parallel_extract`, `parallel_image_search`; keyless `parallel_mcp_web_search`, `parallel_mcp_web_fetch`, `parallel_mcp_image_search`) | Broad semantic objectives, 1-20 URL extract, semantic images | Objective in `query` + 1-3 `searchQueries`; `mode`: `fast` (default), `turbo` (EN/JA, no path prefixes), `basic`, `advanced`. Combines `includeDomains` + `excludeDomains` (case-sensitive paths, max 200). Publish date is `afterDate`; `asOf` sets Lookback cutoff (mutually exclusive with `maxAgeSeconds`). `parallel_extract` supports `objective`, `fullContent`, `links: true`, `asOf`. |
-| **Serper** (`serper_search`, `serper_news`, `serper_images`, `serper_scholar`, `serper_lens`) | Google SERP, Scholar (citations + `pdfUrl`), Lens | Free keys reject complex dorks (`inurl:`, `intitle:`, `filetype:`); use Brave/You for strict operators. `serper_scholar` has no `tbs` filter. >10 results doubles credits. |
-| **DeepSeek** (`deepseek_search`, `deepseek_fetch`) | Chinese/bilingual search with `rerankScore`/`authority`, Markdown fetch | Strict **128 code-point** query cap (incl. operators); `needContent: true` for fuller text. |
-| **Vercel Gateway** (`vercel_deepseek_search`, `vercel_deepseek_fetch`, `vercel_parallel_fast`) | Hosted DeepSeek search/fetch & Parallel Fast | 128-char cap on `vercel_deepseek_search`; `vercel_parallel_fast` pins `mode: fast` with domain/date/`maxCharsTotal` filters (promo auto-routing through 2027-01-31). |
-| **Direct Markdown** (`direct_markdown_fetch`) | Zero-cost native `text/markdown` fetch | Public http(s) ports 80/443 only; non-Markdown HTML throws page error so `fetch_auto` falls through. Surfaces restrictive `Content-Signal` directives when present. |
-| **Octen** (`octen_search`, `octen_news_search`, `octen_extract`) | Fast (~0.3s) highlights, dedicated news search, 1-20 URL extract | `octen_search`: `premier: true`, `resultType` (`standard`/`dynamic`), `includeText`/`excludeText`, `timeBasis`/`startTime`/`endTime`, up to 1,200 domains, `language: ["zh"]`, `fullContent: true`. `octen_news_search`: third in `current` (supports `fullContent`, `subjects`). `octen_extract`: `mode`, `includeLinks`. |
-| **Firecrawl** (`firecrawl_firecrawl_*`; keyless `firecrawl_mcp_firecrawl_scrape`, `firecrawl_mcp_firecrawl_parse`) | JS scrape, document `firecrawl_firecrawl_parse`, JSON extract, `map`, `crawl`, developer/paper/gov search | Avoid `firecrawl_firecrawl_search` for routine lookup (narrow US queries can trigger Ultrasearch surcharges). Write/crawl/agent tools need explicit intent. |
-| **Tavily & LinkUp** (`tavily_tavily_*`, `tavily_keyless_search`, `tavily_keyless_fetch`, `linkup_linkup_*`) | Managed & keyless extract/search, crawl/map, deep sourced research | Tavily supports Chinese `language` filters and keyless REST access (`tavily_keyless_*`). `fetch_auto(quality="max")` uses LinkUp `mode: "pro"` + `renderJs: true`. Reserve paid plain search for extraction, crawling, or explicit research jobs. |
-| **AnySearch** (`anysearch_search`, `anysearch_batch_search`, `anysearch_extract`, `anysearch_get_sub_domains`) | Manual batch search, directory, verticals | Always call `anysearch_get_sub_domains` before vertical search and pass only returned schema fields; verify results. |
-| **TinyFish & Jina** (`tinyfish_fetch`, `tinyfish_search`, `jina_search`) | Chromium fetch (1-10 URLs, selectors, `links`, cache validators), vertical search (`web`/`news`/`research_paper`), compact search | `tinyfish_fetch`: `includeValidators`, `ifNoneMatch`, `ifModifiedSince` (single URL; emits `Cache validators` text over MCP for `markdown`), `imageLinks`, `iframeLinks`, `perUrlTimeoutMs` <= 110,000. `tinyfish_search`: `page` (0-10), `pubYearMin`/`pubYearMax` (for `research_paper`). `jina_search`: `num` <= 20, `gl`/`hl`/`page`, defaults to `no-content`. Jina Reader & TinyFish Browser/Agent are not exposed. |
-| **Querit** (`querit_search`, `querit_contents`) | Web lookup, `code`/`finance` verticals, 1-10 URL extract | `querit_search`: `highlights`, `contentMaxChars`, `resourceTags` (`github`/`qa`), `rankPreference` (`relevance`/`freshness`, not with `vertical: code`); `countries`/`languages` take lowercase full English names (`united states`, `english`). `querit_contents`: `extrasMeta` (default on), `format`, `crawlTimeout`, `highlights`. |
-| **Grok** (`grok_x_search`, `grok_web_x_search`, `grok_web_search`) | X posts/threads, multimodal image/video, Web+X synthesis | Returns cited answer, not URL list. `depth`: `fast` (5-10s), `deep` (4 agents, 30-60s), `max` (16 agents, 1-5m, ~$2-3). `toDate` is exclusive (`[fromDate, toDate)` UTC). `[Grok no ... search was run]` = unsourced memory. Cached 15m. |
-| **Doubao** (`doubao_search`) | Chinese local search (Custom edition: `sites` <= 20, `blockHosts` <= 5, `timeRange`, `industry`, `icpHostOnly`, `authInfoLevel`) | **Explicit user authorization only.** Never automatic or fallback. |
-
-## Status, Profiles, and Origin Checks
-
-- **Pool status**: `search_pool_status` reports the active `routing` policy, masked key health, per-capability `recentFailure` and EWMA `latencyMs` (persistently slow or flaky providers softly demote behind fast healthy peers without cross-capability bleed), and cached balances with units (`credits`, `USD`, `cents`, `CNY`) and age. `refreshQuota: true` performs live billing reads for owner callers only (local STDIO/CLI or owner HTTP tokens).
-- **Profiles**: `full` exposes unified tools, status, probe, and all enabled provider tools (hides `provider_tools`/`provider_call`); `curated` exposes unified tools, status, probe, gateway, and 14 specialist tools; `lean` exposes only the 7 unified/status/probe/gateway tools.
-- **Origin & verification**: check matched file, repo identity, commit date, and fork/rename history before saying a string "originates from" (出自) a project; use `rg` or `gh search code` for local/freshly pushed code.
+Quote `'@args.json'` in PowerShell or pipe JSON to `--input -`. `--no-cache` bypasses local result reuse. Reserve `quota`, `reset`, `config`, `cache-clear`, `migrate-config` and `probe` for operator work. Never change interfaces to defeat a permission denial.

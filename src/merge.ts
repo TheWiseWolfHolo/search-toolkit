@@ -20,6 +20,13 @@ const TRACKING_PARAM = /^(?:utm_|fbclid$|gclid$|msclkid$|mc_cid$|mc_eid$|ref_src
 const RRF_K = 20;
 const SCORE_EPSILON = 1e-12;
 
+/** Citation links must be absolute HTTP(S) URLs without embedded credentials. */
+export function isCitationUrl(value: unknown): value is string {
+  if (typeof value !== "string" || !/^https?:\/\//i.test(value) || /[\u0000-\u0020\u007f]/.test(value)) return false;
+  const parsed = URL.parse(value);
+  return Boolean(parsed && parsed.hostname && !parsed.username && !parsed.password);
+}
+
 /**
  * Document identity for search and citations. Preserve the origin, exact path,
  * hash routes and the order of repeated parameters. Only the key is normalized.
@@ -157,7 +164,7 @@ export function mergeItems(
   for (let position = 0; position < depth; position += 1) {
     for (const { provider, index = provider, items } of lists) {
       const item = items[position];
-      if (!item?.url) continue;
+      if (!item || !isCitationUrl(item.url)) continue;
       const key = canonicalUrl(item.url);
       let entry = merged.get(key);
       if (!entry) {

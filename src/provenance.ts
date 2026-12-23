@@ -1,3 +1,4 @@
+import { DERIVED_KEY_PREFIX_PATTERNS } from "./providers/definitions.js";
 import type { ToolBinding } from "./types.js";
 
 export interface Route {
@@ -14,11 +15,11 @@ export function result(value: unknown): unknown {
 
 const KNOWN_SECRETS = new Set<string>();
 let sortedKnownSecrets: string[] | undefined;
-const KNOWN_KEY_PREFIX = /\b(?:sk-[A-Za-z0-9_-]{12,}|tvly-[A-Za-z0-9_-]{12,}|fc-[A-Za-z0-9_-]{12,}|vck_[A-Za-z0-9_-]{12,}|BSA[A-Za-z0-9_-]{16,}|pplx-[A-Za-z0-9_-]{12,}|xai-[A-Za-z0-9_-]{12,}|exa-[A-Za-z0-9_-]{12,})/g;
+const KNOWN_KEY_PREFIX = new RegExp(`\\b(?:${DERIVED_KEY_PREFIX_PATTERNS.join("|")})`, "g");
 const BEARER_HEADER = /\b(Bearer\s+)[^\s"'`<>]+/gi;
 const SECRET_QUERY_PARAM = /([?&][a-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|key)=)[^&\s"'`<>]+/gi;
 const PLAIN_SNAKE_IDENTIFIER = /^[a-z]+(?:_[a-z]+)+$/;
-const SCREAMING_SNAKE_IDENTIFIER = /^[A-Z]+(?:_[A-Z]+)+$/;
+const SCREAMING_SNAKE_IDENTIFIER = /^[A-Z]{2,}(?:_[A-Z]{2,})+(?:_[0-9]{1,4})?$/;
 const PLAIN_KEBAB_SLUG = /^[a-z]+(?:-[a-z]+){2,}$/;
 const UUID_TOKEN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -40,7 +41,7 @@ export function registerKnownSecrets(keys: Iterable<string>): void {
   let changed = false;
   for (const raw of keys) {
     const value = raw.trim();
-    if (value.length >= 6 && !value.startsWith("env:") && !value.startsWith("file:")) {
+    if (value.length >= 6 && !value.startsWith("env:") && !value.startsWith("file:") && !value.startsWith("hushkey:")) {
       if (!KNOWN_SECRETS.has(value)) {
         KNOWN_SECRETS.add(value);
         changed = true;

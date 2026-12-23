@@ -2,7 +2,8 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { ResolvedRoutingPolicy } from "./config.js";
 import type { ResultCache } from "./cache.js";
 import { slotTier } from "./keys.js";
-import { accountQuotaStatus, isLowBalance } from "./quota.js";
+import { providerDefinitionFor } from "./providers/definitions.js";
+import { accountQuotaStatus, isLowBalance, quotaEndpointFor } from "./quota.js";
 import { objectRecord } from "./rest/normalize.js";
 import { formatDuration, type RotationStore } from "./rotation.js";
 import type { CallToolOptions, ProviderConfig, ToolkitConfig, ToolkitProfile } from "./types.js";
@@ -61,43 +62,60 @@ export function poolStatus(
   verbose: boolean,
   isOwner: boolean,
 ): unknown {
-  const rotation = annotateSlots(config, rotationStore.status(provider, config.keys), isOwner);
-  return verbose ? rotation : compactRotation(rotation);
+  const rotation = annotateSlots(provider, config, rotationStore.status(provider, config.keys), isOwner);
+  return verbose ? rotation : compactRotation(rotation, provider, config);
 }
 
-/** Add each slot's plan and label from the config; neither is secret. */
-export function annotateSlots(config: ProviderConfig, rotation: SlotStatus, isOwner: boolean): SlotStatus {
+/** Add each slot's plan, label, and account from the config; none are secret, and label/account stay owner-only. */
+export function annotateSlots(provider: string, config: ProviderConfig, rotation: SlotStatus, isOwner: boolean): SlotStatus {
+  const hideLegacyQuota = providerDefinitionFor(provider, config)?.quota?.hideLegacyQuotaColumns === true;
   return {
     ...rotation,
     keys: rotation.keys.map((key) => {
       const tier = slotTier(config, key.slot);
       const label = config.keyMeta?.[key.slot]?.label;
+      const account = config.keyMeta?.[key.slot]?.account;
       const status = { ...key.status };
-      if (!isOwner) delete status.last_error;
+      if (!isOwner) {
+        delete status.last_error;
+        for (const field of Object.keys(status)) if (field.startsWith("quota_") || field === "monthlyRequests") delete status[field];
+      }
       // Older Brave builds stored a monthly request count in the balance columns.
-      if (config.integration.kind === "rest" && config.integration.adapter === "brave") {
+      if (hideLegacyQuota) {
         for (const field of ["quota_remaining", "quota_checked", "quota_checked_at", "quota_unit", "quota_stale"]) delete status[field];
       }
-      return { ...key, status, ...(tier ? { tier } : {}), ...(isOwner && label ? { label } : {}) };
+      return {
+        ...key,
+        status,
+        ...(tier ? { tier } : {}),
+        ...(isOwner && label ? { label } : {}),
+        ...(isOwner && account ? { account } : {}),
+      };
     }),
   };
 }
 
-export function compactRotation(rotation: SlotStatus): unknown {
+export function compactRotation(rotation: SlotStatus, provider?: string, config?: ProviderConfig): unknown {
   const counts = { healthy: 0, cooldown: 0, disabled: 0, exhausted: 0 };
   const unhealthySlots: Array<Record<string, unknown>> = [];
   const balances: Array<Record<string, unknown>> = [];
   const requestQuotas: Array<Record<string, unknown>> = [];
+  const quotaEndpoint = provider ? quotaEndpointFor(provider, config) : undefined;
   for (const key of rotation.keys) {
     const details = key.status as Record<string, unknown>;
     if (typeof details.quota_remaining === "number") {
       const unit = typeof details.quota_unit === "string" ? details.quota_unit : undefined;
+      const account = (key as { account?: string }).account;
+      const lowBalance = quotaEndpoint?.exhaustOnZero === false && details.quota_remaining <= 0
+        ? false
+        : isLowBalance(details.quota_remaining, unit);
       balances.push({
         slot: key.slot,
+        ...(account ? { account } : {}),
         remaining: details.quota_remaining,
         unit,
         checkedAt: details.quota_checked_at,
-        ...(details.quota_stale === true ? { stale: true } : { lowBalance: isLowBalance(details.quota_remaining, unit) }),
+        ...(details.quota_stale === true ? { stale: true } : { lowBalance }),
       });
     }
     if (details.monthlyRequests) requestQuotas.push({ slot: key.slot, ...objectRecord(details.monthlyRequests) });

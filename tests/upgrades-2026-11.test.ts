@@ -9,7 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { migrateConfig, normalizeConfig } from "../src/config.js";
 import {
-  HttpError, isConnectionFailure, isQuotaExhausted, shouldFailoverProvider, shouldRetryWithNextKey,
+  classifyFailure, HttpError, isConnectionFailure, isQuotaExhausted, shouldFailoverProvider, shouldRetryWithNextKey,
   TargetPageError, ToolResultError,
 } from "../src/errors.js";
 import { focusExcerpt } from "../src/excerpt.js";
@@ -58,10 +58,30 @@ test("redact preserves snake_case error codes and tool names while masking real 
 });
 
 test("error classification covers Tavily 432/433/434, TinyFish daily cap, and prevents ToolResultError disconnects", () => {
-  assert.equal(penaltyFor(432, 0)?.status, "exhausted");
-  assert.equal(penaltyFor(433, 0)?.status, "exhausted");
-  assert.equal(penaltyFor(434, 0)?.status, "cooldown");
-  assert.equal(shouldRetryWithNextKey(434), true);
+  for (const status of [432, 433, 434]) {
+    assert.equal(penaltyFor(status, 0), undefined);
+    assert.equal(shouldRetryWithNextKey(status), false);
+  }
+  const keyLimit = classifyFailure(new HttpError("API key usage limit exceeded", 432));
+  assert.equal(keyLimit.kind, "quota_exhausted");
+  assert.equal(keyLimit.retryNextKey, true);
+  for (const error of [
+    new HttpError("Plan limit", 432), new HttpError("PAYGO limit", 433),
+    new HttpError("spend_cap_exceeded", 429), new HttpError("free_allowance_exhausted", 429),
+    new HttpError("quota_for_entity_exceeded", 402), new HttpError("project budget exceeded", 403),
+  ]) {
+    const failure = classifyFailure(error);
+    assert.equal(failure.kind, "policy_block");
+    assert.equal(failure.benchKey, false);
+    assert.equal(failure.retryNextKey, false);
+    assert.equal(failure.failoverProvider, false);
+  }
+  for (const error of [new HttpError("Flex Tier Capacity", 434), new HttpError("organization rate limit", 429)]) {
+    const failure = classifyFailure(error);
+    assert.equal(failure.kind, "shared_rate_limit");
+    assert.equal(failure.benchKey, false);
+    assert.equal(failure.retryNextKey, false);
+  }
   assert.equal(shouldFailoverProvider(new HttpError("HTTP 434: Flex Tier Capacity", 434)), true);
   assert.equal(isQuotaExhausted(new HttpError("HTTP 429: free_allowance_exhausted", 429)), true);
   assert.equal(isQuotaExhausted(new HttpError("HTTP 400: query exceeds your plan's max length", 400)), false);
@@ -576,21 +596,20 @@ test("direct_markdown skipped probe does not consume fetch_auto failover slots a
   await toolkit.initialize();
   const original = globalThis.fetch;
   const hitHosts: string[] = [];
+  let denied = true;
   const mockFetch: typeof fetch = async (input) => {
     const url = String(input);
     hitHosts.push(new URL(url).hostname);
     if (url.includes("api.deepseek.com")) {
-      return new Response('{"error":"blocked"}', { status: 403 });
+      return Response.json({ title: "Success Page", content: "Readable body content from DeepSeek fallback. ".repeat(5) });
     }
     if (url.includes("api.parallel.ai")) {
-      return Response.json({ results: [], errors: [{ url: "https://1.1.1.1/page", http_status_code: 403, content: "blocked" }] });
+      return Response.json({ results: [], errors: [{
+        url: "https://1.1.1.1/page", http_status_code: denied ? 403 : 503, content: denied ? "forbidden" : "unavailable",
+      }] });
     }
     if (url.includes("ydc-index.io")) {
-      return Response.json({
-        title: "Success Page",
-        url: "https://1.1.1.1/page",
-        contents: { markdown: "# Success\n\n" + "Readable body content from You.com fallback. ".repeat(5) },
-      });
+      return new Response("Unavailable", { status: 503 });
     }
     // direct_markdown hits https://1.1.1.1/page directly and receives HTML -> skipped cleanly.
     return new Response("<html><body>HTML only</body></html>", { status: 200, headers: { "Content-Type": "text/html" } });
@@ -603,17 +622,20 @@ test("direct_markdown skipped probe does not consume fetch_auto failover slots a
   assert.ok(dmBinding);
   dmBinding.call = (args) => dmAdapter.call("direct_markdown_fetch", args, "", toolkit.config.providers.direct_markdown!);
   try {
-    // 1.1.1.1 skips DNS so test stays 100% offline. direct_markdown (skipped) + deepseek (fail #1)
-    // + parallel (fail #2) + you (success #3): requires skipped probe NOT to consume the 3-provider cap!
+    await assert.rejects(toolkit.callTool("fetch_auto", { url: "https://1.1.1.1/page" }), /page answered 403/);
+    assert.deepEqual(hitHosts, ["1.1.1.1", "api.parallel.ai"]);
+    denied = false;
+    hitHosts.length = 0;
+    // Native Markdown skipping HTML must still leave all three ordinary attempts.
     const out = await toolkit.callTool("fetch_auto", { url: "https://1.1.1.1/page" }) as {
       content: Array<{ text?: string }>;
       isError?: boolean;
     };
     assert.equal(out.isError, undefined);
     const text = out.content.map((block) => block.text ?? "").join("\n");
-    assert.match(text, /Readable body content from You\.com fallback/);
+    assert.match(text, /Readable body content from DeepSeek fallback/);
     assert.doesNotMatch(text, /direct_markdown_fetch:skipped/);
-    assert.deepEqual(hitHosts, ["1.1.1.1", "api.deepseek.com", "api.parallel.ai", "ydc-index.io"]);
+    assert.deepEqual(hitHosts, ["1.1.1.1", "api.parallel.ai", "ydc-index.io", "api.deepseek.com"]);
   } finally {
     globalThis.fetch = original;
     await toolkit.close();

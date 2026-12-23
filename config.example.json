@@ -2,18 +2,61 @@
   "version": 2,
   "statePath": "C:/Users/you/.config/search-toolkit/state.db",
   "profile": "full",
-  "routing": { "preset": "quality" },
+  "routing": { "preset": "quality", "refreshAllowances": true },
   "shaping": { "maxDescriptionChars": 700, "maxParamDescriptionChars": 220 },
+  "secrets": { "hushkeyMode": "auto" },
   "providers": {
+    "keenable": {
+      "enabled": false,
+      "auto": ["search", "fetch"],
+      "defaultTier": "free",
+      "keys": [
+        { "key": "hushkey:KEENABLE_API_KEY_1", "account": "org-1", "label": "org-1" }
+      ],
+      "integration": { "kind": "rest", "adapter": "keenable" }
+    },
     "exa": {
       "enabled": true,
       "auto": ["search", "fetch"],
       "keys": ["replace-me"],
-      "integration": {
-        "kind": "remote_mcp",
-        "url": "https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa,web_search_advanced_exa,agent_tools",
-        "auth": { "kind": "header", "name": "x-api-key" }
-      }
+      "integration": { "kind": "rest", "adapter": "exa" }
+    },
+    "tavily": {
+      "enabled": true,
+      "auto": ["search", "fetch"],
+      "defaultTier": "free",
+      "keys": ["replace-me"],
+      "integration": { "kind": "rest", "adapter": "tavily" }
+    },
+    "firecrawl": {
+      "enabled": true,
+      "auto": ["fetch"],
+      "strategy": "drain",
+      "defaultTier": "paid",
+      "keys": ["replace-me"],
+      "integration": { "kind": "rest", "adapter": "firecrawl" }
+    },
+    "linkup": {
+      "enabled": true,
+      "auto": ["fetch"],
+      "keys": ["replace-me"],
+      "integration": { "kind": "rest", "adapter": "linkup" }
+    },
+    "perplexity": {
+      "enabled": false,
+      "auto": ["search", "fetch"],
+      "keys": ["env:PERPLEXITY_API_KEY"],
+      "integration": { "kind": "rest", "adapter": "perplexity" }
+    },
+    "monid": {
+      "enabled": false,
+      "auto": ["search", "fetch"],
+      "strategy": "drain",
+      "keys": [
+        { "key": "env:MONID_API_KEY_PRIMARY", "label": "primary" },
+        { "key": "env:MONID_API_KEY_BACKUP", "label": "backup" }
+      ],
+      "integration": { "kind": "rest", "adapter": "monid" }
     },
     "parallel_mcp": {
       "enabled": false,
@@ -42,27 +85,6 @@
       "integration": { "kind": "remote_mcp", "url": "https://mcp.firecrawl.dev/v2/mcp", "auth": { "kind": "none" } },
       "toolPolicy": { "allow": ["firecrawl_scrape", "firecrawl_parse"] }
     },
-    "tavily": {
-      "enabled": true,
-      "auto": ["search", "fetch"],
-      "defaultTier": "free",
-      "keys": ["replace-me"],
-      "integration": {
-        "kind": "remote_mcp",
-        "url": "https://mcp.tavily.com/mcp/",
-        "auth": { "kind": "bearer" }
-      }
-    },
-    "linkup": {
-      "enabled": true,
-      "auto": [],
-      "keys": ["replace-me"],
-      "integration": {
-        "kind": "remote_mcp",
-        "url": "https://mcp.linkup.so/mcp",
-        "auth": { "kind": "bearer" }
-      }
-    },
     "anysearch": {
       "enabled": true,
       "auto": [],
@@ -77,33 +99,6 @@
         "descriptions": {
           "search": "General and vertical web search. Pass only query for general search. To use domain/sub_domain, call anysearch_get_sub_domains first and obey the parameter schema it returns; never guess domain values."
         }
-      }
-    },
-    "firecrawl": {
-      "enabled": true,
-      "auto": ["fetch"],
-      "strategy": "drain",
-      "defaultTier": "paid",
-      "keys": ["replace-me"],
-      "integration": {
-        "kind": "stdio_mcp",
-        "command": "npx",
-        "args": ["-y", "firecrawl-mcp@3.42.0"],
-        "envKey": "FIRECRAWL_API_KEY"
-      },
-      "toolPolicy": {
-        "allow": [
-          "firecrawl_scrape",
-          "firecrawl_parse",
-          "firecrawl_map",
-          "firecrawl_search",
-          "firecrawl_crawl",
-          "firecrawl_check_crawl_status",
-          "firecrawl_developer_search",
-          "firecrawl_research_search_papers",
-          "firecrawl_gov_search",
-          "firecrawl_credit_usage"
-        ]
       }
     },
     "querit": {
@@ -162,7 +157,7 @@
       "integration": {
         "kind": "rest",
         "adapter": "grok",
-        "baseUrl": "https://api.x.ai/v1/responses"
+        "baseUrl": "https://api.grok.com/v1/responses"
       },
       "options": {
         "model": "grok-4.20-0309-non-reasoning",

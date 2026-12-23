@@ -1,4 +1,4 @@
-import { dedupeItems, scopeRank } from "./merge.js";
+import { dedupeItems, isCitationUrl, scopeRank } from "./merge.js";
 import { bodyText } from "./fetching.js";
 import { isRouteContentBlock, isToolErrorResult } from "./provenance.js";
 import { renderPayload } from "./render.js";
@@ -23,6 +23,14 @@ export function itemsOf(output: unknown): unknown[] | undefined {
   return Array.isArray(items) ? items : undefined;
 }
 
+export function hasCitableSearchItems(output: unknown): boolean {
+  return itemsOf(output)?.some((item) => isCitationUrl(objectRecord(item).url)) ?? false;
+}
+
+export function hasCitableImageItems(output: unknown): boolean {
+  return itemsOf(output)?.some((item) => isCitationUrl(objectRecord(item).imageUrl)) ?? false;
+}
+
 export function payloadRecordOf(output: unknown): Record<string, unknown> | undefined {
   if (!output || typeof output !== "object") return undefined;
   const structured = (output as {
@@ -39,16 +47,20 @@ function normalizePath(path: string): string {
 }
 
 export function matchesDomainRule(urlString: string, rule: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(urlString);
-  } catch {
-    return false;
-  }
+  if (!isCitationUrl(urlString)) return false;
+  const parsed = new URL(urlString);
   const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
   const slash = rule.indexOf("/");
-  const ruleHost = (slash >= 0 ? rule.slice(0, slash) : rule).toLowerCase().replace(/^www\./, "");
-  if (host !== ruleHost && !host.endsWith(`.${ruleHost}`)) return false;
+  const rawRuleHost = (slash >= 0 ? rule.slice(0, slash) : rule).toLowerCase();
+  if (rawRuleHost.startsWith("*.")) {
+    const base = rawRuleHost.slice(2).replace(/^www\./, "");
+    if (!base || (host !== base && !host.endsWith(`.${base}`))) return false;
+  } else if (rawRuleHost.startsWith(".")) {
+    if (rawRuleHost.length < 2 || !host.endsWith(rawRuleHost)) return false;
+  } else {
+    const ruleHost = rawRuleHost.replace(/^www\./, "");
+    if (host !== ruleHost && !host.endsWith(`.${ruleHost}`)) return false;
+  }
   if (slash < 0) return true;
   const path = normalizePath(parsed.pathname);
   // Apply URL encoding to Unicode path rules without turning escaped slashes into separators.
@@ -185,8 +197,10 @@ export function assessSearchScope(
     const hit = { ...item };
     if (normalized.length) {
       const title = normalizePhrase(item.title ?? "");
-      const text = normalizePhrase(item.text ?? "");
-      const matched = normalized.every((phrase) => title.includes(phrase) || text.includes(phrase));
+      // Two nonadjacent upstream passages must never satisfy one quoted phrase.
+      const passages = item.highlights?.length
+        ? (item.text ?? "").split(/\r?\n/).map(normalizePhrase) : [normalizePhrase(item.text ?? "")];
+      const matched = normalized.every((phrase) => title.includes(phrase) || passages.some((text) => text.includes(phrase)));
       if (!matched && requireMatch) continue;
       hit.quoteMatch = matched ? "matched" : "unverified";
     }
@@ -219,7 +233,11 @@ export function capSearchOutput(output: unknown, maxCharsPerItem: number | undef
   if (!items || !output || typeof output !== "object") return output;
   const record = output as { content?: unknown };
   if (!Array.isArray(record.content)) return output;
-  const deduped = dedupeItems(items as SearchItem[], limit);
+  const citable = (items as SearchItem[]).filter((item) => {
+    const image = objectRecord(item).imageUrl;
+    return image === undefined ? isCitationUrl(item?.url) : isCitationUrl(image);
+  });
+  const deduped = dedupeItems(citable, limit);
   const updated = replaceStructuredItems(output, deduped, { renderContent: false }) as Record<string, unknown>;
   const payload = payloadRecordOf(updated);
   const renderTarget = payload ? { ...payload, items: deduped } : { items: deduped };

@@ -287,7 +287,10 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
     isOwner: isOwnerPolicy(policy),
     ...(policy.profile ? { profile: policy.profile } : {}),
     ...(policy.routingPreset ? { routingPreset: policy.routingPreset } : {}),
-    ...(policy.tools ? { allowTool: (tool: { name: string }) => policy.tools?.has(tool.name) === true } : {}),
+    ...(policy.tools || !isOwnerPolicy(policy) ? { allowTool: (tool: { name: string }) => {
+      if (!isOwnerPolicy(policy) && (tool.name === "search_rotation_probe" || tool.name.endsWith("_credit_usage"))) return false;
+      return !policy.tools || policy.tools.has(tool.name);
+    } } : {}),
     ...(policy.allowedArgumentValues || policy.allowedToolArguments
       ? {
         assertEffectiveArguments: (toolName: string, arguments_: Record<string, unknown>) => {

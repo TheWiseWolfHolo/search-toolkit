@@ -2,7 +2,7 @@
 
 ## Secrets
 
-- Raw keys live outside the repository: either in a standalone `providers.json`, or referenced via `"env:VAR_NAME"` / `"file:/path/to/secret"` (supporting `~/` expansion). Disabled providers skip secret resolution so unresolved references are never read or transmitted, and `migrate-config` preserves secret references (`keyRefs`) rather than writing resolved values back to disk.
+- Raw keys live outside the repository: either in a standalone `providers.json`, or referenced via `"env:VAR_NAME"`, `"file:/path/to/secret"` (supporting `~/` expansion), or `"hushkey:SECRET_NAME"` (resolved once in a single batched Hushkey session via an authenticated local named pipe / `0700`-scoped Unix socket with a 32-byte timing-safe proof and allowlisted stdio env). Disabled providers skip secret resolution so unresolved references are never read or transmitted, and `migrate-config` preserves secret references (`keyRefs`) rather than writing resolved values back to disk.
 - The repository ignores `.env`, `providers.json`, SQLite state, logs, and package archives.
 - MCP and CLI output expose only masked key slots. Startup registers configured key literals (and their URL-encoded forms) with `redact()`, which masks exact configured secrets, `Bearer` headers, secret query parameters, known provider key prefixes, and high-entropy token runs while preserving lowercase `snake_case` error codes, UUIDs, and tool names. Key health is stored by a truncated SHA-256 fingerprint, never the key.
 - `migrate-config` prints only the list of changes and writes a backup beside the original atomically; it never prints key values.
@@ -15,7 +15,7 @@
 
 - Rotation state is coordinated through an atomic SQLite transaction shared with the result cache and tool catalog on a single WAL connection.
 - Key-auth `401` and `403` bench only the selected key for 1, 6, then 24 hours. The key gets a half-open probe after its window ends. Policy and safety `403` responses never bench keys or trigger failover.
-- `402` and Tavily `432`/`433` (and explicit out-of-credit wording under statusless/400/401/403/429) mark a key exhausted for 30 minutes, then 6 and 24 hours. `429` and Tavily `434` (Flex Tier Capacity) bench for 1, 5, then 15 minutes, or for the provider's `Retry-After` / `X-RateLimit-Reset`.
+- `402` and Tavily `432`/`433` (and explicit out-of-credit wording under statusless/400/401/403/429) mark a key exhausted for 30 minutes, then 6 and 24 hours. When a provider has `accountScopedBalance` and multiple slots share the same `account`, sibling slots in that exhausted account are skipped during failover and deduplicated during `quota` reads. `429` and Tavily `434` (Flex Tier Capacity) bench for 1, 5, then 15 minutes, or for the provider's `Retry-After` / `X-RateLimit-Reset`.
 - Network and `5xx` failures can retry the next healthy key once, do not bench the key, and never reset an already-benched or exhausted key back to healthy.
 - `400`, `404`, `422`, validation errors (`InvalidRequestError`), and unexpected arguments remain request-shape errors; they do not burn through the rest of the key pool.
 - Provider health (`recentFailure`) is tracked per capability (`search`, `images`, `fetch`), so fetch hiccups never demote search on dual-capability providers.

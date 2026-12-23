@@ -1,4 +1,5 @@
 import type { ImageSearchItem, SearchItem } from "../types.js";
+import { safeSlice } from "../shape.js";
 
 export const DEFAULT_ITEM_TEXT_CHARS = 16_000;
 
@@ -43,8 +44,12 @@ export function numberValue(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-const DATE_KEYS = ["page_age", "publish_date", "published_date", "publishedDate", "published", "page_time", "date", "age"];
+const DATE_KEYS = [
+  "publish_date", "published_date", "publishedDate", "publishedAt", "published_at", "publishedTime",
+  "published", "page_time", "date", "page_age", "age",
+];
 const PLACEHOLDER_DATE = /^(?:n\/a|null|none|unknown|undefined|-+)$/i;
+const RFC2822_OR_NAMED_DATE = /^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+)?\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{4}\b|^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4}\b/i;
 
 /** Safely convert a numeric Unix epoch (seconds, ms, us, or ns) to YYYY-MM-DD, returning undefined when out of bounds. */
 export function formatEpochDate(raw: number): string | undefined {
@@ -80,7 +85,17 @@ export function pickDate(item: Record<string, unknown>, keys: readonly string[] 
       if (epoch) return epoch;
       continue;
     }
-    return /^\d{4}-\d{2}-\d{2}/.test(text) ? text.slice(0, 10) : text.slice(0, 40);
+    if (/^\d{4}-\d{2}-\d{2}/.test(text)) return text.slice(0, 10);
+    if (RFC2822_OR_NAMED_DATE.test(text)) {
+      const hasZone = /(?:GMT|UTC|[+-]\d{2}:?\d{2}|Z)\s*$/i.test(text);
+      const parsedMs = Date.parse(hasZone ? text : `${text} UTC`);
+      if (Number.isFinite(parsedMs)) {
+        const parsedDate = new Date(parsedMs);
+        const year = parsedDate.getUTCFullYear();
+        if (year >= 1970 && year <= 2100) return parsedDate.toISOString().slice(0, 10);
+      }
+    }
+    return text.slice(0, 40);
   }
   return undefined;
 }
@@ -158,7 +173,9 @@ export function normalizeItem(value: unknown, options: NormalizeOptions = {}): S
   const clean = options.html ? cleanHighlightText : (text: string) => text;
   const maxChars = options.maxChars ?? DEFAULT_ITEM_TEXT_CHARS;
   const date = pickDate(item, options.dateKeys);
-  const primaryText = firstNonEmptyString(item.text, item.snippet, item.description, item.content, item.summary, item.Summary);
+  // Exa highlights belong to the containing result, even when nearby hits share a title or canonical URL.
+  const highlights = stringList(item.highlights);
+  const primaryText = firstNonEmptyString(item.text, highlights.join("\n"), item.snippet, item.description, item.content, item.summary, item.Summary);
   const extraSnippets = stringList(item.extra_snippets);
   const scholarMeta = [
     typeof item.publicationInfo === "string" ? item.publicationInfo.trim() : "",
@@ -170,7 +187,8 @@ export function normalizeItem(value: unknown, options: NormalizeOptions = {}): S
   return {
     title: clean(firstNonEmptyString(item.title, item.name, item.Title, item.url, item.link, item.Url)),
     url: firstNonEmptyString(item.url, item.link, item.Url),
-    text: clean(combined).slice(0, maxChars),
+    text: safeSlice(clean(combined), 0, maxChars),
+    ...(highlights.length ? { highlights } : {}),
     ...(date ? { date } : {}),
   };
 }
@@ -203,7 +221,7 @@ export function normalizeYouSection(
       section,
       title: firstNonEmptyString(item.title, url),
       url,
-      text: body.join("\n").slice(0, maxChars),
+      text: safeSlice(body.join("\n"), 0, maxChars),
       ...(date ? { date } : {}),
     };
   });
@@ -223,11 +241,31 @@ export function normalizeYouKnowledge(
       : [];
     const credit = attributions.length ? ` (Source: ${attributions.join(", ")})` : "";
     const date = pickDate(item, ["as_of", "date"]);
+    const baseDesc = firstNonEmptyString(item.description, item.summary, item.subtitle);
+    const facts: string[] = [];
+    if (Array.isArray(item.facts)) {
+      for (const entry of item.facts.slice(0, 8)) {
+        const fact = objectRecord(entry);
+        const k = firstNonEmptyString(fact.label, fact.name, fact.key);
+        const v = firstNonEmptyString(fact.value, fact.text);
+        if (k && v) facts.push(`${k}: ${v}`);
+        else if (v) facts.push(v);
+      }
+    }
+    const listSummary = Array.isArray(item.items)
+      ? item.items.slice(0, 8).map((entry) => {
+          const obj = objectRecord(entry);
+          const name = firstNonEmptyString(obj.title, obj.name, obj.label);
+          const desc = firstNonEmptyString(obj.description, obj.value, obj.subtitle);
+          return name && desc ? `${name}: ${desc}` : name || desc;
+        }).filter(Boolean)
+      : [];
+    const body = [baseDesc, ...facts, ...listSummary].filter(Boolean).join("\n");
     return {
       section: "knowledge",
-      title: firstNonEmptyString(item.title) || "Knowledge",
+      title: firstNonEmptyString(item.title, item.name) || "Knowledge",
       url: firstNonEmptyString(item.url),
-      text: `${firstNonEmptyString(item.description)}${credit}`.slice(0, maxChars),
+      text: safeSlice(`${body}${credit}`, 0, maxChars),
       ...(date ? { date } : {}),
     };
   });
@@ -241,7 +279,7 @@ export function normalizeParallelItem(value: unknown, maxChars = DEFAULT_ITEM_TE
   return {
     title: firstNonEmptyString(item.title, url),
     url,
-    text: excerpts.join("\n").slice(0, maxChars),
+    text: safeSlice(excerpts.join("\n"), 0, maxChars),
     ...(date ? { date } : {}),
   };
 }
@@ -324,18 +362,19 @@ function parseMarkdownResultBlocks(text: string): SearchItem[] | undefined {
     if (!match) continue;
     let body = (match[3] ?? "").split(/\r?\n/).map((line) => line.replace(/^\s*-\s+/, "").trim()).filter(Boolean).join("\n");
     let date: string | undefined;
-    const dated = body.match(/\s*date:\s*([^\n]+)$/i);
+    const dated = body.match(/^(?:\*\*)?(?:published|date)(?:\*\*)?:[ \t]*([^\n]+)$/im)
+      ?? body.match(/[ \t]+date:[ \t]*([^\n]+)$/i);
     if (dated?.[1]) {
       const rawDate = dated[1].trim();
       if (rawDate && !PLACEHOLDER_DATE.test(rawDate)) {
         date = /^\d{4}-\d{2}-\d{2}/.test(rawDate) ? rawDate.slice(0, 10) : rawDate.slice(0, 40);
       }
-      body = body.slice(0, dated.index).trim();
+      body = body.replace(dated[0], "").replace(/\n{2,}/g, "\n").trim();
     }
     items.push({
       title: (match[1] ?? "").trim(),
       url: (match[2] ?? "").trim(),
-      text: body.slice(0, DEFAULT_ITEM_TEXT_CHARS),
+      text: safeSlice(body, 0, DEFAULT_ITEM_TEXT_CHARS),
       ...(date ? { date } : {}),
     });
   }
@@ -412,7 +451,7 @@ function parseTitleUrlBlocks(text: string): SearchItem[] | undefined {
     items.push({
       title: title || url,
       url,
-      text: rest.slice(0, DEFAULT_ITEM_TEXT_CHARS),
+      text: safeSlice(rest, 0, DEFAULT_ITEM_TEXT_CHARS),
       ...(date ? { date } : {}),
     });
   }
