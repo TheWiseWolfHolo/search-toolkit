@@ -49,6 +49,10 @@ export type HushkeyResolutionMode = "auto" | "mcp" | "env";
 export interface SecretsConfig {
   /** Absolute path to HushKey's installed MCP CLI entry point (or env SEARCH_TOOLKIT_HUSHKEY_CLI). */
   hushkeyCli?: string;
+  /** Loopback-only HTTP MCP URL for a shared HushKey daemon or McpHub route (or env SEARCH_TOOLKIT_HUSHKEY_URL). */
+  hushkeyUrl?: string;
+  /** Absolute path (or ~/...) to a local UTF-8 Bearer token file for `hushkeyUrl` (or env SEARCH_TOOLKIT_HUSHKEY_TOKEN_FILE). */
+  hushkeyTokenFile?: string;
   /** How `hushkey:<NAME>` refs are resolved: "auto" (env then batched MCP), "mcp" (always batched MCP), or "env" (launcher env only). */
   hushkeyMode?: HushkeyResolutionMode;
   /** Timeout in ms for one batched HushKey MCP resolution (1000-120000, default 90000). */

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import test from "node:test";
 import { prioritizeRenewable, recordIncludedCredits } from "../src/allowance.js";
 import { integrationFingerprint, ToolCatalogCache } from "../src/catalog.js";
@@ -14,7 +17,7 @@ import { RestProvider, type RestAdapter } from "../src/rest/base.js";
 import { maskKey, RotationStore } from "../src/rotation.js";
 import {
   DEFAULT_HUSHKEY_TIMEOUT_MS, isUnresolvedSecretRef, parseHushkeyRef, resolveBillingCredentials,
-  resolveConfigHushkeySecrets, resolveHushkeySecrets,
+  resolveConfigHushkeySecrets, resolveHushkeySecrets, resolveSecretsOptions,
 } from "../src/secrets.js";
 import { poolStatus } from "../src/status.js";
 import { SearchToolkit, SECRET_RESOLUTION_COOLDOWN_MS } from "../src/toolkit.js";
@@ -857,6 +860,471 @@ test("resolveBillingCredentials honors SEARCH_TOOLKIT_HUSHKEY_MODE, plan_allowan
     assert.equal(view.lowBalance, undefined);
   } finally {
     rotation.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("secrets.hushkeyUrl strictly enforces loopback hosts and secrets.hushkeyTokenFile rejects inline tokens without leaking them", async () => {
+  const tokenPath = process.platform === "win32" ? "C:\\Hushkey\\http.token" : "/etc/hushkey/http.token";
+  const baseConfig = (secrets: Record<string, unknown>) => ({
+    version: 2,
+    statePath: "state.db",
+    secrets,
+    providers: {
+      brave: {
+        enabled: true,
+        auto: ["search"],
+        keys: ["plain-key"],
+        integration: { kind: "rest", adapter: "brave" },
+      },
+    },
+  });
+
+  // Valid loopback URLs and local token file paths normalize cleanly with zero warnings.
+  for (const url of [
+    "http://127.0.0.1:18471/s/hushkey/mcp",
+    "http://127.0.0.1:18488/mcp",
+    "http://localhost:18488/mcp",
+    "http://[::1]:18488/mcp",
+    "https://127.0.0.1:18488/mcp",
+  ]) {
+    const { config, notes } = normalizeConfig(baseConfig({ hushkeyUrl: url, hushkeyTokenFile: tokenPath }));
+    assert.deepEqual(notes, []);
+    assert.equal(config.secrets?.hushkeyUrl, url);
+    assert.equal(config.secrets?.hushkeyTokenFile, tokenPath);
+  }
+  assert.deepEqual(
+    normalizeConfig(baseConfig({ hushkeyUrl: "http://127.0.0.1:18488/mcp", hushkeyTokenFile: "~/.config/hushkey/token" })).notes,
+    [],
+  );
+
+  // Non-loopback hosts, non-HTTP protocols, and URL userinfo must be rejected.
+  for (const badUrl of [
+    "https://evil.example/mcp",
+    "http://127.0.0.1.evil.example/mcp",
+    "http://localhost.evil.example/mcp",
+    "http://0.0.0.0:18488/mcp",
+    "http://[::]:18488/mcp",
+    "http://127.0.0.2:18488/mcp",
+    "file:///etc/passwd",
+    "ws://127.0.0.1:18488/mcp",
+  ]) {
+    assert.throws(
+      () => normalizeConfig(baseConfig({ hushkeyUrl: badUrl })),
+      /loopback/i,
+      `Expected non-loopback/invalid hushkeyUrl to be rejected: ${badUrl}`,
+    );
+  }
+
+  assert.throws(
+    () => normalizeConfig(baseConfig({ hushkeyUrl: "http://user:supersecretpass@127.0.0.1:18488/mcp" })),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /inline credentials/i);
+      assert.ok(!err.message.includes("supersecretpass"));
+      return true;
+    },
+  );
+
+  const inlineToken = "hk_inline_plaintext_token_never_echo";
+  assert.throws(
+    () => normalizeConfig(baseConfig({ hushkeyTokenFile: inlineToken })),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /absolute path/i);
+      assert.ok(!err.message.includes(inlineToken));
+      return true;
+    },
+  );
+
+  // Runtime validation also rejects non-loopback URLs (direct option and env override).
+  await assert.rejects(
+    resolveHushkeySecrets(["ANY_SECRET"], {
+      hushkeyUrl: "https://evil.example/mcp",
+      hushkeyMode: "mcp",
+    }),
+    /loopback/i,
+  );
+
+  const prevUrl = process.env.SEARCH_TOOLKIT_HUSHKEY_URL;
+  process.env.SEARCH_TOOLKIT_HUSHKEY_URL = "https://evil.example/mcp";
+  try {
+    const opts = resolveSecretsOptions({
+      secrets: { hushkeyMode: "mcp" },
+      providers: {},
+    });
+    assert.equal(opts.hushkeyUrl, "https://evil.example/mcp");
+    await assert.rejects(resolveHushkeySecrets(["ANY_SECRET"], opts), /loopback/i);
+  } finally {
+    if (prevUrl === undefined) delete process.env.SEARCH_TOOLKIT_HUSHKEY_URL;
+    else process.env.SEARCH_TOOLKIT_HUSHKEY_URL = prevUrl;
+  }
+});
+
+test("shared HTTP MCP Hushkey transport resolves secrets over StreamableHTTPClientTransport with headers, env overrides, and zero token leakage", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-hushkey-http-"));
+  const expectedToken = "hk_shared_bearer_token_test_778899";
+  const tokenFile = join(dir, "hushkey-http.token");
+  // Include UTF-8 BOM + trailing CRLF to confirm clean UTF-8 trimming.
+  writeFileSync(tokenFile, `\uFEFF  ${expectedToken}\r\n`, "utf8");
+
+  const vault: Record<string, string> = {
+    HTTP_SECRET_ONE: "keen_http_resolved_secret_1111",
+    HTTP_SECRET_TWO: "keen_http_resolved_secret_2222",
+    HTTP_BILLING_TOKEN: "par_http_billing_token_3333",
+  };
+
+  interface RecordedCall {
+    method: string;
+    path: string;
+    authorization: string | undefined;
+    clientHeader: string | undefined;
+    rpcMethod?: string;
+    toolName?: string;
+    cwd?: unknown;
+  }
+  const recorded: RecordedCall[] = [];
+  let runWithSecretsCount = 0;
+  let deleteSessionCount = 0;
+
+  const server = createHttpServer((req, res) => {
+    const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+    const clientHeader = typeof req.headers["x-mcp-client"] === "string" ? req.headers["x-mcp-client"] : undefined;
+    const path = req.url ?? "";
+
+    if (authHeader !== `Bearer ${expectedToken}`) {
+      const receivedRaw = authHeader?.replace(/^Bearer\s+/i, "") ?? "";
+      res.writeHead(401, { "content-type": "text/plain" });
+      res.end(`Rejected authorization header ${authHeader ?? "none"} raw=${receivedRaw}`);
+      return;
+    }
+
+    if (req.method === "GET") {
+      res.writeHead(405, { allow: "POST, DELETE", "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "method not allowed" }));
+      return;
+    }
+
+    if (req.method === "DELETE") {
+      deleteSessionCount += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk: string) => { body += chunk; });
+    req.on("end", () => {
+      const msg = JSON.parse(body) as {
+        id?: string | number;
+        method?: string;
+        params?: {
+          protocolVersion?: string;
+          name?: string;
+          arguments?: Record<string, unknown>;
+        };
+      };
+
+      if (msg.method === "notifications/initialized") {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+
+      if (msg.method === "initialize") {
+        recorded.push({
+          method: req.method ?? "",
+          path,
+          authorization: authHeader,
+          clientHeader,
+          rpcMethod: msg.method,
+        });
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "mcp-session-id": "mock-hk-session-1",
+        });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: msg.params?.protocolVersion ?? "2025-03-26",
+            capabilities: { tools: {} },
+            serverInfo: { name: "mock-hushkey-http", version: "1.0.0" },
+          },
+        }));
+        return;
+      }
+
+      if (msg.method === "tools/call") {
+        const toolName = msg.params?.name;
+        const args = msg.params?.arguments ?? {};
+        recorded.push({
+          method: req.method ?? "",
+          path,
+          authorization: authHeader,
+          clientHeader,
+          rpcMethod: msg.method,
+          ...(toolName ? { toolName } : {}),
+          cwd: args.cwd,
+        });
+
+        if (toolName === "list_secrets") {
+          const requestedNames = Array.isArray(args.names) ? args.names as string[] : [];
+          const found = requestedNames
+            .filter((name) => Object.hasOwn(vault, name))
+            .map((name) => ({ name }));
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ secrets: found }) }] },
+          }));
+          return;
+        }
+
+        if (toolName === "run_with_secrets") {
+          runWithSecretsCount += 1;
+          const childEnv = { ...process.env };
+          for (const binding of (args.secrets as string[] | undefined) ?? []) {
+            const [envName, secName] = binding.split("=");
+            if (envName && secName && Object.hasOwn(vault, secName)) {
+              childEnv[envName] = vault[secName];
+            }
+          }
+          const [cmd, ...cmdArgs] = (args.argv as string[] | undefined) ?? [];
+          const child = spawn(cmd!, cmdArgs, {
+            cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+            env: childEnv,
+            stdio: ["pipe", "ignore", "ignore"],
+          });
+          child.stdin.end(typeof args.stdin === "string" ? args.stdin : "");
+          child.once("close", (code) => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { content: [{ type: "text", text: JSON.stringify({ exitCode: code ?? 1 }) }] },
+            }));
+          });
+          child.once("error", () => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { content: [{ type: "text", text: JSON.stringify({ exitCode: 1 }) }] },
+            }));
+          });
+          return;
+        }
+      }
+
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "unexpected request" }));
+    });
+  });
+
+  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const port = (server.address() as AddressInfo).port;
+  const hushkeyUrl = `http://127.0.0.1:${port}/s/hushkey/mcp`;
+  const prevEnvUrl = process.env.SEARCH_TOOLKIT_HUSHKEY_URL;
+  const prevEnvTokenFile = process.env.SEARCH_TOOLKIT_HUSHKEY_TOKEN_FILE;
+  const originalFetch = globalThis.fetch;
+
+  clearKnownSecretsForTest();
+  try {
+    // 1. Direct batched resolution via HTTP MCP transport.
+    const resolved = await resolveHushkeySecrets(["HTTP_SECRET_ONE", "HTTP_SECRET_TWO"], {
+      hushkeyUrl,
+      hushkeyTokenFile: tokenFile,
+      hushkeyMode: "mcp",
+      timeoutMs: 15_000,
+    });
+    assert.equal(resolved.get("HTTP_SECRET_ONE"), "keen_http_resolved_secret_1111");
+    assert.equal(resolved.get("HTTP_SECRET_TWO"), "keen_http_resolved_secret_2222");
+    assert.equal(runWithSecretsCount, 1);
+    assert.equal(deleteSessionCount, 1, "Client cleanly terminates stateful HTTP session on close without killing server");
+
+    const initCall = recorded.find((entry) => entry.rpcMethod === "initialize");
+    const listCall = recorded.find((entry) => entry.toolName === "list_secrets");
+    const runCall = recorded.find((entry) => entry.toolName === "run_with_secrets");
+    assert.ok(initCall && listCall && runCall);
+    for (const call of [initCall, listCall, runCall]) {
+      assert.equal(call.path, "/s/hushkey/mcp");
+      assert.equal(call.authorization, `Bearer ${expectedToken}`);
+      assert.equal(call.clientHeader, "search-toolkit");
+    }
+    assert.equal(typeof listCall.cwd, "string");
+    assert.equal(isAbsolute(listCall.cwd as string), true);
+    assert.equal(typeof runCall.cwd, "string");
+    assert.equal(isAbsolute(runCall.cwd as string), true);
+    assert.equal(redact(`leaked ${expectedToken}`), "leaked <redacted>");
+
+    // 2. Env overrides (SEARCH_TOOLKIT_HUSHKEY_URL + SEARCH_TOOLKIT_HUSHKEY_TOKEN_FILE) work with
+    //    SearchToolkit lazy hydration and override a missing hushkeyCli without killing the live server.
+    process.env.SEARCH_TOOLKIT_HUSHKEY_URL = hushkeyUrl;
+    process.env.SEARCH_TOOLKIT_HUSHKEY_TOKEN_FILE = tokenFile;
+    const cfgPath = join(dir, "providers.json");
+    const missingCli = join(dir, "nonexistent-hushkey-cli.js");
+    writeFileSync(cfgPath, JSON.stringify({
+      version: 2,
+      statePath: join(dir, "state.db"),
+      secrets: { hushkeyCli: missingCli, hushkeyMode: "mcp", hushkeyTimeoutMs: 15_000 },
+      providers: {
+        keenable: {
+          enabled: true,
+          auto: ["search"],
+          keys: ["hushkey:HTTP_SECRET_ONE"],
+          integration: { kind: "rest", adapter: "keenable" },
+        },
+      },
+    }));
+
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (url.startsWith(`http://127.0.0.1:${port}/`)) {
+        return originalFetch(input, init);
+      }
+      assert.match(url, /api\.keenable\.ai\/v1\/search/);
+      assert.equal(new Headers(init?.headers).get("x-api-key"), "keen_http_resolved_secret_1111");
+      return Response.json({
+        results: [{ title: "HTTP Hushkey Hit", url: "https://keen.example/http", snippet: "ok" }],
+      });
+    };
+
+    const toolkit = new SearchToolkit(cfgPath);
+    try {
+      await toolkit.initialize();
+      assert.equal(runWithSecretsCount, 1, "initialize() must stay lazy with zero HTTP Hushkey calls");
+      await toolkit.callTool("keenable_search", { query: "shared http hushkey test" });
+      assert.equal(runWithSecretsCount, 2, "Lazy hydration must reuse live shared HTTP Hushkey server");
+    } finally {
+      await toolkit.close();
+    }
+
+    // 3. resolveBillingCredentials also routes through shared HTTP Hushkey env overrides.
+    const billing = await resolveBillingCredentials(
+      [{ provider: "parallel", account: "main", ref: "hushkey:HTTP_BILLING_TOKEN" }],
+      { hushkeyMode: "mcp", hushkeyTimeoutMs: 15_000 },
+    );
+    assert.deepEqual(billing.get("parallel:main"), { ok: true, value: "par_http_billing_token_3333" });
+    assert.equal(runWithSecretsCount, 3);
+
+    // 4. Error responses echoing Bearer tokens (long or short) must never leak the token or file path.
+    globalThis.fetch = originalFetch;
+    for (const wrongToken of ["wrong_secret_bearer_token_abcdef", "s4t"]) {
+      const badTokenFile = join(dir, `bad-token-${wrongToken.length}.txt`);
+      writeFileSync(badTokenFile, `${wrongToken}\n`, "utf8");
+      await assert.rejects(
+        resolveHushkeySecrets(["HTTP_SECRET_ONE"], {
+          hushkeyUrl,
+          hushkeyTokenFile: badTokenFile,
+          hushkeyMode: "mcp",
+          timeoutMs: 10_000,
+        }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /401|HTTP|Rejected/i);
+          assert.ok(!err.message.includes(wrongToken), `Bearer token leaked in error: ${err.message}`);
+          assert.ok(!err.message.includes(badTokenFile), `Token file path leaked in error: ${err.message}`);
+          return true;
+        },
+      );
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevEnvUrl === undefined) delete process.env.SEARCH_TOOLKIT_HUSHKEY_URL;
+    else process.env.SEARCH_TOOLKIT_HUSHKEY_URL = prevEnvUrl;
+    if (prevEnvTokenFile === undefined) delete process.env.SEARCH_TOOLKIT_HUSHKEY_TOKEN_FILE;
+    else process.env.SEARCH_TOOLKIT_HUSHKEY_TOKEN_FILE = prevEnvTokenFile;
+    clearKnownSecretsForTest();
+    server.closeAllConnections();
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("missing, empty, or multiline hushkeyTokenFile fails cleanly without leaking paths or token content", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-hushkey-tokenfile-"));
+  const missingFile = join(dir, "never-created-unique-token-9911.txt");
+  const emptyFile = join(dir, "empty-token-file.txt");
+  const multilineFile = join(dir, "multiline-token-file.txt");
+  writeFileSync(emptyFile, "   \r\n  ", "utf8");
+  writeFileSync(multilineFile, "secret_first_line_12345\nsecret_second_line_67890\n", "utf8");
+
+  try {
+    await assert.rejects(
+      resolveHushkeySecrets(["ANY_SECRET"], {
+        hushkeyUrl: "http://127.0.0.1:18488/mcp",
+        hushkeyTokenFile: missingFile,
+        hushkeyMode: "mcp",
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Hushkey token file not found/);
+        assert.ok(!err.message.includes(missingFile));
+        assert.ok(!err.message.includes("never-created-unique-token-9911.txt"));
+        assert.ok(!err.message.includes(dir));
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      resolveHushkeySecrets(["ANY_SECRET"], {
+        hushkeyUrl: "http://127.0.0.1:18488/mcp",
+        hushkeyTokenFile: emptyFile,
+        hushkeyMode: "mcp",
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Hushkey token file is empty/);
+        assert.ok(!err.message.includes(emptyFile));
+        assert.ok(!err.message.includes(dir));
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      resolveHushkeySecrets(["ANY_SECRET"], {
+        hushkeyUrl: "http://127.0.0.1:18488/mcp",
+        hushkeyTokenFile: multilineFile,
+        hushkeyMode: "mcp",
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /newline/i);
+        assert.ok(!err.message.includes(multilineFile));
+        assert.ok(!err.message.includes("secret_first_line_12345"));
+        assert.ok(!err.message.includes("secret_second_line_67890"));
+        return true;
+      },
+    );
+
+    // Partial config resolution degrades cleanly without leaking missing token path.
+    const config: ToolkitConfig = {
+      version: 2,
+      statePath: ":memory:",
+      secrets: {
+        hushkeyUrl: "http://127.0.0.1:18488/mcp",
+        hushkeyTokenFile: missingFile,
+        hushkeyMode: "mcp",
+      },
+      providers: {
+        keenable: {
+          enabled: true,
+          auto: ["search"],
+          keys: ["hushkey:KEENABLE_API_KEY_1"],
+          keyRefs: ["hushkey:KEENABLE_API_KEY_1"],
+          integration: { kind: "rest", adapter: "keenable" },
+        },
+      },
+    };
+    const outcome = await resolveConfigHushkeySecrets(config, { continueOnError: true });
+    const reason = outcome.failedProviders.get("keenable") ?? "";
+    assert.match(reason, /Hushkey token file not found/);
+    assert.ok(!reason.includes(missingFile));
+    assert.ok(!reason.includes("never-created-unique-token-9911.txt"));
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
