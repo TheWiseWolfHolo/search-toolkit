@@ -22,7 +22,8 @@ const KEY_FIELDS = new Set(["key", "tier", "label", "account", "allowTools", "de
 const KNOWN_REST_ADAPTERS = new Set<string>(REST_ADAPTER_NAMES);
 const KNOWN_AUTH_KINDS = new Set(["header", "bearer", "query", "none"]);
 const TOP_LEVEL_FIELDS = new Set(["version", "statePath", "profile", "routing", "shaping", "cache", "secrets", "providers"]);
-const SECRETS_FIELDS = new Set(["hushkeyCli", "hushkeyMode", "hushkeyTimeoutMs"]);
+const SECRETS_FIELDS = new Set(["hushkeyCli", "hushkeyUrl", "hushkeyTokenFile", "hushkeyMode", "hushkeyTimeoutMs"]);
+const LOOPBACK_HUSHKEY_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const HUSHKEY_MODES = new Set<HushkeyResolutionMode>(["auto", "mcp", "env"]);
 const HUSHKEY_REF_RE = /^hushkey:([A-Za-z_][A-Za-z0-9_]*)$/;
 const ACCOUNT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -464,10 +465,57 @@ export function validateConfig(config: ToolkitConfig): void {
   for (const [name, provider] of Object.entries(config.providers)) validateProvider(name, provider, config.secrets);
 }
 
+export function parseLoopbackHushkeyUrl(raw: unknown, label = "secrets.hushkeyUrl"): URL {
+  if (typeof raw !== "string" || !raw.trim() || /[\r\n\0]/.test(raw)) {
+    throw new Error(`${label} must be a valid loopback http(s) URL (127.0.0.1, localhost, or [::1])`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new Error(`${label} must be a valid loopback http(s) URL (127.0.0.1, localhost, or [::1])`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`${label} must be a valid loopback http(s) URL (127.0.0.1, localhost, or [::1])`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} must not contain inline credentials`);
+  }
+  if (!LOOPBACK_HUSHKEY_HOSTS.has(parsed.hostname)) {
+    throw new Error(`${label} must use a loopback host (127.0.0.1, localhost, or [::1])`);
+  }
+  return parsed;
+}
+
+export function resolveHushkeyTokenFilePath(raw: unknown, label = "secrets.hushkeyTokenFile"): string {
+  if (typeof raw !== "string") {
+    throw new Error(`${label} must be an absolute path`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) {
+    throw new Error(`${label} must be an absolute path`);
+  }
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    const rest = trimmed.slice(2).trim();
+    if (!rest) throw new Error(`${label} must be an absolute path`);
+    return resolve(homedir(), rest);
+  }
+  if (!isAbsolute(trimmed)) {
+    throw new Error(`${label} must be an absolute path`);
+  }
+  return trimmed;
+}
+
 function validateSecrets(secrets: SecretsConfig): void {
   if (!secrets || typeof secrets !== "object" || Array.isArray(secrets)) throw new Error("secrets must be an object");
   if (secrets.hushkeyCli !== undefined && (typeof secrets.hushkeyCli !== "string" || !isAbsolute(secrets.hushkeyCli))) {
     throw new Error("secrets.hushkeyCli must be an absolute path");
+  }
+  if (secrets.hushkeyUrl !== undefined) {
+    parseLoopbackHushkeyUrl(secrets.hushkeyUrl, "secrets.hushkeyUrl");
+  }
+  if (secrets.hushkeyTokenFile !== undefined) {
+    resolveHushkeyTokenFilePath(secrets.hushkeyTokenFile, "secrets.hushkeyTokenFile");
   }
   if (secrets.hushkeyMode !== undefined && !HUSHKEY_MODES.has(secrets.hushkeyMode)) {
     throw new Error('secrets.hushkeyMode must be "auto", "mcp", or "env"');

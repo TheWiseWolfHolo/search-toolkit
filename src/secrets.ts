@@ -1,10 +1,12 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadBillingCredential } from "./config.js";
+import type { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { loadBillingCredential, parseLoopbackHushkeyUrl, resolveHushkeyTokenFilePath } from "./config.js";
 import { abortError } from "./errors.js";
 import { cleanError, registerKnownSecrets } from "./provenance.js";
 import { objectRecord } from "./rest/normalize.js";
@@ -23,10 +25,16 @@ const HUSHKEY_ENV_ALLOWLIST = new Set([
 
 export interface SecretResolutionOptions {
   hushkeyCli?: string | undefined;
+  hushkeyUrl?: string | undefined;
+  hushkeyTokenFile?: string | undefined;
   hushkeyMode?: HushkeyResolutionMode | undefined;
   timeoutMs?: number | undefined;
   signal?: AbortSignal | undefined;
 }
+
+type HushkeyTransportTarget =
+  | { kind: "http"; url: URL; tokenFile?: string | undefined }
+  | { kind: "stdio"; cliPath: string };
 
 export interface SecretResolutionTarget {
   /** Only resolve keys for these provider names (default: all enabled providers). */
@@ -64,6 +72,22 @@ export function resolveHushkeyCli(config?: Pick<ToolkitConfig, "secrets" | "prov
   return undefined;
 }
 
+/** Resolve effective loopback HushKey HTTP MCP URL from env override or secrets config. */
+export function resolveHushkeyUrl(config?: Pick<ToolkitConfig, "secrets">): string | undefined {
+  const fromEnv = process.env.SEARCH_TOOLKIT_HUSHKEY_URL?.trim();
+  if (fromEnv) return fromEnv;
+  const configured = config?.secrets?.hushkeyUrl?.trim();
+  return configured || undefined;
+}
+
+/** Resolve effective HushKey HTTP Bearer token file path from env override or secrets config. */
+export function resolveHushkeyTokenFile(config?: Pick<ToolkitConfig, "secrets">): string | undefined {
+  const fromEnv = process.env.SEARCH_TOOLKIT_HUSHKEY_TOKEN_FILE?.trim();
+  if (fromEnv) return fromEnv;
+  const configured = config?.secrets?.hushkeyTokenFile?.trim();
+  return configured || undefined;
+}
+
 export function resolveSecretsOptions(
   config?: Pick<ToolkitConfig, "secrets" | "providers">,
   signal?: AbortSignal,
@@ -73,10 +97,56 @@ export function resolveSecretsOptions(
     ?? (envMode === "auto" || envMode === "mcp" || envMode === "env" ? envMode : "auto");
   return {
     hushkeyCli: resolveHushkeyCli(config),
+    hushkeyUrl: resolveHushkeyUrl(config),
+    hushkeyTokenFile: resolveHushkeyTokenFile(config),
     hushkeyMode: mode,
     timeoutMs: config?.secrets?.hushkeyTimeoutMs ?? DEFAULT_HUSHKEY_TIMEOUT_MS,
     signal,
   };
+}
+
+function resolveTransportTarget(
+  options: SecretResolutionOptions,
+  pending?: readonly string[],
+): HushkeyTransportTarget {
+  const rawUrl = options.hushkeyUrl?.trim();
+  if (rawUrl) {
+    const url = parseLoopbackHushkeyUrl(rawUrl, "secrets.hushkeyUrl");
+    const rawTokenFile = options.hushkeyTokenFile?.trim();
+    const tokenFile = rawTokenFile ? resolveHushkeyTokenFilePath(rawTokenFile, "secrets.hushkeyTokenFile") : undefined;
+    return { kind: "http", url, ...(tokenFile ? { tokenFile } : {}) };
+  }
+  const cli = options.hushkeyCli?.trim();
+  if (!cli || !isAbsolute(cli)) {
+    const suffix = pending?.length ? ` for: ${pending.join(", ")}` : "";
+    throw new Error(
+      `Hushkey resolution requires secrets.hushkeyUrl (or SEARCH_TOOLKIT_HUSHKEY_URL) or an absolute secrets.hushkeyCli path (or SEARCH_TOOLKIT_HUSHKEY_CLI)${suffix}`,
+    );
+  }
+  return { kind: "stdio", cliPath: cli };
+}
+
+function readHushkeyTokenFile(rawPath: string): { token: string; resolvedPath: string } {
+  const resolvedPath = resolveHushkeyTokenFilePath(rawPath, "Hushkey token file");
+  let raw: string;
+  try {
+    raw = readFileSync(resolvedPath, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") {
+      throw new Error("Hushkey token file not found");
+    }
+    throw new Error(`Failed to read Hushkey token file (${code ?? "read error"})`);
+  }
+  const token = raw.replace(/^\uFEFF/, "").trim();
+  if (!token) {
+    throw new Error("Hushkey token file is empty");
+  }
+  if (/[\r\n]/.test(token)) {
+    throw new Error("Hushkey token file contains newline characters");
+  }
+  registerKnownSecrets([token]);
+  return { token, resolvedPath };
 }
 
 function safeHushkeyEnv(): Record<string, string> {
@@ -139,16 +209,11 @@ export async function resolveHushkeySecrets(
     throw new Error(`Hushkey secret(s) not present in environment (hushkeyMode=env): ${pending.join(", ")}`);
   }
 
-  const cli = options.hushkeyCli?.trim();
-  if (!cli || !isAbsolute(cli)) {
-    throw new Error(
-      `Hushkey resolution requires an absolute secrets.hushkeyCli path (or SEARCH_TOOLKIT_HUSHKEY_CLI) for: ${pending.join(", ")}`,
-    );
-  }
+  const target = resolveTransportTarget(options, pending);
 
   for (let start = 0; start < pending.length; start += MAX_BRIDGE_SECRETS_PER_BATCH) {
     const chunk = pending.slice(start, start + MAX_BRIDGE_SECRETS_PER_BATCH);
-    const fetched = await fetchViaHushkeyBridge(chunk, cli, options.timeoutMs ?? DEFAULT_HUSHKEY_TIMEOUT_MS, signal, false);
+    const fetched = await fetchViaHushkeyBridge(chunk, target, options.timeoutMs ?? DEFAULT_HUSHKEY_TIMEOUT_MS, signal, false);
     for (const [name, value] of fetched.resolved) {
       resolved.set(name, validateResolvedSecret(name, value));
     }
@@ -208,9 +273,11 @@ async function resolveHushkeySecretsPartial(
     return { resolved, errors };
   }
 
-  const cli = options.hushkeyCli?.trim();
-  if (!cli || !isAbsolute(cli)) {
-    const msg = "Hushkey resolution requires an absolute secrets.hushkeyCli path (or SEARCH_TOOLKIT_HUSHKEY_CLI)";
+  let target: HushkeyTransportTarget;
+  try {
+    target = resolveTransportTarget(options);
+  } catch (err) {
+    const msg = cleanError(err);
     for (const name of pending) errors.set(name, msg);
     registerKnownSecrets(resolved.values());
     return { resolved, errors };
@@ -219,7 +286,7 @@ async function resolveHushkeySecretsPartial(
   for (let start = 0; start < pending.length; start += MAX_BRIDGE_SECRETS_PER_BATCH) {
     const chunk = pending.slice(start, start + MAX_BRIDGE_SECRETS_PER_BATCH);
     try {
-      const fetched = await fetchViaHushkeyBridge(chunk, cli, options.timeoutMs ?? DEFAULT_HUSHKEY_TIMEOUT_MS, signal, true);
+      const fetched = await fetchViaHushkeyBridge(chunk, target, options.timeoutMs ?? DEFAULT_HUSHKEY_TIMEOUT_MS, signal, true);
       for (const [name, value] of fetched.resolved) {
         try {
           resolved.set(name, validateResolvedSecret(name, value));
@@ -244,12 +311,19 @@ async function resolveHushkeySecretsPartial(
 
 async function fetchViaHushkeyBridge(
   names: readonly string[],
-  cliPath: string,
+  target: HushkeyTransportTarget,
   timeoutMs: number,
   signal: AbortSignal | undefined,
   allowPartialMissing: boolean,
 ): Promise<{ resolved: Map<string, string>; missing: Map<string, string> }> {
   if (signal?.aborted) throw abortError(signal.reason);
+  let bearerToken: string | undefined;
+  let tokenFilePath: string | undefined;
+  if (target.kind === "http" && target.tokenFile) {
+    const loaded = readHushkeyTokenFile(target.tokenFile);
+    bearerToken = loaded.token;
+    tokenFilePath = loaded.resolvedPath;
+  }
   const cwd = dirname(BRIDGE_SCRIPT);
   const proof = randomBytes(32).toString("hex");
   const proofBuf = Buffer.from(proof, "utf8");
@@ -337,11 +411,16 @@ async function fetchViaHushkeyBridge(
     });
   });
 
-  const [{ Client }, { StdioClientTransport }] = await Promise.all([
+  const [{ Client }, httpMod, stdioMod] = await Promise.all([
     import("@modelcontextprotocol/sdk/client/index.js"),
-    import("@modelcontextprotocol/sdk/client/stdio.js"),
+    target.kind === "http" ? import("@modelcontextprotocol/sdk/client/streamableHttp.js") : undefined,
+    target.kind === "stdio" ? import("@modelcontextprotocol/sdk/client/stdio.js") : undefined,
   ]);
   const client = new Client({ name: "search-toolkit", version: "1" });
+  let transport: StreamableHTTPClientTransport | StdioClientTransport | undefined;
+  let httpTransport: StreamableHTTPClientTransport | undefined;
+  let deadlineSignal: AbortSignal | undefined;
+  let clientBound = false;
   try {
     await new Promise<void>((resolvePromise, reject) => {
       server.once("error", reject);
@@ -357,23 +436,39 @@ async function fetchViaHushkeyBridge(
       });
     });
 
-    const deadlineSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
-    await client.connect(
-      new StdioClientTransport({
+    const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+    deadlineSignal = deadline;
+    if (target.kind === "http") {
+      const headers: Record<string, string> = {
+        "x-mcp-client": "search-toolkit",
+      };
+      if (bearerToken) {
+        headers.Authorization = `Bearer ${bearerToken}`;
+      }
+      httpTransport = new httpMod!.StreamableHTTPClientTransport(target.url, {
+        requestInit: { headers, redirect: "error" },
+      });
+      transport = httpTransport;
+    } else {
+      transport = new stdioMod!.StdioClientTransport({
         command: process.execPath,
-        args: ["--disable-sigusr1", cliPath, "mcp"],
+        args: ["--disable-sigusr1", target.cliPath, "mcp"],
         cwd,
         env: safeHushkeyEnv(),
         stderr: "ignore",
-      }),
-      { timeout: Math.min(timeoutMs, 15_000), signal: deadlineSignal },
+      });
+    }
+    clientBound = true;
+    await client.connect(
+      transport,
+      { timeout: Math.min(timeoutMs, 15_000), signal: deadline },
     );
 
     const invoke = async (toolName: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
       const reply = await client.callTool(
         { name: toolName, arguments: args },
         undefined,
-        { timeout: timeoutMs, signal: deadlineSignal },
+        { timeout: timeoutMs, signal: deadline },
       );
       if (reply.isError || !Array.isArray(reply.content)) {
         throw new Error(`Hushkey ${toolName} failed`);
@@ -437,11 +532,35 @@ async function fetchViaHushkeyBridge(
       map.set(name, value);
     });
     return { resolved: map, missing: missingMap };
+  } catch (error) {
+    if (signal?.aborted) throw abortError(signal.reason);
+    let message = cleanError(error);
+    if (bearerToken) {
+      if (message.includes(bearerToken)) message = message.split(bearerToken).join("<redacted>");
+      const encoded = encodeURIComponent(bearerToken);
+      if (encoded !== bearerToken && message.includes(encoded)) {
+        message = message.split(encoded).join("<redacted>");
+      }
+    }
+    if (tokenFilePath && message.includes(tokenFilePath)) {
+      message = message.split(tokenFilePath).join("<redacted>");
+    }
+    throw new Error(message);
   } finally {
     resolveTransfer?.();
     channel?.destroy();
     server.close();
-    await client.close().catch(() => undefined);
+    if (httpTransport?.sessionId && !signal?.aborted && !deadlineSignal?.aborted) {
+      await Promise.race([
+        httpTransport.terminateSession().catch(() => undefined),
+        new Promise<void>((res) => setTimeout(res, 1_000).unref()),
+      ]);
+    }
+    if (clientBound) {
+      await client.close().catch(() => undefined);
+    } else {
+      await transport?.close().catch(() => undefined);
+    }
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   }
 }
@@ -574,11 +693,15 @@ export async function resolveBillingCredentials(
       || process.env.SEARCH_TOOLKIT_HUSHKEY_CLI?.trim()
       || legacyMonidCli?.trim()
       || undefined;
+    const effectiveUrl = resolveHushkeyUrl(secretsConfig ? { secrets: secretsConfig } : undefined);
+    const effectiveTokenFile = resolveHushkeyTokenFile(secretsConfig ? { secrets: secretsConfig } : undefined);
     try {
       const resolved = await resolveHushkeySecrets(
         hushkeyItems.map((item) => item.secretName),
         {
           hushkeyCli: effectiveCli,
+          hushkeyUrl: effectiveUrl,
+          hushkeyTokenFile: effectiveTokenFile,
           hushkeyMode: effectiveMode,
           timeoutMs: secretsConfig?.hushkeyTimeoutMs ?? DEFAULT_HUSHKEY_TIMEOUT_MS,
           signal,
