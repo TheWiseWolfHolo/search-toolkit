@@ -4,14 +4,14 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv
 import { cacheKey, ResultCache } from "./cache.js";
 import { integrationFingerprint, ToolCatalogCache, toolsFingerprint } from "./catalog.js";
 import { loadConfigWithNotes, parseRoutingPreset, resolveRoutingPolicy, type ResolvedRoutingPolicy } from "./config.js";
-import { abortError, InvalidRequestError, isPageFailure } from "./errors.js";
+import { abortError, InvalidRequestError, isAbortError, isPageFailure, SecretUnavailableError } from "./errors.js";
 import { FetchCoordinator, markCached } from "./fetch-cache.js";
 import { eligibleSlots } from "./keys.js";
 import {
   bodyText, combineBatchFetch, isUsableFetchResult, parseFetchUrls, readableFetchOutput, type TruncateOptions,
 } from "./fetching.js";
 import { runProbe } from "./probe.js";
-import { cleanError, redact, registerKnownSecrets, result, updateAutoMetadata } from "./provenance.js";
+import { cleanError, registerKnownSecrets, result, updateAutoMetadata } from "./provenance.js";
 import {
   DERIVED_CACHED_DIRECT_PROVIDERS, isEnvelopeFetchReader, providerDefinitionFor,
 } from "./providers/definitions.js";
@@ -30,7 +30,9 @@ import {
   adaptCandidateArguments, configuredRoutes, crossCheck, keylessRoutes, routeCallOptions, runBatchFetchChain, runChain,
   searchIndex, type ChainHistory, type ChainSpec, type RoutingContext,
 } from "./routing-runner.js";
-import { resolveConfigHushkeySecrets, resolveHushkeyCli } from "./secrets.js";
+import {
+  hasUnresolvedHushkeyRef, isUnresolvedSecretRef, resolveConfigHushkeySecrets, resolveHushkeyCli,
+} from "./secrets.js";
 import { shapeTool } from "./shape.js";
 import { Singleflight } from "./singleflight.js";
 import { buildToolkitStatus, poolStatus } from "./status.js";
@@ -59,6 +61,7 @@ type Validator = ReturnType<AjvJsonSchemaValidator["getValidator"]>;
 
 const DEFAULT_BALANCED_EXCERPT_CHARS = 700;
 const DEFAULT_MAX_EXCERPT_CHARS = 1_800;
+export const SECRET_RESOLUTION_COOLDOWN_MS = 45_000;
 const LEAN_TOOL_NAMES = new Set(MANAGEMENT_TOOL_NAMES);
 const CURATED_TOOL_NAMES = new Set([...MANAGEMENT_TOOL_NAMES, ...CURATED_SPECIALIST_TOOLS]);
 /** Direct provider tools whose answers are cached like search_auto results (multi-agent Grok calls are expensive). */
@@ -85,6 +88,7 @@ export class SearchToolkit {
   private readonly fetchCoordinator: FetchCoordinator;
   private readonly allowanceReadAt = new Map<string, number>();
   private readonly allowanceAbort = new AbortController();
+  private readonly secretCooldowns = new Map<string, { until: number; reason: string }>();
   private catalogGeneration = 0;
   private closed = false;
   private closePromise: Promise<void> | undefined;
@@ -125,18 +129,16 @@ export class SearchToolkit {
   }
 
   async initialize(): Promise<void> {
-    const { failedProviders } = await resolveConfigHushkeySecrets(this.config, { continueOnError: true });
-    for (const [name, reason] of failedProviders) {
-      this.warnings.push(`${name}: ${redact(reason)}`);
-    }
-    const resolvedEntries = Object.entries(this.config.providers).filter(([name]) => !failedProviders.has(name));
-    for (const [, provider] of resolvedEntries) {
+    const entries = Object.entries(this.config.providers);
+    for (const [, provider] of entries) {
       if (provider.enabled) registerKnownSecrets(provider.keys);
     }
     this.rotation.adoptLegacyState(Object.fromEntries(
-      resolvedEntries.map(([name, provider]) => [name, provider.keys]),
+      entries
+        .filter(([, provider]) => provider.keys.every((key) => !isUnresolvedSecretRef(key)))
+        .map(([name, provider]) => [name, provider.keys]),
     ));
-    const providers = resolvedEntries.filter(([, config]) => config.enabled);
+    const providers = entries.filter(([, config]) => config.enabled);
     const pendingRefreshes: Array<() => void> = [];
     // Providers are independent, so connect and discover them concurrently.
     const settled = await Promise.all(providers.map(async ([name, config]) => {
@@ -158,6 +160,88 @@ export class SearchToolkit {
     this.catalogGeneration += 1;
     // Start stale background catalog refreshes only after initial registrations finish so fast refreshes cannot be overwritten.
     for (const startRefresh of pendingRefreshes) startRefresh();
+  }
+
+  /**
+   * Lazily resolve pending `hushkey:` refs for one provider, deduplicated via Singleflight.
+   * On failure (e.g. cancelled or timed-out Windows Hello), enters a short negative cooldown
+   * instead of permanently killing the provider, and throws SecretUnavailableError so routing
+   * fails over cleanly to healthy peers and retries automatically once cooldown expires.
+   */
+  async ensureProviderSecrets(name: string, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw abortError(signal.reason);
+    const provider = this.config.providers[name];
+    if (!provider || !provider.enabled || !hasUnresolvedHushkeyRef(provider)) return;
+
+    const cooling = this.secretCooldowns.get(name);
+    if (cooling) {
+      const remainingMs = cooling.until - Date.now();
+      if (remainingMs > 0) {
+        throw new SecretUnavailableError(
+          `${name}: Hushkey secrets cooling down (${cooling.reason}; retry in ${Math.ceil(remainingMs / 1_000)}s)`,
+          remainingMs,
+        );
+      }
+      this.secretCooldowns.delete(name);
+    }
+
+    await this.withSingleflight(`secrets:${name}`, async (sharedSignal) => {
+      if (!hasUnresolvedHushkeyRef(provider)) return;
+      const recheck = this.secretCooldowns.get(name);
+      if (recheck) {
+        const remainingMs = recheck.until - Date.now();
+        if (remainingMs > 0) {
+          throw new SecretUnavailableError(
+            `${name}: Hushkey secrets cooling down (${recheck.reason}; retry in ${Math.ceil(remainingMs / 1_000)}s)`,
+            remainingMs,
+          );
+        }
+        this.secretCooldowns.delete(name);
+      }
+      try {
+        await resolveConfigHushkeySecrets(this.config, { providers: [name] }, sharedSignal);
+        registerKnownSecrets(provider.keys);
+        this.updateResultSource(name, provider);
+        this.secretCooldowns.delete(name);
+      } catch (error) {
+        if (isAbortError(error, sharedSignal)) throw error;
+        const reason = cleanError(error);
+        this.secretCooldowns.set(name, {
+          until: Date.now() + SECRET_RESOLUTION_COOLDOWN_MS,
+          reason,
+        });
+        console.error(
+          `Search Toolkit warning: ${name} Hushkey resolution failed (${reason}); cooling down for ${Math.round(SECRET_RESOLUTION_COOLDOWN_MS / 1_000)}s`,
+        );
+        throw new SecretUnavailableError(
+          `${name}: Hushkey secrets temporarily unavailable (${reason})`,
+          SECRET_RESOLUTION_COOLDOWN_MS,
+        );
+      }
+    }, signal);
+  }
+
+  private secretCooldownUntil(provider: string): number | undefined {
+    const entry = this.secretCooldowns.get(provider);
+    if (!entry) return undefined;
+    if (entry.until <= Date.now()) {
+      this.secretCooldowns.delete(provider);
+      return undefined;
+    }
+    return entry.until;
+  }
+
+  private updateResultSource(name: string, config: ProviderConfig): void {
+    const fingerprint = integrationFingerprint(config.integration);
+    this.resultSources.set(name, cacheKey(name, {
+      fingerprint,
+      options: config.options,
+      credentials: config.keys.map((key) => (isUnresolvedSecretRef(key) ? key.trim() : keyFingerprint(key))),
+      scopes: config.keyMeta,
+      policy: config.toolPolicy,
+      paidTools: config.paidTools,
+      tier: config.defaultTier,
+    }));
   }
 
   /** Tools visible to MCP clients under the active profile (or a per-token HTTP profile override). */
@@ -189,11 +273,31 @@ export class SearchToolkit {
 
   /** Refresh live balance/quota readings from enabled providers' billing APIs. */
   async refreshQuotas(options?: { providers?: string[]; force?: boolean; signal?: AbortSignal }): Promise<QuotaRow[]> {
+    const signal = options?.signal;
+    if (signal?.aborted) throw abortError(signal.reason);
+    const targets = options?.providers !== undefined
+      ? Array.from(new Set(options.providers))
+      : Object.entries(this.config.providers)
+          .filter(([provider, config]) => config.enabled && Boolean(quotaEndpointFor(provider, config)))
+          .map(([provider]) => provider);
+    // Hydrate any pending Hushkey-backed quota providers sequentially so concurrent quota fetches never pop overlapping dialogs.
+    for (const name of targets) {
+      if (signal?.aborted) throw abortError(signal.reason);
+      const provider = this.config.providers[name];
+      if (!provider?.enabled || !quotaEndpointFor(name, provider) || !hasUnresolvedHushkeyRef(provider)) continue;
+      try {
+        await this.ensureProviderSecrets(name, signal);
+      } catch (error) {
+        if (isAbortError(error, signal)) throw error;
+        // Cooldown is now active; readQuota will emit a clean failed row without re-triggering Hushkey.
+      }
+    }
     const legacyMonidCli = resolveHushkeyCli(this.config);
     return readAllQuotas(this.config.providers, this.rotation, {
       ...options,
       ...(this.config.secrets ? { secrets: this.config.secrets } : {}),
       ...(legacyMonidCli ? { legacyMonidCli } : {}),
+      ensureProviderSecrets: (provider, sig) => this.ensureProviderSecrets(provider, sig),
     });
   }
 
@@ -239,6 +343,9 @@ export class SearchToolkit {
       return binding.call(args, routeCallOptions(this.config, binding, signal));
     }
     // A Grok multi-agent answer costs dollars; asking the same question again within minutes reuses it.
+    if (hasUnresolvedHushkeyRef(config)) {
+      await this.ensureProviderSecrets(binding.provider, signal);
+    }
     const key = cacheKey(binding.exposed.name, {
       source: this.resultSources.get(binding.provider),
       args: { ...args, query: typeof args.query === "string" ? args.query.trim() : args.query },
@@ -332,6 +439,7 @@ export class SearchToolkit {
           // Provider health is advisory.
         }
       },
+      secretCooldownUntil: (provider) => this.secretCooldownUntil(provider),
     };
   }
 
@@ -342,21 +450,19 @@ export class SearchToolkit {
   ): Promise<{ shaped: ToolBinding[]; full: Tool[] }> {
     let bindings: ToolBinding[];
     const fingerprint = integrationFingerprint(config.integration);
-    this.resultSources.set(name, cacheKey(name, {
-      fingerprint, options: config.options, credentials: config.keys.map(keyFingerprint),
-      scopes: config.keyMeta, policy: config.toolPolicy, paidTools: config.paidTools, tier: config.defaultTier,
-    }));
+    this.updateResultSource(name, config);
+    const ensureSecrets = (signal?: AbortSignal) => this.ensureProviderSecrets(name, signal);
     if (config.integration.kind === "rest") {
-      bindings = new RestProvider(name, config, this.rotation, adapterFor(config.integration.adapter)).bindings();
+      bindings = new RestProvider(name, config, this.rotation, adapterFor(config.integration.adapter), ensureSecrets).bindings();
     } else {
-      const provider = new UpstreamMcpProvider(name, config, this.rotation);
+      const provider = new UpstreamMcpProvider(name, config, this.rotation, ensureSecrets);
       this.upstreams.set(name, provider);
       const cached = this.catalog.get(name, fingerprint);
       let tools: Tool[];
       if (cached) {
         // Ready immediately from the snapshot; the upstream is contacted on first use.
         tools = cached.tools;
-        if (cached.stale) {
+        if (cached.stale && !hasUnresolvedHushkeyRef(config)) {
           const known = toolsFingerprint(tools);
           pendingRefreshes.push(() => this.refreshCatalog(name, config, provider, fingerprint, known));
         }
@@ -484,7 +590,7 @@ export class SearchToolkit {
     for (const entry of configuredRoutes(this.routingContext(), candidates.filter((c) => c.peer), capability)) {
       const name = entry.binding.provider;
       const config = this.config.providers[name];
-      if (!config) continue;
+      if (!config || hasUnresolvedHushkeyRef(config)) continue;
       const def = providerDefinitionFor(name, config);
       if (!def?.routing?.supportsRenewableAllowance || !quotaEndpointFor(name, config)) continue;
       const interval = 12 * 60 * 60 * 1000;
@@ -557,7 +663,7 @@ export class SearchToolkit {
       ...(effectiveFreshness ? { freshness: effectiveFreshness } : {}),
     }, callOptions);
     const candidates = this.scopedCandidates(autoCandidates(mode, quality, args, keylessRoutes(this.config, "search"), policy.keylessPolicy), callOptions);
-    const key = cacheKey("search_auto:v6", {
+    const buildCacheKey = () => cacheKey("search_auto:v6", {
       sources: this.cacheSources(candidates, "search"),
       query,
       mode,
@@ -572,12 +678,13 @@ export class SearchToolkit {
       maximumNumberOfTokens: mode === "context" ? args.maximumNumberOfTokens : undefined,
       crossCheck: wantsCrossCheck && mode !== "context",
     });
+    const key = buildCacheKey();
     const ttl = mode === "current" ? this.cacheTtl.news : this.cacheTtl.search;
     const hit = this.fromCache(key, policy.preset, ttl);
     if (hit) return hit;
 
     const answer = await this.withSingleflight(key, async (sharedSignal) => {
-      const recheck = this.fromCache(key, policy.preset, ttl);
+      const recheck = this.fromCache(buildCacheKey(), policy.preset, ttl);
       if (recheck) return recheck;
       const hasDomainFilter = includeDomains.length > 0 || excludeDomains.length > 0;
       this.updateAllowances(candidates, "search");
@@ -606,7 +713,7 @@ export class SearchToolkit {
       if (wantsCrossCheck && mode !== "context") {
         const checked = await crossCheck(ctx, candidates, spec, limit, maxCharsPerItem, query, sharedSignal);
         if (checked) {
-          if (checked.output) return checked.summary.status === "complete" ? this.remember(key, checked.output, ttl) : checked.output;
+          if (checked.output) return checked.summary.status === "complete" ? this.remember(buildCacheKey(), checked.output, ttl) : checked.output;
           if (checked.fatalError) throw checked.fatalError;
           // Both sides were unusable. Spend the remaining attempt on a different provider.
           const tried = new Set(checked.attempts.map((attempt) => searchIndex(attempt.tool, attempt.provider)));
@@ -620,7 +727,7 @@ export class SearchToolkit {
       // Context mode keeps full passages unless maxCharsPerResult was explicitly given, while still capping item count.
       const capChars = mode === "context" ? explicitMaxChars : maxCharsPerItem;
       const rendered = capSearchOutput(output, capChars, limit, query);
-      return wantsCrossCheck && mode !== "context" ? rendered : this.remember(key, rendered, ttl);
+      return wantsCrossCheck && mode !== "context" ? rendered : this.remember(buildCacheKey(), rendered, ttl);
     }, signal);
     return updateAutoMetadata(answer, { preset: policy.preset === "balanced" ? undefined : policy.preset });
   }
@@ -651,7 +758,7 @@ export class SearchToolkit {
       }
     }
     const candidates = this.scopedCandidates(imageCandidates(args, keylessRoutes(this.config, "images")), options);
-    const key = cacheKey("search_images:v3", {
+    const buildImageKey = () => cacheKey("search_images:v3", {
       sources: this.cacheSources(candidates, "images"),
       query: imageUrl ? undefined : query,
       imageUrl: imageUrl || undefined,
@@ -659,10 +766,11 @@ export class SearchToolkit {
       language: args.language,
       safesearch: args.safesearch,
     });
+    const key = buildImageKey();
     const hit = this.fromCache(key);
     if (hit) return hit;
     return this.withSingleflight(key, async (sharedSignal) => {
-      const recheck = this.fromCache(key);
+      const recheck = this.fromCache(buildImageKey());
       if (recheck) return recheck;
       const output = await runChain(this.routingContext(), candidates, {
         tool: "search_images",
@@ -672,7 +780,7 @@ export class SearchToolkit {
         emptyError: "No automatic image-search provider is available",
         usable: hasCitableImageItems,
       }, undefined, sharedSignal);
-      return this.remember(key, capSearchOutput(output, undefined, Number(args.limit ?? 10), query), this.cacheTtl.search);
+      return this.remember(buildImageKey(), capSearchOutput(output, undefined, Number(args.limit ?? 10), query), this.cacheTtl.search);
     }, signal);
   }
 
@@ -725,7 +833,7 @@ export class SearchToolkit {
         }, undefined, sharedSignal);
       },
       signal,
-      { ...policy, sources: this.cacheSources(readers(url, budgetChars), "fetch") },
+      { ...policy, getSources: () => this.cacheSources(readers(url, budgetChars), "fetch") },
     );
     if (urls.length === 1) {
       return runSingle(urls[0] as string, maxChars, false);

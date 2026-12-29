@@ -1,5 +1,5 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { abortError, CapabilityGateError, isAbortError, isPolicyBlock, isSharedRateLimit, isTerminalPageError } from "./errors.js";
+import { abortError, CapabilityGateError, isAbortError, isPolicyBlock, isSharedRateLimit, isTerminalPageError, SecretUnavailableError } from "./errors.js";
 import { eligibleSlots } from "./keys.js";
 import { cleanError, isToolErrorResult, result } from "./provenance.js";
 import { providerDefinitionFor } from "./providers/definitions.js";
@@ -79,7 +79,7 @@ export async function runProbe(
     } catch (error) {
       if (isAbortError(error, signal)) throw error;
       attempts.push({ index: index + 1, ...(slot !== undefined ? { slot } : {}), ok: false, error: cleanError(error) });
-      if (isPolicyBlock(error) || isSharedRateLimit(error) || isTerminalPageError(error)) break;
+      if (error instanceof SecretUnavailableError || isPolicyBlock(error) || isSharedRateLimit(error) || isTerminalPageError(error)) break;
     }
   }
   return result({

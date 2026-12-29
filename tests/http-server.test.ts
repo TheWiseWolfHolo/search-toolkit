@@ -264,7 +264,7 @@ test("http-server disables admin routes when SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS c
   }));
 
   const port = await freePort();
-  const { child } = await startServer(["--config", configPath], {
+  const { child, stderr } = await startServer(["--config", configPath], {
     SEARCH_TOOLKIT_HTTP_HOST: "127.0.0.1",
     SEARCH_TOOLKIT_HTTP_PORT: String(port),
     SEARCH_TOOLKIT_HTTP_TOKENS: JSON.stringify([
@@ -274,6 +274,7 @@ test("http-server disables admin routes when SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS c
   });
 
   try {
+    assert.equal(stderr().includes("Search Toolkit warning:"), false);
     const reload = await fetch(`http://127.0.0.1:${port}/admin/reload`, {
       method: "POST",
       headers: { Authorization: `Bearer ${ownerToken}` },
@@ -285,6 +286,40 @@ test("http-server disables admin routes when SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS c
       headers: { Authorization: `Bearer ${ownerToken}` },
     });
     assert.equal(shutdown.status, 404);
+  } finally {
+    if (child.exitCode === null) {
+      const done = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+      child.kill();
+      await Promise.race([done, new Promise((r) => setTimeout(r, 3_000))]);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("http-server logs toolkit startup warnings to stderr", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-http-warn-"));
+  const configPath = join(dir, "providers.json");
+  const ownerToken = "warn-owner-token-1234";
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(dir, "state.db"),
+    unexpectedField: true,
+    providers: {
+      brave: { enabled: true, auto: ["search"], keys: ["k-test-1"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+
+  const port = await freePort();
+  const { child, stderr } = await startServer(["--config", configPath], {
+    SEARCH_TOOLKIT_HTTP_HOST: "127.0.0.1",
+    SEARCH_TOOLKIT_HTTP_PORT: String(port),
+    SEARCH_TOOLKIT_HTTP_TOKENS: JSON.stringify([
+      { hash: createHash("sha256").update(ownerToken).digest("hex"), role: "owner" },
+    ]),
+  });
+
+  try {
+    assert.match(stderr(), /Search Toolkit warning:.*config\.unexpectedField/);
   } finally {
     if (child.exitCode === null) {
       const done = new Promise<void>((resolve) => child.once("exit", () => resolve()));

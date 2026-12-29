@@ -5,7 +5,7 @@ import { redact, registerKnownSecrets } from "./provenance.js";
 import { providerDefinitionFor } from "./providers/definitions.js";
 import { KNOWN_ENDPOINT_SUFFIX, readLimitedText } from "./rest/base.js";
 import { keyFingerprint, maskKey, type QuotaUnit, type RotationStore } from "./rotation.js";
-import { isUnresolvedSecretRef, resolveBillingCredentials } from "./secrets.js";
+import { hasUnresolvedHushkeyRef, isUnresolvedSecretRef, parseHushkeyRef, resolveBillingCredentials } from "./secrets.js";
 import type { ProviderConfig, SecretsConfig } from "./types.js";
 
 export type { QuotaUnit } from "./rotation.js";
@@ -93,10 +93,12 @@ export interface ReadQuotaOptions {
   signal?: AbortSignal;
   secrets?: SecretsConfig;
   legacyMonidCli?: string;
+  ensureSecrets?: (signal?: AbortSignal) => Promise<void>;
 }
 
 export interface ReadAllQuotasOptions extends ReadQuotaOptions {
   providers?: string[];
+  ensureProviderSecrets?: (provider: string, signal?: AbortSignal) => Promise<void>;
 }
 
 function quotaDeadline(timeoutMs: number, signal?: AbortSignal): AbortSignal {
@@ -747,6 +749,33 @@ export async function readQuota(
     throw new Error(`${name} has no known balance endpoint (supported: ${supportedQuotaProviders()})`);
   }
 
+  if (options.ensureSecrets && hasUnresolvedHushkeyRef(config)) {
+    try {
+      await options.ensureSecrets(options.signal);
+    } catch (error) {
+      if (options.signal?.aborted) throw abortError(options.signal.reason);
+      const message = formatQuotaError(error);
+      const failedRows: QuotaRow[] = [];
+      for (const [slot, key] of config.keys.entries()) {
+        if (options.slot !== undefined && options.slot !== slot) continue;
+        const tier = slotTier(config, slot);
+        const label = config.keyMeta?.[slot]?.label;
+        const account = config.keyMeta?.[slot]?.account;
+        failedRows.push({
+          provider: name,
+          slot,
+          masked: maskKey(key),
+          ...(tier ? { tier } : {}),
+          ...(label ? { label } : {}),
+          ...(account ? { account } : {}),
+          ok: false,
+          error: message,
+        });
+      }
+      return failedRows;
+    }
+  }
+
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   // Direct readQuota(name, cfg, store) defaults to live reads unless force:false or maxAgeMs is explicitly supplied.
   const force = options.force ?? (options.maxAgeMs === undefined);
@@ -771,7 +800,7 @@ export async function readQuota(
       rows.push({
         provider: name,
         slot,
-        masked: "<unresolved>",
+        masked: parseHushkeyRef(key) ? "<hushkey:pending>" : "<unresolved>",
         ...(tier ? { tier } : {}),
         ...(label ? { label } : {}),
         ...(account ? { account } : {}),
@@ -980,7 +1009,12 @@ export async function readAllQuotas(
       if (accountEndpointFor(provider, config) && !Object.keys(config.billingAccounts ?? {}).length) {
         return [{ provider, slot: null, masked: "<account>", ok: false, error: "no separate billingAccounts credential configured" }];
       }
-      return readQuota(provider, config, rotation, perProviderOptions);
+      return readQuota(provider, config, rotation, {
+        ...perProviderOptions,
+        ...(options.ensureProviderSecrets
+          ? { ensureSecrets: (sig?: AbortSignal) => options.ensureProviderSecrets!(provider, sig) }
+          : {}),
+      });
     }),
   );
 

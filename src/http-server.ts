@@ -81,6 +81,9 @@ try {
   const buildToolkit = async () => {
     const next = new SearchToolkit(parsed.configPath, parsed.profile ? { profile: parsed.profile } : {});
     await next.initialize();
+    for (const warning of next.warnings) {
+      console.error(`Search Toolkit warning: ${redact(warning)}`);
+    }
     return next;
   };
 

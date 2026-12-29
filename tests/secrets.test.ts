@@ -1,22 +1,23 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { prioritizeRenewable, recordIncludedCredits } from "../src/allowance.js";
+import { integrationFingerprint, ToolCatalogCache } from "../src/catalog.js";
 import { migrateConfig, normalizeConfig } from "../src/config.js";
-import { classifyFailure, ProviderFaultError } from "../src/errors.js";
+import { classifyFailure, ProviderFaultError, SecretUnavailableError } from "../src/errors.js";
 import { callWithRotation } from "../src/keys.js";
 import { clearKnownSecretsForTest, redact, registerKnownSecrets } from "../src/provenance.js";
 import { readQuota } from "../src/quota.js";
 import { RestProvider, type RestAdapter } from "../src/rest/base.js";
-import { RotationStore } from "../src/rotation.js";
+import { maskKey, RotationStore } from "../src/rotation.js";
 import {
-  isUnresolvedSecretRef, parseHushkeyRef, resolveBillingCredentials, resolveConfigHushkeySecrets,
-  resolveHushkeySecrets,
+  DEFAULT_HUSHKEY_TIMEOUT_MS, isUnresolvedSecretRef, parseHushkeyRef, resolveBillingCredentials,
+  resolveConfigHushkeySecrets, resolveHushkeySecrets,
 } from "../src/secrets.js";
 import { poolStatus } from "../src/status.js";
-import { SearchToolkit } from "../src/toolkit.js";
+import { SearchToolkit, SECRET_RESOLUTION_COOLDOWN_MS } from "../src/toolkit.js";
 import type { ProviderConfig, ToolkitConfig } from "../src/types.js";
 
 test("parseHushkeyRef and isUnresolvedSecretRef handle universal hushkey references", () => {
@@ -360,7 +361,7 @@ test("ProviderFaultError separates stopProviderFailover=false from MonidError st
   assert.equal(keyBudgetFault.failoverProvider, true);
 });
 
-test("SearchToolkit.initialize degrades one missing HushKey provider into warnings without crashing other providers", async () => {
+test("SearchToolkit.initialize keeps lazy REST HushKey providers registered, degrades uncached MCP HushKey failures, and fails over cleanly", async () => {
   const dir = mkdtempSync(join(tmpdir(), "st-partial-hk-"));
   const cfgPath = join(dir, "providers.json");
   writeFileSync(cfgPath, JSON.stringify({
@@ -374,6 +375,12 @@ test("SearchToolkit.initialize degrades one missing HushKey provider into warnin
         keys: ["hushkey:ST_MISSING_EXA_SECRET_999"],
         integration: { kind: "rest", adapter: "exa" },
       },
+      uncached_mcp: {
+        enabled: true,
+        auto: [],
+        keys: ["hushkey:ST_MISSING_MCP_SECRET_999"],
+        integration: { kind: "remote_mcp", url: "http://127.0.0.1:1/mcp", auth: { kind: "bearer" } },
+      },
       you: {
         enabled: true,
         auto: ["search"],
@@ -382,19 +389,420 @@ test("SearchToolkit.initialize degrades one missing HushKey provider into warnin
       },
     },
   }));
-  const prevMissing = process.env.ST_MISSING_EXA_SECRET_999;
+  const prevMissingExa = process.env.ST_MISSING_EXA_SECRET_999;
+  const prevMissingMcp = process.env.ST_MISSING_MCP_SECRET_999;
   delete process.env.ST_MISSING_EXA_SECRET_999;
+  delete process.env.ST_MISSING_MCP_SECRET_999;
+  const originalFetch = globalThis.fetch;
+  const originalConsoleError = console.error;
+  const stderrLogs: string[] = [];
+  console.error = (...args: unknown[]) => { stderrLogs.push(args.map(String).join(" ")); };
+  globalThis.fetch = async (input) => {
+    assert.match(String(input), /ydc-index\.io|you\.com/i);
+    return Response.json({
+      results: { web: [{ title: "You Fallback", url: "https://you.example/fallback", snippets: ["healthy fallback"] }] },
+    });
+  };
   const toolkit = new SearchToolkit(cfgPath);
   try {
     await toolkit.initialize();
     const tools = toolkit.listTools().map((t) => t.name);
     assert.ok(tools.includes("you_search"), "Healthy provider must remain registered");
-    assert.equal(tools.includes("exa_search"), false, "Broken HushKey provider must not register");
-    const status = toolkit.status(true) as { warnings: string[] };
-    assert.ok(status.warnings.some((w) => w.includes("exa:") && w.includes("ST_MISSING_EXA_SECRET_999")));
+    assert.ok(tools.includes("exa_search"), "REST HushKey provider must register lazily without eager resolution");
+    const status = toolkit.status(true) as {
+      warnings: string[];
+      providers: Array<{ name: string; rotation: { keys: Array<{ masked: string }> } }>;
+    };
+    assert.ok(
+      status.warnings.some((w) => w.includes("uncached_mcp:") && w.includes("ST_MISSING_MCP_SECRET_999")),
+      "Uncached MCP provider with missing HushKey secret must degrade into warnings without crashing startup",
+    );
+    assert.equal(
+      status.providers.find((p) => p.name === "exa")?.rotation.keys[0]?.masked,
+      "<hushkey:pending>",
+    );
+
+    // Calling search_auto fails over smoothly from missing-secret exa to healthy you!
+    const autoResult = await toolkit.callTool("search_auto", { query: "lazy failover test", quality: "max" }) as {
+      structuredContent: { route: { provider: string } };
+    };
+    assert.equal(autoResult.structuredContent.route.provider, "you");
+    assert.ok(stderrLogs.some((line) => line.includes("exa") && line.includes("cooling down")));
   } finally {
+    console.error = originalConsoleError;
+    globalThis.fetch = originalFetch;
     await toolkit.close();
-    if (prevMissing !== undefined) process.env.ST_MISSING_EXA_SECRET_999 = prevMissing;
+    if (prevMissingExa !== undefined) process.env.ST_MISSING_EXA_SECRET_999 = prevMissingExa;
+    if (prevMissingMcp !== undefined) process.env.ST_MISSING_MCP_SECRET_999 = prevMissingMcp;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createControllableMockHushkeyCli(dir: string): {
+  cliPath: string;
+  counterFile: string;
+  modeFile: string;
+  readSpawns: () => number;
+  setMode: (mode: string) => void;
+} {
+  const cliPath = join(dir, "mock-hushkey-lazy.mjs");
+  const counterFile = join(dir, "spawns.log");
+  const modeFile = join(dir, "mode.txt");
+  writeFileSync(modeFile, "ok", "utf8");
+  writeFileSync(cliPath, `
+import { spawnSync } from "node:child_process";
+import { appendFileSync, readFileSync } from "node:fs";
+import readline from "node:readline";
+
+const VAULT = {
+  LAZY_KEENABLE_KEY_1: "keen_lazy_resolved_secret_1111",
+  LAZY_MCP_KEY_1: "mcp_lazy_resolved_secret_2222",
+};
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0", id: msg.id,
+      result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "mock-hushkey", version: "1.0.0" } },
+    }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    const { name, arguments: args } = msg.params;
+    if (name === "list_secrets") {
+      const found = (args.names || []).filter((n) => Object.hasOwn(VAULT, n)).map((n) => ({ name: n }));
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ secrets: found }) }] },
+      }) + "\\n");
+    } else if (name === "run_with_secrets") {
+      appendFileSync(${JSON.stringify(counterFile)}, "1\\n");
+      const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+      if (mode.startsWith("delay:")) {
+        const ms = Number(mode.slice(6)) || 100;
+        await new Promise((r) => setTimeout(r, ms));
+      }
+      if (mode === "cancel") {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0", id: msg.id,
+          result: { content: [{ type: "text", text: JSON.stringify({ exitCode: 1 }) }] },
+        }) + "\\n");
+        continue;
+      }
+      const childEnv = { ...process.env };
+      for (const binding of args.secrets || []) {
+        const [envName, secName] = binding.split("=");
+        childEnv[envName] = VAULT[secName];
+      }
+      const [cmd, ...cmdArgs] = args.argv;
+      const res = spawnSync(cmd, cmdArgs, { input: args.stdin, env: childEnv, encoding: "utf8" });
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ exitCode: res.status ?? 1 }) }] },
+      }) + "\\n");
+    }
+  }
+}
+`, "utf8");
+  return {
+    cliPath,
+    counterFile,
+    modeFile,
+    readSpawns: () => {
+      if (!existsSync(counterFile)) return 0;
+      return readFileSync(counterFile, "utf8").trim().split(/\r?\n/).filter(Boolean).length;
+    },
+    setMode: (mode: string) => writeFileSync(modeFile, mode, "utf8"),
+  };
+}
+
+test("lazy HushKey hydration: zero boot spawns (REST + stale cached MCP), non-HushKey calls stay silent, singleflight hydrates once and registers redaction", async () => {
+  assert.equal(DEFAULT_HUSHKEY_TIMEOUT_MS, 90_000);
+  assert.equal(maskKey("hushkey:KEENABLE_API_KEY_1"), "<hushkey:pending>");
+  assert.equal(maskKey("  HUSHKEY:MONID_API_KEY_1  "), "<hushkey:pending>");
+  assert.equal(maskKey("keen_lazy_resolved_secret_1111"), "keen••••1111");
+
+  const dir = mkdtempSync(join(tmpdir(), "st-lazy-hk-"));
+  const statePath = join(dir, "state.db");
+  const cfgPath = join(dir, "providers.json");
+  const mockHk = createControllableMockHushkeyCli(dir);
+  mockHk.setMode("delay:150");
+
+  // Seed a STALE cached MCP tool catalog so initialize() must NOT touch HushKey or run background refresh at boot.
+  const mcpIntegration = { kind: "remote_mcp" as const, url: "http://127.0.0.1:1/mcp", auth: { kind: "bearer" as const } };
+  const seedRotation = new RotationStore(statePath);
+  const seedCatalog = new ToolCatalogCache(seedRotation.database(), join(dir, "tool-catalog.json"));
+  const fp = integrationFingerprint(mcpIntegration);
+  seedCatalog.set("cached_mcp", fp, [{
+    name: "cached_search",
+    description: "Cached MCP tool",
+    inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+  }]);
+  // Force stale timestamp (older than 12h TTL).
+  seedRotation.database().prepare("UPDATE tool_catalog SET fetched_at = 1 WHERE provider = ?").run("cached_mcp");
+  seedCatalog.close();
+  seedRotation.close();
+
+  writeFileSync(cfgPath, JSON.stringify({
+    version: 2,
+    statePath,
+    secrets: { hushkeyCli: mockHk.cliPath, hushkeyMode: "mcp", hushkeyTimeoutMs: 15_000 },
+    providers: {
+      keenable: {
+        enabled: true,
+        auto: ["search"],
+        keys: ["hushkey:LAZY_KEENABLE_KEY_1"],
+        integration: { kind: "rest", adapter: "keenable" },
+      },
+      cached_mcp: {
+        enabled: true,
+        auto: [],
+        keys: ["hushkey:LAZY_MCP_KEY_1"],
+        integration: mcpIntegration,
+      },
+      you: {
+        enabled: true,
+        auto: ["search"],
+        keys: ["you-plain-key-123456"],
+        integration: { kind: "rest", adapter: "you" },
+      },
+    },
+  }));
+
+  const originalFetch = globalThis.fetch;
+  const seenKeenableKeys: string[] = [];
+  let keenableFetchCount = 0;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    if (url.includes("ydc-index.io") || url.includes("api.you.com")) {
+      return Response.json({
+        results: { web: [{ title: "You Hit", url: "https://you.example/1", snippets: ["you result"] }] },
+      });
+    }
+    if (url.includes("api.keenable.ai/v1/search")) {
+      keenableFetchCount += 1;
+      seenKeenableKeys.push(headers.get("x-api-key") ?? "");
+      return Response.json({
+        results: [{ title: "Keen Hit", url: "https://keen.example/1", snippet: "keenable result" }],
+      });
+    }
+    if (url.includes("api.keenable.ai/v1/billing")) {
+      return Response.json({ account: { balance: { available: { amount: 320 } } } });
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+
+  clearKnownSecretsForTest();
+  const toolkit = new SearchToolkit(cfgPath);
+  try {
+    // 1. initialize() MUST NOT call HushKey for REST providers or stale cached MCP providers.
+    await toolkit.initialize();
+    assert.equal(mockHk.readSpawns(), 0, "initialize() must trigger zero HushKey spawns");
+    assert.deepEqual(toolkit.config.providers.keenable?.keys, ["hushkey:LAZY_KEENABLE_KEY_1"]);
+    const toolNames = toolkit.listTools().map((t) => t.name);
+    assert.ok(toolNames.includes("keenable_search"));
+    assert.ok(toolNames.includes("cached_mcp_cached_search"));
+
+    // Status renders <hushkey:pending> cleanly before hydration.
+    const beforeStatus = toolkit.status(true) as {
+      providers: Array<{ name: string; rotation: { keys: Array<{ masked: string }> } }>;
+    };
+    assert.equal(beforeStatus.providers.find((p) => p.name === "keenable")?.rotation.keys[0]?.masked, "<hushkey:pending>");
+
+    // 2. Calling a non-HushKey provider MUST NOT trigger HushKey.
+    await toolkit.callTool("you_search", { query: "non-hushkey query" });
+    assert.equal(mockHk.readSpawns(), 0, "Calling a non-HushKey provider must not trigger HushKey");
+
+    // 3. Concurrent calls to a HushKey-backed REST provider deduplicate via singleflight (EXACTLY 1 spawn!).
+    const [r1, r2, r3] = await Promise.all([
+      toolkit.callTool("keenable_search", { query: "concurrent 1" }),
+      toolkit.callTool("keenable_search", { query: "concurrent 2" }),
+      toolkit.callTool("keenable_search", { query: "concurrent 3" }),
+    ]);
+    assert.ok(r1 && r2 && r3);
+    assert.equal(mockHk.readSpawns(), 1, "Concurrent calls to the same provider must singleflight into 1 HushKey spawn");
+    assert.deepEqual(seenKeenableKeys, [
+      "keen_lazy_resolved_secret_1111",
+      "keen_lazy_resolved_secret_1111",
+      "keen_lazy_resolved_secret_1111",
+    ]);
+
+    // Resolved secret is registered in redact() and masked cleanly in status().
+    assert.equal(redact("leaked keen_lazy_resolved_secret_1111 here"), "leaked <redacted> here");
+    const afterStatus = toolkit.status(true) as {
+      providers: Array<{ name: string; rotation: { keys: Array<{ masked: string }> } }>;
+    };
+    assert.equal(afterStatus.providers.find((p) => p.name === "keenable")?.rotation.keys[0]?.masked, "keen••••1111");
+
+    // 4. Subsequent calls reuse in-memory keys with zero extra HushKey spawns, and search_auto caches under refreshed resultSources.
+    const hitsBeforeAuto = keenableFetchCount;
+    await toolkit.callTool("search_auto", { query: "cached after hydration" });
+    await toolkit.callTool("search_auto", { query: "cached after hydration" });
+    assert.equal(keenableFetchCount, hitsBeforeAuto + 1, "Second identical search_auto must hit cache");
+    assert.equal(mockHk.readSpawns(), 1, "In-memory hydrated keys must never re-invoke HushKey");
+
+    // 5. Quota refresh uses already-hydrated keys without extra spawn.
+    const quotaRows = await toolkit.refreshQuotas({ providers: ["keenable"], force: true });
+    assert.equal(quotaRows[0]?.ok, true);
+    assert.equal(quotaRows[0]?.remaining, 320);
+    assert.equal(mockHk.readSpawns(), 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await toolkit.close();
+    clearKnownSecretsForTest();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("transient HushKey cancellation enters short cooldown, fails over smoothly, and recovers automatically after cooldown", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-01T10:00:00Z") });
+  const dir = mkdtempSync(join(tmpdir(), "st-lazy-cooldown-"));
+  const cfgPath = join(dir, "providers.json");
+  const mockHk = createControllableMockHushkeyCli(dir);
+  mockHk.setMode("cancel");
+
+  writeFileSync(cfgPath, JSON.stringify({
+    version: 2,
+    statePath: join(dir, "state.db"),
+    secrets: { hushkeyCli: mockHk.cliPath, hushkeyMode: "mcp", hushkeyTimeoutMs: 15_000 },
+    providers: {
+      keenable: {
+        enabled: true,
+        auto: ["search"],
+        keys: ["hushkey:LAZY_KEENABLE_KEY_1"],
+        integration: { kind: "rest", adapter: "keenable" },
+      },
+      you: {
+        enabled: true,
+        auto: ["search"],
+        keys: ["you-backup-key-123456"],
+        integration: { kind: "rest", adapter: "you" },
+      },
+    },
+  }));
+
+  const originalFetch = globalThis.fetch;
+  const originalConsoleError = console.error;
+  const stderrLogs: string[] = [];
+  console.error = (...args: unknown[]) => { stderrLogs.push(args.map(String).join(" ")); };
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    if (url.includes("ydc-index.io") || url.includes("api.you.com")) {
+      return Response.json({
+        results: { web: [{ title: "You Backup", url: "https://you.example/backup", snippets: ["backup hit"] }] },
+      });
+    }
+    if (url.includes("api.keenable.ai/v1/search")) {
+      assert.equal(headers.get("x-api-key"), "keen_lazy_resolved_secret_1111");
+      return Response.json({
+        results: [{ title: "Keen Recovered", url: "https://keen.example/recovered", snippet: "recovered hit" }],
+      });
+    }
+    if (url.includes("api.keenable.ai/v1/billing")) {
+      return Response.json({ account: { balance: { available: { amount: 275 } } } });
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+
+  const toolkit = new SearchToolkit(cfgPath);
+  try {
+    await toolkit.initialize();
+    assert.equal(mockHk.readSpawns(), 0);
+
+    // 1. First search_auto triggers HushKey -> cancelled -> cooldown + smooth failover to You.
+    const first = await toolkit.callTool("search_auto", { query: "query one" }) as {
+      structuredContent: { route: { provider: string } };
+    };
+    assert.equal(first.structuredContent.route.provider, "you");
+    assert.equal(mockHk.readSpawns(), 1);
+    assert.ok(stderrLogs.some((line) => line.includes("keenable") && line.includes("cooling down")));
+    assert.ok(stderrLogs.every((line) => !line.includes("keen_lazy_resolved_secret_1111")));
+
+    // 2. Subsequent search_auto & direct call & quota refresh during cooldown DO NOT re-spawn HushKey!
+    const second = await toolkit.callTool("search_auto", { query: "query two during cooldown" }) as {
+      structuredContent: { route: { provider: string } };
+    };
+    assert.equal(second.structuredContent.route.provider, "you");
+    await assert.rejects(
+      toolkit.callTool("keenable_search", { query: "direct during cooldown" }),
+      (err: unknown) => err instanceof SecretUnavailableError && /cooling down/i.test(err.message),
+    );
+    const coolingQuota = await toolkit.refreshQuotas({ providers: ["keenable"], force: true });
+    assert.equal(coolingQuota[0]?.ok, false);
+    assert.equal(coolingQuota[0]?.masked, "<hushkey:pending>");
+    assert.equal(mockHk.readSpawns(), 1, "No redundant HushKey spawns while provider is in cooldown");
+
+    // Provider EWMA must not be poisoned by local HushKey cancellation.
+    const midStatus = toolkit.status(false) as { providers: Array<{ name: string; recentFailure?: number }> };
+    assert.equal(midStatus.providers.find((p) => p.name === "keenable")?.recentFailure, undefined);
+
+    // 3. Cooldown expires and user now approves HushKey -> keenable recovers automatically!
+    mockHk.setMode("ok");
+    t.mock.timers.tick(SECRET_RESOLUTION_COOLDOWN_MS + 1_000);
+    const recovered = await toolkit.callTool("search_auto", { query: "query three after cooldown" }) as {
+      structuredContent: { route: { provider: string } };
+    };
+    assert.equal(recovered.structuredContent.route.provider, "keenable");
+    assert.equal(mockHk.readSpawns(), 2, "Provider retries once cooldown expires and succeeds");
+
+    // 4. Hydrated keys stay cached in memory for future calls.
+    const afterRecovery = await toolkit.callTool("search_auto", { query: "query four cached keys" }) as {
+      structuredContent: { route: { provider: string } };
+    };
+    assert.equal(afterRecovery.structuredContent.route.provider, "keenable");
+    assert.equal(mockHk.readSpawns(), 2);
+  } finally {
+    console.error = originalConsoleError;
+    globalThis.fetch = originalFetch;
+    await toolkit.close();
+    clearKnownSecretsForTest();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("refreshQuotas lazily resolves HushKey-backed provider on demand without triggering HushKey during initialize", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-lazy-quota-"));
+  const cfgPath = join(dir, "providers.json");
+  const mockHk = createControllableMockHushkeyCli(dir);
+
+  writeFileSync(cfgPath, JSON.stringify({
+    version: 2,
+    statePath: join(dir, "state.db"),
+    secrets: { hushkeyCli: mockHk.cliPath, hushkeyMode: "mcp", hushkeyTimeoutMs: 15_000 },
+    providers: {
+      keenable: {
+        enabled: true,
+        auto: ["search"],
+        keys: ["hushkey:LAZY_KEENABLE_KEY_1"],
+        integration: { kind: "rest", adapter: "keenable" },
+      },
+    },
+  }));
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    assert.match(String(input), /api\.keenable\.ai\/v1\/billing/);
+    assert.equal(new Headers(init?.headers).get("x-api-key"), "keen_lazy_resolved_secret_1111");
+    return Response.json({ account: { balance: { available: { amount: 199.5 } } } });
+  };
+
+  const toolkit = new SearchToolkit(cfgPath);
+  try {
+    await toolkit.initialize();
+    assert.equal(mockHk.readSpawns(), 0);
+    const rows = await toolkit.refreshQuotas({ providers: ["keenable"], force: true });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.ok, true);
+    assert.equal(rows[0]?.remaining, 199.5);
+    assert.equal(rows[0]?.masked, "keen••••1111");
+    assert.equal(mockHk.readSpawns(), 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await toolkit.close();
+    clearKnownSecretsForTest();
     rmSync(dir, { recursive: true, force: true });
   }
 });

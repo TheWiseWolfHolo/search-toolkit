@@ -65,7 +65,7 @@ export class FetchCoordinator {
     isBatch: boolean,
     runChainForChars: (requestChars: number, signal: AbortSignal) => Promise<unknown>,
     signal?: AbortSignal,
-    policy?: { keylessPolicy: KeylessPolicy; preset: RoutingPreset; sources?: string[] },
+    policy?: { keylessPolicy: KeylessPolicy; preset: RoutingPreset; sources?: string[]; getSources?: () => string[] },
   ): Promise<unknown> {
     if (signal?.aborted) throw abortError(signal.reason);
     // Read one character beyond the window (and at least 500 chars so small batch budgets do not trigger thin-page fallbacks).
@@ -76,8 +76,14 @@ export class FetchCoordinator {
       ...(isBatch ? { isBatch: true } : {}),
       ...(truncateOpts.section ? { section: truncateOpts.section } : {}),
     };
+    const buildKey = () => cacheKey("fetch_auto:v3", {
+      url,
+      quality,
+      sources: policy?.getSources ? policy.getSources() : policy?.sources,
+      keylessPolicy: policy?.keylessPolicy ?? "standard",
+    });
     // One cached read serves later pages and sections of the same document while it covers them.
-    const key = cacheKey("fetch_auto:v3", { url, quality, sources: policy?.sources, keylessPolicy: policy?.keylessPolicy ?? "standard" });
+    const key = buildKey();
     const hit = this.cache?.get(key, this.fetchTtlMs);
     const cached = hit?.value as FetchCacheEntry | undefined;
     if (hit && cached?.output && coversRequest(cached.output, cached.requestChars ?? 0, requestChars, cached.providerCapped)) {
@@ -98,7 +104,7 @@ export class FetchCoordinator {
         const provider = (output as { structuredContent?: { route?: { provider?: string } } })?.structuredContent?.route?.provider;
         const providerCapped = provider ? this.isProviderCapped(provider) : true;
         if (readable && !sharedSignal.aborted && payloadRecordOf(output)?.truncated !== true) {
-          this.writeCacheIfWider(key, { output, requestChars, providerCapped, startedUs });
+          this.writeCacheIfWider(buildKey(), { output, requestChars, providerCapped, startedUs });
         }
         return { output, readable, providerCapped };
       }, () => {
@@ -215,9 +221,16 @@ export class FetchCoordinator {
           const readable = succeeded(output);
           const provider = (output as { structuredContent?: { route?: { provider?: string } } })?.structuredContent?.route?.provider;
           const providerCapped = provider ? this.isProviderCapped(provider) : true;
-          const key = cacheKeys.get(url)!;
+          const writeKey = policy?.sourcesForUrl
+            ? cacheKey("fetch_auto:v3", {
+                url,
+                quality,
+                sources: policy.sourcesForUrl(url),
+                keylessPolicy: policy.keylessPolicy ?? "standard",
+              })
+            : cacheKeys.get(url)!;
           if (readable && !batchController.signal.aborted && payloadRecordOf(output)?.truncated !== true) {
-            this.writeCacheIfWider(key, { output, requestChars, providerCapped, startedUs });
+            this.writeCacheIfWider(writeKey, { output, requestChars, providerCapped, startedUs });
           }
           const scoped = policy ? updateAutoMetadata(output, { preset: policy.preset === "balanced" ? undefined : policy.preset }) : output;
           const prefixOnly = payloadRecordOf(output)?.truncated === true;

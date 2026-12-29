@@ -1,4 +1,5 @@
 import { keyFingerprint, type RotationStore } from "./rotation.js";
+import { isUnresolvedSecretRef } from "./secrets.js";
 import type { AutoCapability, QuotaUnit } from "./types.js";
 import type { RoutedCandidate, RoutingContext } from "./routing-runner.js";
 
@@ -74,9 +75,11 @@ function pressure(entry: RoutedCandidate, ctx: RoutingContext, now: number): num
   const healthy = status.keys.filter(({ slot, status }) => status.status === "healthy" && (!eligible || eligible.includes(slot)));
   const next = config.strategy === "drain" ? healthy[0] : healthy.find((s) => s.slot >= status.nextSlot) ?? healthy[0];
   if (!next) return 0;
+  const nextKey = config.keys[next.slot];
+  if (!nextKey || isUnresolvedSecretRef(nextKey)) return 0;
   if (config.strategy === "drain" && ctx.rotation.slotStates(name, config.keys)[next.slot]?.state !== "healthy") return 0;
   const header = next.status.monthlyRequests as { remaining?: number; limit?: number; resetsAt?: number; checkedAt?: number } | undefined;
-  const plan = snapshot.get(name, keyFingerprint(config.keys[next.slot]!)) as
+  const plan = snapshot.get(name, keyFingerprint(nextKey)) as
     | { observed?: number; capacity?: number; remaining?: number; renews?: number | null; unit?: string | null }
     | undefined;
   const observed = Number(plan?.observed ?? header?.checkedAt);

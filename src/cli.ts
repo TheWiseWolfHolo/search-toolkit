@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import { defaultConfigPath, loadConfigWithNotes, migrateConfig, normalizeConfig, readConfigFile, sanitizedConfig } from "./config.js";
 import { redact, registerKnownSecrets } from "./provenance.js";
 import type { QuotaRow } from "./quota.js";
-import { resolveConfigHushkeySecrets, resolveHushkeyCli } from "./secrets.js";
+import { isUnresolvedSecretRef, resolveConfigHushkeySecrets, resolveHushkeyCli } from "./secrets.js";
 import type { ToolkitProfile } from "./types.js";
 import { PACKAGE_VERSION } from "./version.js";
 
@@ -122,7 +122,7 @@ async function runStateCommand(name: "reset" | "quota" | "cache-clear", args: st
       // Only adopt legacy state for providers whose keys are fully resolved (skip unresolved hushkey: refs).
       const resolvedProviders = Object.fromEntries(
         Object.entries(toolkitConfig.providers)
-          .filter(([, config]) => config.keys.every((key) => !/^(?:env|file|hushkey):/i.test(key.trim())))
+          .filter(([, config]) => config.keys.every((key) => !isUnresolvedSecretRef(key)))
           .map(([provider, config]) => [provider, config.keys]),
       );
       rotation.adoptLegacyState(resolvedProviders);

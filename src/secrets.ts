@@ -10,11 +10,11 @@ import { loadBillingCredential } from "./config.js";
 import { abortError } from "./errors.js";
 import { cleanError, registerKnownSecrets } from "./provenance.js";
 import { objectRecord } from "./rest/normalize.js";
-import type { HushkeyResolutionMode, SecretsConfig, ToolkitConfig } from "./types.js";
+import type { HushkeyResolutionMode, ProviderConfig, SecretsConfig, ToolkitConfig } from "./types.js";
 
 export const HUSHKEY_REF_PATTERN = /^hushkey:([A-Za-z_][A-Za-z0-9_]*)$/;
 const UNRESOLVED_SECRET_REF_PATTERN = /^(?:env|file|hushkey):/i;
-const DEFAULT_HUSHKEY_TIMEOUT_MS = 30_000;
+export const DEFAULT_HUSHKEY_TIMEOUT_MS = 90_000;
 const BRIDGE_SCRIPT = fileURLToPath(new URL("./hushkey-bridge.js", import.meta.url));
 const HUSHKEY_ENV_ALLOWLIST = new Set([
   "PATH", "PATHEXT", "SYSTEMROOT", "COMSPEC", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
@@ -49,6 +49,10 @@ export function parseHushkeyRef(raw: string): string | undefined {
 
 export function isUnresolvedSecretRef(raw: string): boolean {
   return UNRESOLVED_SECRET_REF_PATTERN.test(raw.trim());
+}
+
+export function hasUnresolvedHushkeyRef(config: Pick<ProviderConfig, "keys"> | undefined): boolean {
+  return Boolean(config?.keys.some((key) => parseHushkeyRef(key) !== undefined));
 }
 
 /** Resolve effective HushKey CLI path from secrets config, env var, or legacy monid.options.hushkeyCli. */
@@ -479,30 +483,39 @@ export async function resolveConfigHushkeySecrets(
     errors = new Map();
   }
 
-  const touchedProviders = new Set<string>();
+  const pendingByProvider = new Map<string, Array<{ slot: number; secretName: string }>>();
   for (const item of pending) {
-    const value = resolved.get(item.secretName);
-    if (!value) {
-      const reason = errors.get(item.secretName)
-        ?? `${item.provider}.keys[${item.slot}]: Hushkey secret ${item.secretName} was not resolved`;
-      if (!target.continueOnError) throw new Error(reason);
-      if (!failedProviders.has(item.provider)) failedProviders.set(item.provider, reason);
-      continue;
-    }
-    const provider = config.providers[item.provider]!;
-    provider.keys[item.slot] = value;
-    touchedProviders.add(item.provider);
+    const list = pendingByProvider.get(item.provider) ?? [];
+    list.push({ slot: item.slot, secretName: item.secretName });
+    pendingByProvider.set(item.provider, list);
   }
 
-  for (const name of touchedProviders) {
-    if (failedProviders.has(name)) continue;
+  for (const [name, items] of pendingByProvider) {
     const provider = config.providers[name]!;
-    const unique = new Set(provider.keys.map((key) => key.trim()).filter(Boolean));
-    if (unique.size !== provider.keys.length) {
-      const msg = `${name}.keys contains blanks or duplicate resolved secrets`;
-      if (!target.continueOnError) throw new Error(msg);
-      failedProviders.set(name, msg);
+    const staged = [...provider.keys];
+    let providerError: string | undefined;
+    for (const item of items) {
+      const value = resolved.get(item.secretName);
+      if (!value) {
+        providerError = errors.get(item.secretName)
+          ?? `${name}.keys[${item.slot}]: Hushkey secret ${item.secretName} was not resolved`;
+        break;
+      }
+      staged[item.slot] = value;
     }
+    if (!providerError) {
+      const unique = new Set(staged.map((key) => key.trim()).filter(Boolean));
+      if (unique.size !== staged.length) {
+        providerError = `${name}.keys contains blanks or duplicate resolved secrets`;
+      }
+    }
+    if (providerError) {
+      if (!target.continueOnError) throw new Error(providerError);
+      failedProviders.set(name, providerError);
+      continue;
+    }
+    provider.keys.splice(0, provider.keys.length, ...staged);
+    registerKnownSecrets(provider.keys);
   }
   return { failedProviders };
 }

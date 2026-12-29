@@ -41,7 +41,7 @@ export function registerKnownSecrets(keys: Iterable<string>): void {
   let changed = false;
   for (const raw of keys) {
     const value = raw.trim();
-    if (value.length >= 6 && !value.startsWith("env:") && !value.startsWith("file:") && !value.startsWith("hushkey:")) {
+    if (value.length >= 6 && !/^(?:env|file|hushkey):/i.test(value)) {
       if (!KNOWN_SECRETS.has(value)) {
         KNOWN_SECRETS.add(value);
         changed = true;

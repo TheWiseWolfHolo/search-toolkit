@@ -23,6 +23,7 @@ import { DEFAULT_FIRECRAWL_TOOLS, providerDefinitionFor } from "./providers/defi
 import { renderPayload } from "./render.js";
 import { extractUpstreamSearchItems } from "./rest/normalize.js";
 import { keyFingerprint, maskKey, type RotationStore } from "./rotation.js";
+import { hasUnresolvedHushkeyRef } from "./secrets.js";
 import type { CallOptions, KeySelection, ProviderConfig, ToolBinding } from "./types.js";
 import { PACKAGE_VERSION } from "./version.js";
 
@@ -89,6 +90,7 @@ export class UpstreamMcpProvider {
     readonly name: string,
     private readonly config: ProviderConfig,
     private readonly rotation: RotationStore,
+    private readonly ensureSecrets?: (signal?: AbortSignal) => Promise<void>,
   ) {}
 
   /** Wrap discovered upstream tools as exposed bindings; descriptions are shaped later by the toolkit. */
@@ -126,8 +128,7 @@ export class UpstreamMcpProvider {
 
   /** List the live upstream catalog, falling back across keys so one bad key cannot hide a provider. */
   async discover(): Promise<Tool[]> {
-    const keys = this.config.keys;
-    const keylessRemote = this.config.integration.kind === "remote_mcp" && this.config.integration.auth.kind === "none" && keys.length === 0;
+    const keylessRemote = this.config.integration.kind === "remote_mcp" && this.config.integration.auth.kind === "none" && this.config.keys.length === 0;
     if (keylessRemote) {
       const selection: KeySelection = { provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" };
       const pending = this.clientFor(selection);
@@ -144,6 +145,10 @@ export class UpstreamMcpProvider {
         throw error;
       }
     }
+    if (this.ensureSecrets && hasUnresolvedHushkeyRef(this.config)) {
+      await this.ensureSecrets();
+    }
+    const keys = this.config.keys;
     if (!keys.length) throw new Error(`${this.name} has no API key for MCP discovery`);
     const usable = this.rotation.usableSlots(this.name, keys);
     const order = usable.length ? usable : this.rotation.slotSummary(this.name, keys).sunk;
@@ -181,11 +186,15 @@ export class UpstreamMcpProvider {
     throw lastError;
   }
 
-  private call(upstreamName: string, arguments_: Record<string, unknown>, replay: "never" | "read" | "rejection-only", options: CallOptions = {}): Promise<unknown> {
-    if (options.signal?.aborted) return Promise.reject(abortError(options.signal.reason));
+  private async call(upstreamName: string, arguments_: Record<string, unknown>, replay: "never" | "read" | "rejection-only", options: CallOptions = {}): Promise<unknown> {
+    if (options.signal?.aborted) throw abortError(options.signal.reason);
     if (this.config.keys.length === 0 && this.config.integration.kind === "remote_mcp" && this.config.integration.auth.kind === "none") {
       return this.callWith({ provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" }, upstreamName, arguments_, false, replay === "read", options.signal);
     }
+    if (this.ensureSecrets && hasUnresolvedHushkeyRef(this.config)) {
+      await this.ensureSecrets(options.signal);
+    }
+    if (options.signal?.aborted) throw abortError(options.signal.reason);
     return callWithRotation(
       this.rotation,
       this.name,

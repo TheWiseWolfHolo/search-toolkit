@@ -166,6 +166,22 @@ export class InvalidRequestError extends Error {
   }
 }
 
+/**
+ * On-demand secret hydration (e.g. Hushkey / Windows Hello) failed, timed out, or is cooling down.
+ * Safe to fail over to other providers without benching keys or tainting persistent EWMA health.
+ */
+export class SecretUnavailableError extends ProviderFaultError {
+  constructor(message: string, retryAfterMs?: number) {
+    super(message, {
+      scope: "provider",
+      acceptance: "not_accepted",
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      stopProviderFailover: false,
+    });
+    this.name = "SecretUnavailableError";
+  }
+}
+
 export type ToolIntent = "search" | "fetch" | "other";
 
 // Octen answers 403 "Payment method required" on endpoints a credit-only (gift) account may not use: a plan limit.
@@ -412,7 +428,7 @@ export function classifyFailure(error: unknown, ctx?: { intent?: ToolIntent; sig
       && kind !== "caller_abort" && kind !== "invalid_request" && kind !== "policy_block"
       && (benchKey || kind === "shared_rate_limit" || kind === "quota_exhausted" || kind === "transient_upstream"
         || (kind === "target_page" && !isTerminalPageError(error)));
-    const penalizeProvider = failoverProvider && kind !== "target_page";
+    const penalizeProvider = failoverProvider && kind !== "target_page" && !(error instanceof SecretUnavailableError);
     return {
       kind, ...(status !== undefined ? { status } : {}),
       retryNextKey: maxKeyRetries > 0, maxKeyRetries, benchKey,

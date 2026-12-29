@@ -51,7 +51,7 @@ export interface SecretsConfig {
   hushkeyCli?: string;
   /** How `hushkey:<NAME>` refs are resolved: "auto" (env then batched MCP), "mcp" (always batched MCP), or "env" (launcher env only). */
   hushkeyMode?: HushkeyResolutionMode;
-  /** Timeout in ms for one batched HushKey MCP startup/reload resolution (1000-120000, default 30000). */
+  /** Timeout in ms for one batched HushKey MCP resolution (1000-120000, default 90000). */
   hushkeyTimeoutMs?: number;
 }
 

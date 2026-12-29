@@ -2,7 +2,7 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { prioritizeRenewable } from "./allowance.js";
 import {
   abortError, classifyFailure, HttpError, isQuotaExhausted, isSharedRateLimit, isTerminalPageError,
-  ProviderFaultError, retryAfterMsFromError, shouldFailoverProvider, statusFromError, TargetPageError, textOfContent, ToolResultError,
+  ProviderFaultError, retryAfterMsFromError, SecretUnavailableError, shouldFailoverProvider, statusFromError, TargetPageError, textOfContent, ToolResultError,
 } from "./errors.js";
 import { bodyText, extractBatchPages, isUsableFetchText, wrapBatchPageResult } from "./fetching.js";
 import { eligibleSlots } from "./keys.js";
@@ -78,6 +78,8 @@ export interface RoutingContext {
     latencyMs?: number,
   ) => void;
   noteLatency: (provider: string, elapsedMs: number, capability: AutoCapability) => void;
+  /** Active in-memory secret hydration cooldown timestamp (ms epoch), if any. */
+  secretCooldownUntil?: (provider: string) => number | undefined;
 }
 
 const KEYLESS_PROVIDER_NAMES = DERIVED_KEYLESS_PROVIDER_NAMES;
@@ -207,6 +209,7 @@ export function eligibleBuckets(
   // Healthy providers first, then ones failing repeatedly or running persistently slow right now,
   // then ones left only with exhausted keys (worth one last try); cooling providers are kept separate.
   const { failureScores: scores, cooldowns, latencies } = ctx.rotation.providerHealthSnapshot(capability);
+  const now = Date.now();
   const slowThreshold = SLOW_LATENCY_MS[capability];
   const ready: RoutedCandidate[] = [];
   const flaky: RoutedCandidate[] = [];
@@ -217,7 +220,8 @@ export function eligibleBuckets(
     const config = ctx.config.providers[provider];
     const keys = config?.keys ?? [];
     const { slots } = entry;
-    if (cooldowns.has(provider)) {
+    const secretUntil = ctx.secretCooldownUntil?.(provider);
+    if (cooldowns.has(provider) || (secretUntil !== undefined && secretUntil > now)) {
       cooling.push(entry);
       continue;
     }
@@ -272,7 +276,11 @@ export async function runChain(
       // In particular, anonymous readers have no key selector to stop a request during cooldown.
       const times = cooling.flatMap(({ binding }) => {
         const config = ctx.config.providers[binding.provider]!;
+        const secretUntil = ctx.secretCooldownUntil?.(binding.provider);
         const channelUntil = ctx.rotation.providerCooldownUntil(binding.provider, spec.capability);
+        if (secretUntil !== undefined && secretUntil > Date.now()) {
+          return [channelUntil !== undefined ? Math.max(secretUntil, channelUntil) : secretUntil];
+        }
         if (channelUntil || !config.keys.length) return [channelUntil ?? Infinity];
         const slots = eligibleSlots(config, [binding.upstreamName, binding.exposed.name]);
         return ctx.rotation.slotStates(binding.provider, config.keys)
@@ -373,7 +381,7 @@ export async function runChain(
       outcome: skippedProbe ? "skipped" : "error",
       ...(status ? { status } : {}),
     });
-    if (stopChainProvider(entry.binding, ctx.config) || stopsDispatch(error, failure)) throw autoFailure(error, attempts, spec.tool);
+    if ((stopChainProvider(entry.binding, ctx.config) && !(error instanceof SecretUnavailableError)) || stopsDispatch(error, failure)) throw autoFailure(error, attempts, spec.tool);
     if (!skippedProbe) {
       if (!failover || !consumeFetchProbeBudget(toolName)) realAttempts += 1;
       if (failure.penalizeProvider) {
@@ -867,7 +875,7 @@ export async function runBatchFetchChain(
             ...(failure.status ? { status: failure.status } : {}),
           });
         }
-        if (stopChainProvider(entry.binding, ctx.config) || stopsDispatch(error, failure) || !failover) {
+        if ((stopChainProvider(entry.binding, ctx.config) && !(error instanceof SecretUnavailableError)) || stopsDispatch(error, failure) || !failover) {
           for (const url of remaining) {
             results.set(url, { status: "rejected", reason: autoFailure(error, attemptsByUrl.get(url)!, "fetch_auto") });
           }
@@ -1067,7 +1075,7 @@ export async function runBatchFetchChain(
         outcome: skippedProbe ? "skipped" : "error",
         ...(failure.status ? { status: failure.status } : {}),
       });
-      if (stopChainProvider(entry.binding, ctx.config) || stopsDispatch(error, failure) || !failover) {
+      if ((stopChainProvider(entry.binding, ctx.config) && !(error instanceof SecretUnavailableError)) || stopsDispatch(error, failure) || !failover) {
         results.set(url, { status: "rejected", reason: autoFailure(error, urlAttempts, "fetch_auto") });
         continue;
       }

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isUnresolvedSecretRef } from "./secrets.js";
 import type { AutoCapability, KeySelection, KeyStrategy, MonthlyRequestQuota, QuotaUnit } from "./types.js";
 
 export type { QuotaUnit } from "./types.js";
@@ -30,6 +31,7 @@ export const FLAKY_SCORE = 0.5;
 
 export function maskKey(key: string): string {
   const value = key.trim();
+  if (/^hushkey:/i.test(value)) return "<hushkey:pending>";
   if (value.length <= 8) return "••••••••";
   return `${value.slice(0, 4)}••••${value.slice(-4)}`;
 }
@@ -496,7 +498,7 @@ export class RotationStore {
         `);
         for (const row of rows) {
           const key = keysByProvider[row.provider]?.[row.slot];
-          if (!key) continue;
+          if (!key || isUnresolvedSecretRef(key)) continue;
           // v1 permanently disabled keys on any 401/403, including misattributed ones.
           // Start them healthy; a real fault earns a fresh, recoverable cool-down.
           insert.run(
@@ -614,7 +616,11 @@ export class RotationStore {
   slotStates(provider: string, keys: string[], allowExhausted = false): Array<{ state: SlotState; until?: number }> {
     const health = this.healthByFingerprint(provider);
     const now = Date.now();
-    return keys.map((key) => evaluateSlotState(health.get(keyFingerprint(key)), now, allowExhausted));
+    return keys.map((key) => evaluateSlotState(
+      isUnresolvedSecretRef(key) ? undefined : health.get(keyFingerprint(key)),
+      now,
+      allowExhausted,
+    ));
   }
 
   /** Partition eligible slots into healthy, sunk, and benched in a single DB query and SHA-256 pass. */
@@ -913,6 +919,7 @@ export class RotationStore {
       keyCount: keys.length,
       nextSlot: (cursor?.next_slot ?? 0) % Math.max(keys.length, 1),
       keys: keys.map((key, slot) => {
+        const unresolved = isUnresolvedSecretRef(key);
         const {
           fp: _fp,
           quota_remaining: remaining,
@@ -925,7 +932,7 @@ export class RotationStore {
           cooldown_until: cooldownUntil,
           strikes: rawStrikes,
           ...row
-        } = byFingerprint.get(keyFingerprint(key)) ?? {} as Record<string, unknown>;
+        } = (unresolved ? undefined : byFingerprint.get(keyFingerprint(key))) ?? {} as Record<string, unknown>;
         const coolingDown = typeof cooldownUntil === "number" && cooldownUntil > now;
         // Exhaustion outlives its window: the key stays at the back until a call succeeds or it is reset.
         const shown = coolingDown || row.status === "exhausted" ? row.status : "healthy";

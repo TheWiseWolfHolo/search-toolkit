@@ -10,6 +10,7 @@ import { cleanError, redact, routeBlock } from "../provenance.js";
 import { providerDefinitionFor } from "../providers/definitions.js";
 import { renderPayload } from "../render.js";
 import { keyFingerprint, maskKey, type RotationStore } from "../rotation.js";
+import { hasUnresolvedHushkeyRef } from "../secrets.js";
 import type {
   CallOptions, KeySelection, MonthlyRequestQuota, PassiveAllowanceReport, PassiveBalanceReport,
   ProviderConfig, QuotaReportScope, SearchItem, ToolBinding,
@@ -63,6 +64,7 @@ export class RestProvider {
     private readonly config: ProviderConfig,
     private readonly rotation: RotationStore,
     private readonly adapter: RestAdapter,
+    private readonly ensureSecrets?: (signal?: AbortSignal) => Promise<void>,
   ) {}
 
   bindings(): ToolBinding[] {
@@ -77,17 +79,23 @@ export class RestProvider {
     });
   }
 
-  private call(
+  private async call(
     tool: string,
     args: Record<string, unknown>,
     options: CallOptions & { signal?: AbortSignal } = {},
     idempotent = true,
   ): Promise<unknown> {
     if (options.signal?.aborted) {
-      return Promise.reject(abortError(options.signal.reason));
+      throw abortError(options.signal.reason);
     }
     if (this.config.keys.length === 0 && this.config.integration.kind === "rest" && allowsEmptyKeysRestAdapter(this.config.integration.adapter)) {
       return this.callWith({ provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" }, tool, args, false, options.signal, false, idempotent);
+    }
+    if (this.ensureSecrets && hasUnresolvedHushkeyRef(this.config)) {
+      await this.ensureSecrets(options.signal);
+    }
+    if (options.signal?.aborted) {
+      throw abortError(options.signal.reason);
     }
     const allowExhausted = options.allowExhausted === true;
     return callWithRotation(
