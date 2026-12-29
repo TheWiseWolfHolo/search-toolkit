@@ -16,7 +16,7 @@ import {
 } from "./providers/definitions.js";
 import { renderItems } from "./render.js";
 import { itemsOf, payloadRecordOf } from "./result-postprocess.js";
-import { isVercelParallelFree, isVercelParallelPromotionActive } from "./rest/providers/vercel-gateway.js";
+import { isVercelParallelFree, isVercelParallelPromotionActive } from "./providers/vercel-promo.js";
 import { FLAKY_SCORE, penaltyFor, type RotationStore } from "./rotation.js";
 import type { AutoCandidate } from "./routes.js";
 import type { AutoCapability, CallOptions, SearchItem, ToolBinding, ToolkitConfig } from "./types.js";

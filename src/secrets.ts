@@ -4,8 +4,6 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { loadBillingCredential } from "./config.js";
 import { abortError } from "./errors.js";
 import { cleanError, registerKnownSecrets } from "./provenance.js";
@@ -339,6 +337,10 @@ async function fetchViaHushkeyBridge(
     });
   });
 
+  const [{ Client }, { StdioClientTransport }] = await Promise.all([
+    import("@modelcontextprotocol/sdk/client/index.js"),
+    import("@modelcontextprotocol/sdk/client/stdio.js"),
+  ]);
   const client = new Client({ name: "search-toolkit", version: "1" });
   try {
     await new Promise<void>((resolvePromise, reject) => {
