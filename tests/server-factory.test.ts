@@ -97,6 +97,46 @@ test("results cross MCP as readable content only, because clients show structure
   }
 });
 
+test("only owners receive usage balances through direct tools, auto routes and cache hits", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-usage-"));
+  const configPath = join(directory, "providers.json");
+  writeFileSync(configPath, JSON.stringify({
+    version: 2, statePath: join(directory, "state.db"),
+    providers: { keenable: { enabled: true, auto: ["search"], keys: ["demo"], integration: { kind: "rest", adapter: "keenable" } } },
+  }));
+  const usage = { balance: { amount: 42.75, currency: "USD" } };
+  const original = globalThis.fetch;
+  const toolkit = new SearchToolkit(configPath, { lifecycle: "oneshot" });
+  t.after(async () => { globalThis.fetch = original; await toolkit.close(); rmSync(directory, { recursive: true, force: true }); });
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    return Response.json({ results: [{ url: "https://example.org/", title: "Guide", snippet: "excerpt" }], usage });
+  };
+  await toolkit.initialize();
+  for (const isOwner of [false, true]) {
+    const server = createProtocolServer(toolkit, { isOwner });
+    const client = new Client({ name: "usage-test", version: "1.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await server.connect(st);
+    await client.connect(ct);
+    try {
+      for (const name of ["keenable_search", "search_auto", "search_auto"]) {
+        const response = await client.callTool({ name, arguments: { query: "guide" } });
+        assert.equal(response.isError, undefined);
+        const meta = response._meta?.searchToolkit as Record<string, unknown>;
+        assert.ok(meta.route);
+        assert.equal(Object.hasOwn(meta, "usage"), isOwner);
+        if (isOwner) assert.deepEqual(meta.usage, usage);
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  }
+  assert.equal(calls, 3);
+});
+
 test("buildInstructions adapts dynamically to visible and accessible tools", async () => {
   const directory = mkdtempSync(join(tmpdir(), "search-toolkit-instr-"));
   const configPath = join(directory, "providers.json");

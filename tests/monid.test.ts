@@ -62,7 +62,8 @@ test("executeMonid fails closed without network requests when a prior UNKNOWN or
       );
     });
 
-    // 2. Second call with the same inputs must fail closed BEFORE touching /inspect or /run!
+    // Aged UNKNOWN and SUBMITTING receipts must never be released by the preflight TTL.
+    db.prepare("UPDATE monid_runs SET updated_at = 1").run();
     let fetchCalls = 0;
     await withMockFetch(async () => {
       fetchCalls += 1;
@@ -90,6 +91,40 @@ test("executeMonid fails closed without network requests when a prior UNKNOWN or
   } finally {
     db.close();
   }
+});
+
+test("a stale CHECKING claim can be replaced and its late inspector cannot submit", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const run = () => executeMonid(db, "test-stale-check", "monid_keenable_search", { query: "stale" }, 5_000);
+  const inspecting = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let inspections = 0;
+  let submissions = 0;
+  await withMockFetch(async (url) => {
+    if (String(url).endsWith("/inspect")) {
+      if (++inspections === 1) {
+        inspecting.resolve();
+        await resume.promise;
+      }
+      return zeroKeenableInspect();
+    }
+    submissions++;
+    throw new Error("response lost");
+  }, async () => {
+    const original = run();
+    await inspecting.promise;
+    const prior = listPendingMonidRuns(db)[0]!;
+    await assert.rejects(run(), /CHECKING/);
+    db.prepare("UPDATE monid_runs SET updated_at = ? WHERE operation = ?").run(Date.now() - 301_000, prior.operation);
+    await assert.rejects(run(), (error: unknown) => error instanceof MonidError && error.acceptance === "unknown");
+    resume.resolve();
+    await assert.rejects(original, /claim lost/);
+    assert.equal(db.prepare("SELECT state FROM monid_runs WHERE operation = ?").get(prior.operation)?.state, "REJECTED");
+    assert.equal(inspections, 2);
+    assert.equal(submissions, 1);
+    assert.deepEqual(listPendingMonidRuns(db).map((item) => item.state), ["UNKNOWN"]);
+  });
 });
 
 test("only one concurrent Monid submission crosses /run, non-JSON rate limits remain read-only locally", async (t) => {

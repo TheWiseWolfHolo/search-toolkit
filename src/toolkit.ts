@@ -47,7 +47,7 @@ import {
 import type {
   AutoCapability, CallToolOptions, ProviderConfig, RoutingPreset, SearchItem, ToolBinding, ToolkitConfig, ToolkitLifecycle, ToolkitProfile,
 } from "./types.js";
-import { UpstreamMcpProvider } from "./upstream.js";
+import { sanitizeName, UpstreamMcpProvider } from "./upstream.js";
 
 export { isUsableFetchText, truncateBody, type TruncateOptions } from "./fetching.js";
 export { attachRouteMetadata } from "./provenance.js";
@@ -249,6 +249,76 @@ export class SearchToolkit {
     return this.catalogGeneration;
   }
 
+  get providerAvailability(): "ready" | "pending" | "unavailable" | "disabled" {
+    if (this.fullTools.size) return "ready";
+    for (const name of this.pendingDiscovery) {
+      if (hasUnresolvedHushkeyRef(this.config.providers[name]) || this.inflight.has(`secrets:${name}`)) return "pending";
+    }
+    return Object.values(this.config.providers).some((provider) => provider.enabled) ? "unavailable" : "disabled";
+  }
+
+  isDiscoveryPending(provider: string): boolean {
+    return this.pendingDiscovery.has(provider);
+  }
+
+  /** Only a requested, profile-visible tool may trigger discovery before tools/list knows its schema. */
+  pendingProviderForTool(name: string, profile?: ToolkitProfile): string | undefined {
+    if (profile === "lean" || (profile === "curated" && !CURATED_TOOL_NAMES.has(name))) return;
+    let provider: string | undefined;
+    for (const candidate of this.pendingDiscovery) {
+      if (name.startsWith(`${candidate}_`) && candidate.length > (provider?.length ?? 0)) provider = candidate;
+    }
+    if (!provider) return;
+    const config = this.config.providers[provider]!;
+    const upstream = name.slice(provider.length + 1);
+    const matches = (tool: string) => tool === name || sanitizeName(tool) === upstream;
+    const allow = config.toolPolicy?.allow;
+    if (!upstream || config.toolPolicy?.deny?.some(matches) || (allow && !allow.includes("*") && !allow.some(matches))) return;
+    return provider;
+  }
+
+  private async discoverNamedTool(name: string, args: Record<string, unknown>, options: CallToolOptions): Promise<void> {
+    const provider = this.pendingProviderForTool(name);
+    if (!provider) return;
+    // Check the requested name and supplied arguments before unlock, then check the actual schema after discovery.
+    if (options.allowTool && !options.allowTool({ name, inputSchema: { type: "object" } })) {
+      throw new Error(`Tool ${name} is not available for this token`);
+    }
+    options.assertEffectiveArguments?.(name, args);
+    await this.ensureProviderSecrets(provider, options.signal);
+  }
+
+  private async discoverAutoProviders(candidates: AutoCandidate[], capability: "search" | "fetch", options?: CallToolOptions): Promise<void> {
+    const attempted = new Set<string>();
+    let lastError: unknown;
+    for (const candidate of candidates) {
+      const provider = this.pendingProviderForTool(candidate.name);
+      if (!provider || attempted.has(provider)) continue;
+      const config = this.config.providers[provider]!;
+      if (!config.auto.includes(capability)) continue;
+      const def = providerDefinitionFor(provider, config);
+      const permitted = def?.routing?.allowedAutoTools;
+      if (permitted && !permitted[capability]?.includes(candidate.name)) continue;
+      if (def?.security?.requireExplicitAutoEntitlement && options?.allowTool
+        && !options.allowTool({ name: candidate.name, inputSchema: { type: "object" } })) continue;
+      try {
+        options?.assertEffectiveArguments?.(candidate.name, candidate.nativeArguments ?? {});
+      } catch (error) {
+        if (isArgumentDenial(error)) continue;
+        throw error;
+      }
+      attempted.add(provider);
+      try {
+        await this.ensureProviderSecrets(provider, options?.signal);
+      } catch (error) {
+        if (isAbortError(error, options?.signal)) throw error;
+        lastError = error;
+      }
+    }
+    if (lastError && !configuredRoutes({ config: this.config, bindings: this.bindings },
+      this.scopedCandidates(candidates, options), capability).length) throw lastError;
+  }
+
   /** Subscribe to tool-catalog changes (an upstream's tools changed after a background refresh). */
   onToolsChanged(listener: () => void): () => void {
     this.listeners.add(listener);
@@ -297,8 +367,10 @@ export class SearchToolkit {
   }
 
   private async dispatch(name: string, arguments_: Record<string, unknown>, callOptions: CallToolOptions): Promise<unknown> {
+    if (!this.bindings.has(name)) await this.discoverNamedTool(name, arguments_, callOptions);
     const binding = this.bindings.get(name);
     if (!binding) throw new Error(`Unknown Search Toolkit tool: ${name}`);
+    if (callOptions.allowTool && !callOptions.allowTool(binding.exposed)) throw new Error(`Tool ${name} is not available for this token`);
     const input = (name === AUTO_TOOL.name || name === IMAGES_TOOL.name) && typeof arguments_?.query === "string"
       ? { ...arguments_, query: arguments_.query.trim() }
       : arguments_;
@@ -313,7 +385,12 @@ export class SearchToolkit {
     if (name === FETCH_TOOL.name) return this.callFetch(args, callOptions);
     this.assertEffectiveArguments(binding.exposed, args, callOptions);
     if (name === IMAGES_TOOL.name) return this.callImageSearch(args, callOptions);
-    if (name === GATEWAY_LIST_TOOL.name) return this.gatewayList(args, callOptions?.allowTool);
+    if (name === GATEWAY_LIST_TOOL.name) {
+      if (typeof args.provider === "string" && this.pendingDiscovery.has(args.provider)) {
+        await this.ensureProviderSecrets(args.provider, callOptions.signal);
+      }
+      return this.gatewayList(args, callOptions.allowTool);
+    }
     if (name === GATEWAY_CALL_TOOL.name) return this.gatewayCall(args, callOptions);
     if (name === PROBE_TOOL.name) return this.probe(args, callOptions);
     if (name === STATUS_TOOL.name) {
@@ -702,8 +779,9 @@ export class SearchToolkit {
       ...(effectiveFreshness ? { freshness: effectiveFreshness } : {}),
     }, callOptions);
     const diagnostics = createSearchCandidateDiagnostics();
-    const candidates = this.scopedCandidates(autoCandidates(mode, quality, args,
-      keylessRoutes(this.config, "search"), policy.keylessPolicy, diagnostics), callOptions);
+    const routes = autoCandidates(mode, quality, args, keylessRoutes(this.config, "search"), policy.keylessPolicy, diagnostics);
+    if (this.pendingDiscovery.size) await this.discoverAutoProviders(routes, "search", callOptions);
+    const candidates = this.scopedCandidates(routes, callOptions);
     const sources = this.cacheSources(candidates, "search");
     if (!sources.length && (diagnostics.queryTooLong || diagnostics.droppedByQueryLimit.some(({ name }) => this.bindings.has(name)))) {
       throw new InvalidRequestError("query_too_long: shorten the query or split it into separate searches.");
@@ -724,7 +802,7 @@ export class SearchToolkit {
       crossCheck: wantsCrossCheck && mode !== "context",
     });
     const ttl = mode === "current" ? this.cacheTtl.news : this.cacheTtl.search;
-    return this.cachedRetrieval(key, ttl, policy.preset, args.noCache === true, mode !== "current", signal, async (sharedSignal) => {
+    const answer = await this.cachedRetrieval(key, ttl, policy.preset, args.noCache === true, mode !== "current", signal, async (sharedSignal) => {
       const hasDomainFilter = includeDomains.length > 0 || excludeDomains.length > 0;
       this.updateAllowances(candidates, "search");
       const phrases = mode === "exact" ? quotedPhrases(query) : [];
@@ -743,6 +821,7 @@ export class SearchToolkit {
         hedgeAfterMs: policy.searchHedgeMs,
         meta: {
           mode, quality, ...(policy.preset !== "balanced" ? { preset: policy.preset } : {}),
+          ...(args.mode === undefined ? { modeInferred: true } : {}),
           ...(effectiveFreshness ? { freshness: effectiveFreshness } : {}),
         },
         emptyError: `No automatic provider is available for mode ${mode}`,
@@ -774,6 +853,8 @@ export class SearchToolkit {
       }
       return rendered;
     });
+    // An explicit mode and the same inferred mode share the read, but each caller gets its own route header.
+    return updateAutoMetadata(answer, { modeInferred: args.mode === undefined ? true : undefined });
   }
 
   private async callImageSearch(args: Record<string, unknown>, options?: CallToolOptions): Promise<unknown> {
@@ -851,6 +932,7 @@ export class SearchToolkit {
         profile: callOptions?.profile ?? this.profile,
       }),
     };
+    const fetchPolicy = { ...policy, cursorAuth };
     const cursor = typeof args.cursor === "string" ? this.cursors.resolve(args.cursor, { ...cursorAuth, url: urls[0] }) : undefined;
     if (args.cursor && (!cursor || (requested && cursor.section !== requested))) {
       throw new InvalidRequestError("Invalid or expired cursor for this URL or policy. Restart without cursor.");
@@ -868,6 +950,10 @@ export class SearchToolkit {
     this.assertEffectiveArguments(FETCH_TOOL, { ...args, ...truncateOpts, offset, quality, maxChars }, callOptions);
     const requestBudget = fetchBudget(maxChars, truncateOpts);
     const keyless = keylessRoutes(this.config, "fetch");
+    if (this.pendingDiscovery.size) {
+      const routes = urls.flatMap((url) => fetchCandidates(quality, { url, maxChars: requestBudget }, keyless, policy.keylessPolicy));
+      await this.discoverAutoProviders(routes, "fetch", callOptions);
+    }
     const readers = (url: string, maxChars: number) => this.scopedCandidates(
       fetchCandidates(quality, { url, maxChars }, keyless, policy.keylessPolicy), callOptions,
     );
@@ -893,7 +979,7 @@ export class SearchToolkit {
         }, undefined, sharedSignal);
       },
       signal,
-      { ...policy, cursorAuth, sources: this.cacheSources(readers(url, requestBudget), "fetch") },
+      { ...fetchPolicy, sources: this.cacheSources(readers(url, requestBudget), "fetch") },
     );
     if (urls.length === 1) {
       return runSingle(urls[0] as string, maxChars, false);
@@ -952,8 +1038,7 @@ export class SearchToolkit {
       },
       signal,
       {
-        ...policy,
-        cursorAuth,
+        ...fetchPolicy,
         sourcesForUrl: (url) => this.cacheSources(readers(url, requestBudget), "fetch"),
       },
     );
@@ -1020,14 +1105,15 @@ export class SearchToolkit {
     return { content: [{ type: "text", text: rows.length ? rows.join("\n") : "No provider tools match." }] };
   }
 
-  private async gatewayCall(args: Record<string, unknown>, callOptions?: CallToolOptions): Promise<unknown> {
+  private async gatewayCall(args: Record<string, unknown>, callOptions: CallToolOptions): Promise<unknown> {
     const name = String(args.name ?? "");
+    const inner = args.arguments && typeof args.arguments === "object" ? args.arguments as Record<string, unknown> : {};
+    if (!this.bindings.has(name)) await this.discoverNamedTool(name, inner, callOptions);
     const target = this.bindings.get(name);
     if (!target || MANAGEMENT_TOOL_NAMES.has(name)) throw unknownProviderTool(name, this.listProviderToolsStructured(undefined, callOptions?.allowTool));
     if (callOptions?.allowTool && !callOptions.allowTool(target.exposed)) {
       throw new Error(`Tool ${name} is not available for this token`);
     }
-    const inner = args.arguments && typeof args.arguments === "object" ? args.arguments as Record<string, unknown> : {};
     const effective = this.validateArguments(target.exposed, inner);
     this.assertEffectiveArguments(target.exposed, effective, callOptions);
     return this.invokeBinding(target, effective, callOptions?.signal);

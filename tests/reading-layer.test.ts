@@ -36,6 +36,8 @@ test("outline, heading matches, keyword clusters and misses retain source offset
   assert.equal(headings[1]?.offset, text.indexOf("## API"));
   assert.equal(headings[1]?.chars, text.indexOf("## Advanced") - text.indexOf("## API"));
   assert.equal(filterTextBySection(text, "setup token")?.matchedHeading, "API token setup");
+  assert.equal(filterTextBySection(text, "setup token")?.reachesDocumentEnd, false);
+  assert.equal(filterTextBySection(text, "Advanced")?.reachesDocumentEnd, true);
   assert.equal(filterTextBySection(text, "过期 令牌")?.matchedHeading, "令牌过期处理");
   assert.equal(filterTextBySection(text, "refresh")?.matchKind, "keyword");
   assert.match(findInDocument(text, "refresh", 500), /\[Match 1\/1 \| Manual > API token setup > 令牌过期处理 \| @\d+\.\.\d+\]/);
@@ -71,13 +73,80 @@ test("a batch registers each URL and cancellation cannot kill another waiting ca
     assert.equal(signal.aborted, false);
     return new Map(missing.map((url) => [url, { status: "fulfilled" as const, value: page("read me ".repeat(500)) }]));
   }, batchCaller.signal);
-  const single = coordinator.fetchSingleUrl("https://example.org/a", "balanced", 800, {}, false,
+  const single = coordinator.fetchSingleUrl(urls[0]!, "balanced", 800, {}, false,
     async () => assert.fail("duplicate dispatch"));
   await started.promise;
   batchCaller.abort();
   await assert.rejects(batch, /abort/i);
   deferred.resolve();
   assert.match(bodyText(await single), /read me/);
+});
+
+test("fetch_auto preserves query identity and isolates cached, in-flight and live reads by principal and policy", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "reading-scope-"));
+  const path = join(dir, "config.json");
+  writeFileSync(path, JSON.stringify({
+    version: 2, statePath: join(dir, "state.db"),
+    providers: { parallel: { enabled: true, auto: ["fetch"], keys: ["test"], integration: { kind: "rest", adapter: "parallel" } } },
+  }));
+  const toolkit = new SearchToolkit(path, { lifecycle: "oneshot" });
+  const original = globalThis.fetch;
+  t.after(async () => { globalThis.fetch = original; await toolkit.close(); rmSync(dir, { recursive: true, force: true }); });
+  const calls: string[][] = [];
+  globalThis.fetch = async (_, init) => {
+    const { urls } = JSON.parse(String(init?.body)) as { urls: string[] };
+    const seq = calls.push(urls);
+    return Response.json({ results: urls.map((url) => ({ url, full_content: `Read ${seq}: ${url}\n` + "article text ".repeat(50) })) });
+  };
+  await toolkit.initialize();
+  const url = "https://example.org/document";
+  const scopes = [
+    { principalScope: "one", policyDigest: "first" }, { principalScope: "two", policyDigest: "first" },
+    { principalScope: "one", policyDigest: "second" },
+  ];
+  const read = (suffix: string, scope = scopes[0]!, noCache = false) =>
+    toolkit.callTool("fetch_auto", { url: url + suffix, noCache }, scope).then(bodyText);
+  const variants = ["?si=A", "?si=B", "?utm_source=x&ei=1", "?ei=1&utm_source=x", "?ei=1", "?ei=1#/a", "?ei=1#/b"];
+  for (const suffix of variants) assert.ok((await read(suffix)).includes(url + suffix));
+  await read("?si=A#heading");
+  assert.deepEqual(calls.flat(), variants.map((suffix) => url + suffix));
+  const results = await Promise.all(scopes.map((scope) => read("", scope)));
+  assert.equal(new Set(results).size, 3);
+  assert.deepEqual(await Promise.all(scopes.map((scope) => read("", scope))), results);
+  assert.equal(calls.length, variants.length + 3);
+  const live = await Promise.all(scopes.map((scope) => read("", scope, true)));
+  assert.equal(new Set(live).size, 3);
+  assert.equal(calls.length, variants.length + 6);
+  const batch = { urls: [url + "?si=A", url + "?si=B"] };
+  await toolkit.callTool("fetch_auto", batch, scopes[1]);
+  assert.deepEqual(calls.at(-1), batch.urls);
+  await toolkit.callTool("fetch_auto", batch, scopes[0]);
+  assert.equal(calls.length, variants.length + 7);
+});
+
+test("a capped reader only offers continuation for a section with more readable text", async () => {
+  const coordinator = new FetchCoordinator(undefined, 0, () => true);
+  const read = (lead: string, section: string | undefined, offset = 0) =>
+    coordinator.fetchSingleUrl("https://example.org", "balanced", 1_000, { section, offset }, false,
+      async (chars) => page(lead.padEnd(chars, "x"))) as Promise<{
+        structuredContent: { searchAuto: { page: { status: string; nextOffset?: number; cursor?: string } } };
+      }>;
+  const early = await read("# Guide\n## First\nfinished\n### Child\nmore\n## Next\n", "First");
+  assert.deepEqual(early.structuredContent.searchAuto.page, { status: "readable" });
+  assert.doesNotMatch(bodyText(early), /reader capped|offset=|cursor=/);
+  const late = await read("a".repeat(99_500) + "\n## Last\n", "Last");
+  assert.equal(late.structuredContent.searchAuto.page.status, "partial");
+  assert.equal(late.structuredContent.searchAuto.page.nextOffset, undefined);
+  assert.doesNotMatch(bodyText(late), /0\+ more chars|offset=|cursor=/);
+  const expandable = await read("\n## Last\n", "Last", 99_000);
+  assert.equal(expandable.structuredContent.searchAuto.page.nextOffset, 100_000);
+  assert.match(bodyText(expandable), /reader capped at 100001 chars/);
+  assert.doesNotMatch(bodyText(expandable), /0\+ more chars/);
+  const limit = await read("Document", undefined, 199_000);
+  assert.equal(limit.structuredContent.searchAuto.page.status, "partial");
+  assert.equal(limit.structuredContent.searchAuto.page.nextOffset, undefined);
+  assert.match(bodyText(limit), /reader capped at 200000 chars/);
+  assert.doesNotMatch(bodyText(limit), /offset=|cursor=/);
 });
 
 test("fetch_auto cursor binds URL, principal and policy, and a second page uses the prefetched body", async () => {

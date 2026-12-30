@@ -782,6 +782,14 @@ test("Traditional/Simplified Han sets are strictly disjoint, cover expanded voca
 });
 
 test("explicit BCP-47 args.language overrides auto detection and propagates across language-aware providers", () => {
+  for (const language of ["fil", "cmn", "yue-HK"]) {
+    const candidates = new Map(autoCandidates("general", "balanced", { query: "语言", language })
+      .map((candidate) => [candidate.name, candidate.nativeArguments]));
+    for (const [name, field] of [["perplexity_search", "languages"], ["octen_search", "language"]] as const) {
+      assert.ok(candidates.has(name));
+      assert.equal(Object.hasOwn(candidates.get(name)!, field), false);
+    }
+  }
   const enOverride = new Map(autoCandidates("general", "balanced", {
     query: "深圳地铁16号线",
     language: "en",

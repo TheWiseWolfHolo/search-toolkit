@@ -732,7 +732,7 @@ test("FetchCoordinator never overwrites wider or uncapped cache entries with nar
       false,
       async () => makeOutput("you", fullBody),
     );
-    const key = cacheKey("fetch_auto:v3", { url: "https://guard.example/doc", quality: "balanced", keylessPolicy: "standard" });
+    const key = cacheKey("fetch_auto:v4", { url: "https://guard.example/doc", quality: "balanced", keylessPolicy: "standard" });
     const uncappedEntry = cache.get(key)?.value as { providerCapped?: boolean };
     assert.equal(uncappedEntry.providerCapped, false);
 
@@ -788,7 +788,7 @@ test("FetchCoordinator never overwrites wider or uncapped cache entries with nar
     resolveNarrow(makeOutput("parallel", "N".repeat(650)));
     await narrowPromise;
 
-    const raceKey = cacheKey("fetch_auto:v3", { url: "https://guard.example/race", quality: "balanced", keylessPolicy: "standard" });
+    const raceKey = cacheKey("fetch_auto:v4", { url: "https://guard.example/race", quality: "balanced", keylessPolicy: "standard" });
     const stored = cache.get(raceKey)?.value as { requestChars?: number; providerCapped?: boolean };
     assert.ok((stored.requestChars ?? 0) >= 3_001, "wider capped cache entry must survive a slower narrower finish");
 

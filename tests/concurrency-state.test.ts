@@ -76,6 +76,25 @@ test("legacy adoption waits for each resolved pool, references follow rotation w
   assert.equal(store.stateDb().quickCheck().ok, true);
 });
 
+test("legacy schema_version 2 prevents reassigning migrated slot history to replacement keys", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "st-migrated-"));
+  const path = join(dir, "state.db");
+  const db = new DatabaseSync(path);
+  db.exec(`
+    CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO meta VALUES ('schema_version','2');
+    CREATE TABLE key_health(provider TEXT,slot INTEGER,requests INTEGER,successes INTEGER,failures INTEGER,
+      last_http_status INTEGER,last_latency_ms INTEGER,last_used_at INTEGER);
+    INSERT INTO key_health VALUES ('p',0,20,19,1,200,1,1);
+  `);
+  db.close();
+  const store = new RotationStore(path);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  store.adoptLegacyState({ p: [keys[2]!] });
+  assert.equal(store.status("p", [keys[2]!]).keys[0]?.status.requests, 0);
+  assert.equal(store.database().prepare("SELECT requests FROM key_health").get()?.requests, 20);
+});
+
 test("account propagation updates health once and preserves stronger faults, request evidence and reset ownership", (t) => {
   const store = new RotationStore(":memory:");
   t.after(() => store.close());
@@ -118,6 +137,8 @@ test("late zero and monthly observations cannot undo newer success or balance", 
   const selection = store.select("p", keys);
   const now = Date.now();
   store.record(selection, { ok: true, latencyMs: 1 });
+  store.recordQuotaAuthError("p", keys[0]!, 401, "late rejection", now - 1);
+  assert.equal(store.status("p", keys).keys[0]?.status.status, "healthy");
   store.recordQuota("p", keys[0]!, 0, { readStartedAt: now - 1 });
   store.recordMonthlyRequestQuota(selection, { limit: 100, remaining: 1 }, now);
   store.recordMonthlyRequestQuota(selection, { limit: 100, remaining: 80 }, now - 1);
@@ -182,6 +203,14 @@ test("allowance promotion respects adjacent peers, thresholds, policy, and compl
   assert.equal(order(), "two");
   recordIncludedCredits(rotation, "two", "two", 9, 100, now);
   assert.equal(order([entry("empty"), second]), "empty");
+  config.routing = { allowancePolicy: "balanced" };
+  const renews = now + 86_400_000;
+  const low = entry("low");
+  const high = entry("high");
+  recordIncludedCredits(rotation, "low", "low", 49, 100, now, renews);
+  recordIncludedCredits(rotation, "high", "high", 60, 100, now, renews);
+  // Both clear the 15-point promotion threshold relative to the same leader.
+  assert.equal(order([entry("empty"), low, high]), "high");
 });
 
 test("tool catalog rejects stale discovery from an older config or same-config refresh", (t) => {

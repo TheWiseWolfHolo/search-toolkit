@@ -558,6 +558,8 @@ export class RotationStore {
       keys.length && !keys.some(isUnresolvedSecretRef) && !done.get(`legacy:${provider}`));
     if (!pending.length) return;
     this.state.withImmediateTransaction(() => {
+      // Older releases marked the entire slot migration complete before per-provider markers existed.
+      if (this.statement("SELECT 1 FROM meta WHERE key = 'schema_version' AND value = '2'").get()) return;
       const insert = this.statement(`
         INSERT INTO key_state(provider, fp, requests, successes, failures, last_http_status, last_latency_ms, last_used_at)
         SELECT provider, ?, requests, successes, failures, last_http_status, last_latency_ms, last_used_at
@@ -892,7 +894,7 @@ export class RotationStore {
     this.state.withImmediateTransaction(() => {
       const current = this.statement(`
         SELECT status, cooldown_until, strikes, COALESCE(last_penalty_at, last_error_at) AS penalty_at,
-          MAX(COALESCE(quota_checked_at, 0), COALESCE(health_changed_at, 0)) AS latest
+          MAX(COALESCE(quota_checked_at, 0), COALESCE(health_changed_at, 0), COALESCE(last_success_at, 0)) AS latest
         FROM key_state WHERE provider = ? AND fp = ?
       `).get(provider, fp) as { status: string; cooldown_until: number | null; strikes: number; penalty_at: number | null; latest: number } | undefined;
       if (current && current.latest > readStartedAt) {

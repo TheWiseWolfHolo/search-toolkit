@@ -22,7 +22,7 @@ export interface CreateProtocolServerOptions {
   assertEffectiveArguments?: (toolName: string, effectiveArgs: Record<string, unknown>) => void;
   /** Optional concurrency permit acquirer returning an idempotent release callback. */
   acquireCallPermit?: (toolName: string) => () => void;
-  requestSignal?: () => AbortSignal | undefined;
+  requestSignal?: (requestId: string | number) => AbortSignal | undefined;
   /** Fired when an in-flight MCP request is cancelled via `notifications/cancelled`. */
   onRequestCancelled?: (requestId: string | number) => void;
   includeInstructions?: boolean;
@@ -124,12 +124,17 @@ function buildInstructions(visible: Tool[], accessible: Tool[]): string {
  * stays inside the process (CLI --json, routing) and never crosses MCP.
  * Upstream `_meta` keys outside `searchToolkit` are also stripped at the boundary.
  */
-function forModel(output: unknown): unknown {
+function forModel(output: unknown, isOwner: boolean): unknown {
   if (!output || typeof output !== "object") return output;
   const record = output as Record<string, unknown>;
   const { structuredContent: _internal, _meta, ...visible } = record;
-  if (_meta && typeof _meta === "object" && "searchToolkit" in (_meta as Record<string, unknown>)) {
-    return { ...visible, _meta: { searchToolkit: (_meta as Record<string, unknown>).searchToolkit } };
+  if (_meta && typeof _meta === "object" && "searchToolkit" in _meta) {
+    const { searchToolkit } = _meta;
+    if (!isOwner && searchToolkit && typeof searchToolkit === "object") {
+      const { usage: _private, ...shared } = searchToolkit as Record<string, unknown>;
+      return { ...visible, _meta: { searchToolkit: shared } };
+    }
+    return { ...visible, _meta: { searchToolkit } };
   }
   return visible;
 }
@@ -183,8 +188,10 @@ export function createProtocolServer(toolkit: SearchToolkit, options: CreateProt
       else extra.signal.addEventListener("abort", onExtraAbort, { once: true });
     }
     try {
-      const tool = toolkit.getTool(request.params.name, activeProfile);
-      if (!tool || (options.allowTool && !options.allowTool(tool))) {
+      const name = request.params.name;
+      const tool = toolkit.getTool(name, activeProfile);
+      const known = tool || toolkit.pendingProviderForTool(name, activeProfile);
+      if (!known || (options.allowTool && !options.allowTool(tool ?? { name, inputSchema: { type: "object" } }))) {
         if (options.allowTool) throw new Error("Tool is not available for this token");
         if (activeProfile === "full") {
           throw new Error(
@@ -203,12 +210,12 @@ export function createProtocolServer(toolkit: SearchToolkit, options: CreateProt
           options.maxToolInputDepth ?? DEFAULT_MAX_INPUT_DEPTH,
         );
       }
-      options.beforeCall?.(tool.name, arguments_);
-      releasePermit = options.acquireCallPermit?.(tool.name);
-      const requestSignal = options.requestSignal?.();
+      options.beforeCall?.(name, arguments_);
+      releasePermit = options.acquireCallPermit?.(name);
+      const requestSignal = options.requestSignal?.(extra.requestId);
       activeSignal = requestSignal && extra?.signal ? AbortSignal.any([requestSignal, extra.signal]) : requestSignal ?? extra?.signal;
       const result = forModel(
-        await toolkit.callTool(tool.name, arguments_, {
+        await toolkit.callTool(name, arguments_, {
           profile: activeProfile,
           ...(options.routingPreset ? { routingPreset: options.routingPreset } : {}),
           ...(options.allowTool ? { allowTool: options.allowTool } : {}),
@@ -218,6 +225,7 @@ export function createProtocolServer(toolkit: SearchToolkit, options: CreateProt
           ...(activeSignal ? { signal: activeSignal } : {}),
           ...(options.assertEffectiveArguments ? { assertEffectiveArguments: options.assertEffectiveArguments } : {}),
         }),
+        options.isOwner === true,
       );
       isError = Boolean(result && typeof result === "object" && (result as { isError?: unknown }).isError === true);
       return result as never;

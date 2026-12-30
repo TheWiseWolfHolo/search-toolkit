@@ -1,7 +1,7 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { prioritizeRenewable } from "./allowance.js";
 import {
-  abortError, classifyFailure, HttpError, isQuotaExhausted, isSharedRateLimit, isTerminalPageError,
+  abortError, AutoFailure, type AutoAttempt, classifyFailure, HttpError, isQuotaExhausted, isSharedRateLimit, isTerminalPageError,
   ProviderFaultError, ProviderRejectedError, retryAfterMsFromError, SecretUnavailableError, shouldFailoverProvider, statusFromError, TargetPageError, textOfContent, ToolResultError,
 } from "./errors.js";
 import { bodyText, extractBatchPages, isUsableFetchText, wrapBatchPageResult } from "./fetching.js";
@@ -22,13 +22,7 @@ import { FLAKY_SCORE, penaltyFor, type RotationStore } from "./rotation.js";
 import type { AutoCandidate, AutoMode } from "./routes.js";
 import type { AutoCapability, CallOptions, NormalizedFetchPageError, SearchItem, ToolBinding, ToolkitConfig } from "./types.js";
 
-export interface AutoAttempt {
-  provider: string;
-  tool: string;
-  candidateRank: number;
-  outcome: "success" | "error" | "empty" | "thin_fallback" | "skipped" | "cancelled";
-  status?: number;
-}
+export type { AutoAttempt } from "./errors.js";
 
 export interface ChainSpec {
   tool: string;
@@ -711,9 +705,13 @@ export async function crossCheck(
         }
         if (missingEndpoint(outcome.error)) endpointError = outcome.error;
         else if (stop) {
+          const hasValid = [...finished.values()].some(valid);
+          if (failure.kind === "adapter_contract" && hasValid) break;
           const attempts = [...finished, ...running].map(([leg]): AutoAttempt => {
             const result = finished.get(leg);
+            const status = result?.kind === "error" ? statusFromError(result.error) : undefined;
             return { provider: leg.binding.provider, tool: leg.binding.exposed.name, candidateRank: leg.candidateRank,
+              ...(status !== undefined ? { status } : {}),
               outcome: !result || result.kind === "aborted_hedge" ? "cancelled" : result.kind };
           });
           throw autoFailure(outcome.error, attempts, spec.tool);
@@ -1078,17 +1076,11 @@ export function betterFetchFallback(candidate: unknown, current: unknown): boole
   return candText.length > currText.length;
 }
 
-class AutoFailure extends Error {
-  constructor(message: string, readonly attempts: AutoAttempt[], readonly transient: boolean) {
-    super(message);
-  }
-}
-
-export function autoFailure(error: unknown, attempts: AutoAttempt[], toolName = "search_auto", transientOnly = false): Error {
+export function autoFailure(error: unknown, attempts: AutoAttempt[], toolName = "search_auto", transientOnly = false): AutoFailure {
   const summary = attempts
     .map((attempt) => `${attempt.provider}/${attempt.tool}[${attempt.status ?? attempt.outcome}]`)
     .join(" -> ");
   const transient = transientOnly && canUseStale(error);
   return new AutoFailure(`${toolName} failed after ${summary || "no provider attempts"}: ${cleanError(error)}`,
-    attempts.map((attempt) => ({ ...attempt })), transient);
+    attempts.map((attempt) => ({ ...attempt })), transient, error);
 }

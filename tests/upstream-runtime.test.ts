@@ -729,7 +729,7 @@ test("bounded discovery rejects repeating cursors and oversized tool lists", asy
   }
 });
 
-test("uncached MCP catalog waits for the first explicit unlock and emits one change notification", async () => {
+test("uncached MCP catalog waits for an authorized request and emits one change notification", async () => {
   const dir = mkdtempSync(join(tmpdir(), "st-lazy-discovery-"));
   const path = join(dir, "config.json");
   const marker = join(dir, "log");
@@ -747,8 +747,21 @@ test("uncached MCP catalog waits for the first explicit unlock and emits one cha
     assert.deepEqual((toolkit.status() as { pendingDiscovery: string[] }).pendingDiscovery, ["fake"]);
     let changes = 0;
     toolkit.onToolsChanged(() => changes++);
-    await Promise.all([toolkit.ensureProviderSecrets("fake"), toolkit.ensureProviderSecrets("fake")]);
+    await toolkit.callTool("provider_tools", {});
+    await assert.rejects(toolkit.callTool("fake_echo", {}, { allowTool: () => false }), /not available/);
+    await assert.rejects(toolkit.callTool("provider_call", { name: "fake_echo" }, { allowTool: (tool) => tool.name === "provider_call" }), /not available/);
+    await assert.rejects(toolkit.callTool("provider_tools", { provider: "fake" }, { allowTool: () => false }), /not available/);
+    assert.deepEqual(lines(marker), []);
+    const [listing, direct, gateway] = await Promise.all([
+      toolkit.callTool("provider_tools", { provider: "fake" }),
+      toolkit.callTool("fake_echo", {}),
+      toolkit.callTool("provider_call", { name: "fake_echo" }),
+    ]);
+    assert.match(bodyText(listing), /fake_echo/);
+    assert.match(bodyText(direct), /echo:/);
+    assert.match(bodyText(gateway), /echo:/);
     assert.ok(toolkit.getTool("fake_echo"));
+    assert.equal(lines(marker).filter((line) => line.startsWith("start ")).length, 1);
     assert.equal(changes, 1);
   } finally {
     if (previous === undefined) delete process.env[name];
@@ -756,4 +769,52 @@ test("uncached MCP catalog waits for the first explicit unlock and emits one cha
     await toolkit.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("first automatic search and fetch discover only eligible MCP catalogs after policy checks", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "st-lazy-routes-"));
+  const path = join(dir, "config.json");
+  const marker = join(dir, "log");
+  const name = "ST_FIXTURE_LAZY_ROUTES";
+  const previous = process.env[name];
+  process.env[name] = "fixture-only";
+  const provider = (capability: string, tool: string, reply: string) => ({
+    ...fakeProvider(["hushkey:" + name], marker, { FAKE_TOOLS: JSON.stringify([tool]), FAKE_REPLY: reply }),
+    auto: [capability],
+  });
+  writeFileSync(path, JSON.stringify({
+    version: 2, statePath: join(dir, "state.db"), secrets: { hushkeyMode: "env" },
+    providers: {
+      exa: provider("search", "web_search_advanced_exa", JSON.stringify({ results: [
+        { title: "Guide", url: "https://example.org/doc", text: "Official documentation" },
+      ] })),
+      tavily: provider("fetch", "tavily_extract", "readable article text ".repeat(30)),
+      other: provider("search", "other_search", "unreachable"),
+    },
+  }));
+  const toolkit = new SearchToolkit(path, { lifecycle: "oneshot" });
+  t.after(async () => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+    await toolkit.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await toolkit.initialize();
+  const query = "「Node.js」官方文件";
+  const pending = () => (toolkit.status() as { pendingDiscovery: string[] }).pendingDiscovery;
+  assert.deepEqual(lines(marker), []);
+  await assert.rejects(toolkit.callTool("search_auto", { query }, {
+    assertEffectiveArguments: (tool) => { if (tool.startsWith("exa_")) throw new Error("not allowed for this token"); },
+  }), /No automatic provider/);
+  assert.deepEqual(lines(marker), []);
+  const inferred = await toolkit.callTool("search_auto", { query });
+  assert.match(bodyText(inferred), /exa_web_search_advanced_exa \| official\(inferred\)/);
+  assert.deepEqual(pending(), ["tavily", "other"]);
+  const explicit = await toolkit.callTool("search_auto", { query, mode: "official" });
+  assert.doesNotMatch(bodyText(explicit), /\(inferred\)/);
+  assert.match(bodyText(explicit), /cached/);
+  assert.equal(lines(marker).filter((line) => line.startsWith("call web_search_advanced_exa ")).length, 1);
+  const page = await toolkit.callTool("fetch_auto", { url: "https://example.org/doc" });
+  assert.match(bodyText(page), /readable article text/);
+  assert.deepEqual(pending(), ["other"]);
 });

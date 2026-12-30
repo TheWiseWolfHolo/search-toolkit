@@ -44,9 +44,6 @@ export class TwoWindowRateLimiter<K> {
     const nextWindowStart = entry.windowStart + this.windowMs;
     if (entry.currCount >= limit) {
       const remainingInCurrent = nextWindowStart - now;
-      if (entry.currCount === limit) {
-        return Math.max(1, Math.ceil(remainingInCurrent / 1_000));
-      }
       // Next window starts with prevCount = currCount and currCount = 0; wait until prevCount * (1 - f) <= limit - 1.
       const neededFraction = Math.max(0, 1 - (limit - 1) / entry.currCount);
       return Math.max(1, Math.ceil((remainingInCurrent + neededFraction * this.windowMs) / 1_000));

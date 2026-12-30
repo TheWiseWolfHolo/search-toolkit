@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { InvalidRequestError, isAbortError } from "../src/errors.js";
+import { AutoFailure, InvalidRequestError, isAbortError, toActionableError } from "../src/errors.js";
 import { probeArguments } from "../src/probe.js";
 import { AUTO_TOOL, FETCH_TOOL, IMAGES_TOOL, STATUS_TOOL } from "../src/tools.js";
 import { isChineseQuery } from "../src/routes.js";
@@ -902,7 +902,14 @@ test("keyless cooldown_until benches rate-limited keyless search providers and f
     assert.equal(tavilySearchHits, 1, "cooling keyless provider must be skipped while cooldown_until > now");
 
     // 2. A target refusal terminates fetch even when a free probe has not spent a paid attempt.
-    await assert.rejects(toolkit.callTool("fetch_auto", { url: "https://target.example/a" }), /403 Forbidden/);
+    await assert.rejects(toolkit.callTool("fetch_auto", { url: "https://target.example/a" }), (error: unknown) => {
+      assert.ok(error instanceof AutoFailure);
+      assert.match(error.message, /403 Forbidden/);
+      const fault = toActionableError(error, error.message);
+      assert.equal(fault.code, "TARGET_BLOCKED");
+      assert.equal(fault.retryable, false);
+      return true;
+    });
     assert.equal(parallelFetchHits, 0);
     assert.equal(octenFetchHits, 0);
     targetDenied = false;

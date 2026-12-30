@@ -74,8 +74,7 @@ export interface HttpOptions {
 interface ActiveRequest {
   response: Response;
   controller: AbortController;
-  ids: Array<string | number>;
-  cancelledIds: Set<string | number>;
+  pending: Map<string | number, AbortController>;
   transport?: StreamableHTTPServerTransport;
   closeProtocol?: () => Promise<void>;
 }
@@ -178,7 +177,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
   const retiredSessions = new Set<Session>();
   const activeRequests = new Set<ActiveRequest>();
   const drainWaiters = new Set<() => void>();
-  const requestSignal = new AsyncLocalStorage<AbortSignal>();
+  const requestContext = new AsyncLocalStorage<ActiveRequest>();
   const pendingInits = new Map<string, number>();
   const pendingClientInits = { count: 0 };
 
@@ -222,6 +221,29 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
     notifyDrainIfEmpty();
   };
 
+  // The SDK closes a batch SSE stream only after it receives a response for every ID.
+  // Claim each response synchronously, including errors sent by cancellation or shutdown.
+  class TrackedTransport extends StreamableHTTPServerTransport {
+    override send(...args: Parameters<StreamableHTTPServerTransport["send"]>): Promise<void> {
+      const [message] = args;
+      const tracked = requestContext.getStore();
+      if (tracked?.transport === this && !("method" in message) && message.id != null
+        && !tracked.pending.delete(message.id)) return Promise.resolve();
+      return super.send(...args);
+    }
+  }
+
+  const finishWithError = async (tracked: ActiveRequest, id: string | number, message: string): Promise<void> => {
+    const transport = tracked.transport;
+    if (!transport || !tracked.pending.has(id)) return;
+    try {
+      await requestContext.run(tracked, () => transport.send({ jsonrpc: "2.0", id, error: { code: -32_001, message } }));
+    } catch (error) {
+      if (!tracked.response.destroyed) logger.warn("http.response_failed", { error: cleanError(error) });
+      if (!tracked.pending.size) transport.closeSSEStream(id);
+    }
+  };
+
   const handleTransport = (
     transport: StreamableHTTPServerTransport,
     request: Request,
@@ -237,30 +259,18 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         tracked.controller.abort("HTTP request timed out");
         logger.warn("http.request_timeout", {
           requestId: response.locals.requestId,
-          ids: tracked.ids,
+          ids: [...tracked.pending.keys()],
           timeoutMs: requestTimeoutMs,
         });
-        for (const id of tracked.ids) {
-          void transport.send({
-            jsonrpc: "2.0",
-            id,
-            error: { code: -32_001, message: "Request timed out" },
-          }).catch(() => undefined).finally(() => {
-            try {
-              transport.closeSSEStream(id);
-            } catch {
-              // ignore if already closed
-            }
-          });
-        }
+        for (const id of tracked.pending.keys()) void finishWithError(tracked, id, "Request timed out");
         if (stateless) {
           void tracked.closeProtocol?.();
         }
       }, requestTimeoutMs);
       deadlineTimer.unref();
     }
-    return requestSignal
-      .run(tracked.controller.signal, () => transport.handleRequest(request, response, request.body))
+    return requestContext
+      .run(tracked, () => transport.handleRequest(request, response, request.body))
       .finally(() => {
         if (deadlineTimer) clearTimeout(deadlineTimer);
       });
@@ -272,7 +282,8 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       if (!message || typeof message !== "object" || !("id" in message) || !("method" in message)) return [];
       return typeof message.id === "string" || typeof message.id === "number" ? [message.id] : [];
     });
-    const tracked: ActiveRequest = { response, ids, cancelledIds: new Set(), controller: new AbortController() };
+    const pending = new Map(ids.map((id) => [id, new AbortController()]));
+    const tracked: ActiveRequest = { response, pending, controller: new AbortController() };
     if (response.closed || response.destroyed) {
       if (!response.writableEnded) tracked.controller.abort("HTTP client disconnected");
       return tracked;
@@ -288,32 +299,12 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
 
   const cancelSessionRequest = (session: Session | undefined, requestId: string | number): void => {
     if (!session) return;
-    let matchedTracked: ActiveRequest | undefined;
-    for (const candidate of session.activeRequests) {
-      if (candidate.ids.includes(requestId)) {
-        matchedTracked = candidate;
-        break;
-      }
-    }
-    if (matchedTracked) {
-      matchedTracked.cancelledIds.add(requestId);
-      const allCancelled = matchedTracked.ids.every((id) => matchedTracked.cancelledIds.has(id));
-      if (allCancelled) {
-        if (!matchedTracked.controller.signal.aborted) {
-          matchedTracked.controller.abort("MCP request cancelled");
-        }
-        try {
-          session.transport.closeSSEStream(requestId);
-        } catch {
-          // ignore if stream already closed
-        }
-      }
+    for (const tracked of session.activeRequests) {
+      const controller = tracked.pending.get(requestId);
+      if (!controller) continue;
+      controller.abort("MCP request cancelled");
+      void finishWithError(tracked, requestId, "MCP request cancelled");
       return;
-    }
-    try {
-      session.transport.closeSSEStream(requestId);
-    } catch {
-      // ignore if stream already closed
     }
   };
 
@@ -421,7 +412,11 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
     const owner = isOwnerPolicy(policy);
     return {
       ...extra,
-      requestSignal: () => requestSignal.getStore(),
+      requestSignal: (id: string | number) => {
+        const tracked = requestContext.getStore();
+        const signal = tracked?.pending.get(id)?.signal;
+        return tracked && signal ? AbortSignal.any([tracked.controller.signal, signal]) : tracked?.controller.signal;
+      },
       maxToolInputElements: MAX_HTTP_TOOL_INPUT_ELEMENTS,
       isOwner: owner,
       principalScope: policy.principalScope,
@@ -493,6 +488,11 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
               if (policy.tools && !policy.tools.has(target)) {
                 throw new Error(`Tool ${target || "(missing)"} is not available for this token`);
               }
+            }
+            if (toolName === "provider_tools" && policy.tools && typeof arguments_.provider === "string"
+              && activeTk.isDiscoveryPending(arguments_.provider)
+              && ![...policy.tools].some((name) => name.startsWith(`${arguments_.provider}_`))) {
+              throw new Error("Provider is not available for this token");
             }
             if (toolName === "search_rotation_probe" && policy.tools && typeof arguments_.tool === "string" && !policy.tools.has(arguments_.tool)) {
               throw new Error(`Tool ${arguments_.tool} is not available for this token`);
@@ -568,8 +568,8 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
   app.get("/readyz", (_request: Request, response: Response) => {
     response.set("Cache-Control", "no-store");
     const toolsCount = currentToolkit.listTools().length;
-    if (appClosed || draining || toolsCount <= 0) {
-      const reason = appClosed ? "closed" : draining ? "draining" : "no_tools";
+    if (appClosed || draining || toolsCount <= 0 || currentToolkit.providerAvailability === "unavailable") {
+      const reason = appClosed ? "closed" : draining ? "draining" : toolsCount <= 0 ? "no_tools" : "no_provider_tools";
       response.status(503).json({ ok: false, ready: false, reason });
       return;
     }
@@ -620,6 +620,11 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         throw new Error("Server is shutting down");
       }
       const previous = currentToolkit;
+      const availability = nextToolkit.providerAvailability;
+      if (previous.providerAvailability === "ready" && availability !== "ready" && availability !== "pending") {
+        await nextToolkit.close();
+        throw new Error("Reload refused because no provider tools are available");
+      }
       if (nextTokens) activeTokens = nextTokens;
       currentToolkit = nextToolkit;
       reloadEpoch += 1;
@@ -754,7 +759,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         onCallStart: () => { acquireToolkitInstance(active); },
         onCallEnd: () => { releaseToolkit(active); },
       }));
-      const transport = new StreamableHTTPServerTransport({
+      const transport = new TrackedTransport({
         maxRequestBodySize: MAX_HTTP_REQUEST_BYTES,
       });
       let statelessClosePromise: Promise<void> | undefined;
@@ -909,7 +914,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         cancelSessionRequest(registeredSession, requestId);
       },
     }));
-    const transport = new StreamableHTTPServerTransport({
+    const transport = new TrackedTransport({
       maxRequestBodySize: MAX_HTTP_REQUEST_BYTES,
       sessionIdGenerator: randomUUID,
       onsessioninitialized: (id) => {
@@ -1072,27 +1077,19 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
       appClosed = true;
       const requests = Array.from(activeRequests);
       await Promise.allSettled(requests.map(async (tracked) => {
-        const { controller, ids, response, transport } = tracked;
+        const { controller, pending, response, transport } = tracked;
         controller.abort("Server is shutting down");
         if (response.writableEnded || response.destroyed) return;
         const error = protocolError(-32_001, "Server is shutting down");
         if (!response.headersSent) {
-          response.status(503).json({ ...error, id: ids[0] ?? null });
+          response.status(503).json({ ...error, id: pending.keys().next().value ?? null });
           return;
         }
         // Always terminate streaming responses via the MCP transport (never raw response.end()
         // bypassing Hono's stream adapter, which can trigger ERR_STREAM_WRITE_AFTER_END).
         if (transport) {
           transport.onerror = () => undefined;
-          if (ids.length > 0) {
-            for (const id of ids) {
-              await transport.send({
-                jsonrpc: "2.0",
-                id,
-                error: { code: -32_001, message: "Server is shutting down" },
-              }).catch(() => undefined);
-            }
-          }
+          for (const id of pending.keys()) await finishWithError(tracked, id, "Server is shutting down");
           await transport.close().catch(() => undefined);
         }
       }));

@@ -86,7 +86,7 @@ function pressure(entry: RoutedCandidate, ctx: RoutingContext, now: number, poli
   }
   const days = snapshot.renews === null ? Infinity : (snapshot.renews - now) / DAY;
   const urgent = days <= 5 && portion > days / 30 && snapshot.remaining >= minRemainingForUnit(snapshot.unit);
-  return { portion, weight: portion >= 0.5 ? portion : urgent ? portion + 1 - days / 5 : 0 };
+  return { portion, weight: urgent ? portion + 1 - days / 5 : portion >= 0.5 ? portion : 0 };
 }
 
 type PeerEntry = RoutedCandidate & { candidate: { tierGroup?: string } };

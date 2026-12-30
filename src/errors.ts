@@ -1,5 +1,26 @@
 import type { ActionableErrorCode, ActionableErrorPayload, NormalizedFetchPageError } from "./types.js";
 
+export interface AutoAttempt {
+  provider: string;
+  tool: string;
+  candidateRank: number;
+  outcome: "success" | "error" | "empty" | "thin_fallback" | "skipped" | "cancelled";
+  status?: number;
+}
+
+export class AutoFailure extends Error {
+  declare readonly cause: unknown;
+
+  constructor(message: string, readonly attempts: AutoAttempt[], readonly transient: boolean, error: unknown) {
+    super(message, { cause: error });
+  }
+}
+
+function originalFailure(error: unknown): unknown {
+  while (error instanceof AutoFailure) error = error.cause;
+  return error;
+}
+
 /** An HTTP-level failure from a provider API. */
 export class HttpError extends Error {
   public readonly noKeyRetry: boolean;
@@ -105,6 +126,7 @@ export class MonidError extends ProviderFaultError {
 }
 
 export function retryAfterMsFromError(error: unknown): number | undefined {
+  error = originalFailure(error);
   if (error instanceof HttpError || error instanceof ProviderFaultError) return error.retryAfterMs;
   return undefined;
 }
@@ -260,6 +282,7 @@ const REQUEST_SHAPE_PATTERN = /validation error|unexpected keyword argument|inva
 const REQUEST_SHAPE_RPC_CODES = new Set([-32_601, -32_602]);
 
 export function statusFromError(error: unknown): number | undefined {
+  error = originalFailure(error);
   if (error instanceof ProviderFaultError) {
     // Use a key-specific status for the rotation store, never a downstream status.
     switch (error.rejectedKeyFault) {
@@ -461,6 +484,7 @@ export function classifyFailure(error: unknown, ctx?: { intent?: ToolIntent; sig
   penalizeProvider: boolean;
   providerWide: boolean;
 } {
+  error = originalFailure(error);
   const status = statusFromError(error)
     ?? (ctx?.intent && error instanceof ToolResultError ? keyFaultStatusFromToolText(error.message, ctx.intent) : undefined);
   let kind: FailureKind;
@@ -606,11 +630,22 @@ export function toActionableError(
   cleanMessage: string,
   ctx?: { toolName?: string; signal?: AbortSignal },
 ): ActionableErrorPayload {
+  error = originalFailure(error);
   const retryAfterMs = retryAfterMsFromError(error);
   const retryAfterSec = retryAfterMs !== undefined && retryAfterMs > 0 ? Math.max(1, Math.ceil(retryAfterMs / 1_000)) : undefined;
   const classified = classifyFailure(error, ctx?.signal ? { signal: ctx.signal } : undefined);
   const msg = cleanMessage.trim() || "Unknown error";
 
+  if (error instanceof ProviderFaultError && error.acceptance !== "not_accepted") {
+    return {
+      code: error instanceof MonidError || classified.kind === "policy_block" ? "POLICY_BLOCKED" : "UPSTREAM_ERROR",
+      retryable: false,
+      ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+      ...(classified.status !== undefined ? { httpStatus: classified.status } : {}),
+      message: msg,
+      next: "Do NOT resubmit automatically under any key or provider. Reconcile the original task receipt first.",
+    };
+  }
   if (error instanceof SecretUnavailableError) {
     return {
       code: "AUTH_OR_SECRET_ERROR",
@@ -629,12 +664,10 @@ export function toActionableError(
       ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
       ...(classified.status !== undefined ? { httpStatus: classified.status } : {}),
       message: msg,
-      next: error.acceptance !== "not_accepted"
-        ? "Do NOT resubmit under another key or provider; reconcile the existing Monid run first."
-        : "Respect Monid workspace/pricing limits and stop retrying this operation.",
+      next: "Respect Monid workspace/pricing limits and stop retrying this operation.",
     };
   }
-  if (/not allowed for this token|not available for this token|requires owner access/i.test(msg)) {
+  if (/not allowed for this token|not available for this token|requires owner access/i.test(errorText(error))) {
     return {
       code: "POLICY_BLOCKED",
       retryable: false,
@@ -643,7 +676,7 @@ export function toActionableError(
     };
   }
   if (isLocalNoHealthySlotsError(error)) {
-    const recoveryMatch = msg.match(/next recovery at ([^)\s]+)/i);
+    const recoveryMatch = errorText(error).match(/next recovery at ([^)\s]+)/i);
     let waitSec = retryAfterSec;
     if (waitSec === undefined && recoveryMatch?.[1]) {
       const ts = Date.parse(recoveryMatch[1]);

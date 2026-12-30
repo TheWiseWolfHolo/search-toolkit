@@ -130,7 +130,8 @@ function tavilyLangFor(intent: NormalizedSearchIntent): Record<string, unknown> 
 
 function isoLanguageFor(intent: NormalizedSearchIntent): string | undefined {
   if (intent.zh) return "zh";
-  return intent.explicitLanguage?.base;
+  const base = intent.explicitLanguage?.base;
+  return base && /^[a-z]{2}$/.test(base) ? base : undefined;
 }
 
 function braveFreshnessFor(f: AutoFreshness | undefined): string | undefined {

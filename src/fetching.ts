@@ -39,6 +39,13 @@ interface FetchPage {
 }
 
 const MIN_FETCH_CHARS = 80;
+const MAX_FETCH_CHARS = 200_000;
+
+export function fetchBudget(maxChars: number, options: TruncateOptions, prefetch = 32_000): number {
+  const minimum = Math.max(500, (options.offset ?? 0) + maxChars + 1);
+  return Math.min(MAX_FETCH_CHARS, Math.max(minimum, options.section || options.find || options.view === "outline" ? 100_000 : prefetch));
+}
+
 const INTERSTITIAL_SHORT_MAX_CHARS = 1_500;
 const SCRIPT_SHELL = /(?:enable|activate|turn on|requires?|needs?)\s+(?:your\s+)?(?:java\s*script|js\b)|java\s*script\s+(?:(?:is|must be|has been)\s+)?(?:disabled|required|enabled)|(?:javascript|js\b)\s+(?:is\s+)?(?:turned off|not enabled)|(?:启用|开启|打开|需要)\s*(?:javascript|js\b)/i;
 
@@ -608,6 +615,7 @@ function rankedHeadings(headings: DocumentHeading[], needle: string) {
 
 export interface SectionSelection {
   text: string;
+  reachesDocumentEnd: boolean;
   matchKind: "heading" | "keyword";
   matchedHeading?: string;
   otherMatches?: string[];
@@ -629,7 +637,8 @@ export function filterTextBySection(text: string, sectionQuery: string): Section
       end = tab.offset + tab.chars;
     }
     const otherMatches = matches.filter((m) => m.index !== index).slice(0, 5).map((m) => m.heading.title);
-    return { text: text.slice(heading.offset, end).trim(), matchKind: "heading", matchedHeading: heading.title,
+    return { text: text.slice(heading.offset, end).trim(), reachesDocumentEnd: end === text.length,
+      matchKind: "heading", matchedHeading: heading.title,
       ...(otherMatches.length ? { otherMatches } : {}), headings };
   }
   const blocks = text.split(/(?:\r?\n){2,}/);
@@ -638,7 +647,8 @@ export function filterTextBySection(text: string, sectionQuery: string): Section
     if (!block.toLowerCase().includes(needle)) return;
     for (let j = Math.max(0, i - 1); j <= Math.min(blocks.length - 1, i + 3); j++) picked.add(j);
   });
-  return picked.size ? { text: [...picked].map((i) => blocks[i]).join("\n\n"), matchKind: "keyword", headings } : undefined;
+  return picked.size ? { text: [...picked].map((i) => blocks[i]).join("\n\n"), reachesDocumentEnd: picked.has(blocks.length - 1),
+    matchKind: "keyword", headings } : undefined;
 }
 
 function sectionMiss(text: string, section: string): string {
@@ -757,11 +767,12 @@ function buildTruncationHint(
   page: FetchPage,
   isBatch: boolean,
   section: string | undefined,
-  readerCapped: boolean,
+  readerLimit: number | undefined,
 ): string {
   if (page.status === "partial" && !page.nextOffset) return `…[partial response trimmed by ${dropped} characters]`;
   const label = section ? ` in section "${section}"` : "";
-  const count = readerCapped ? `at least ${dropped}+ more chars (reader capped)` : `${dropped} more characters`;
+  const count = readerLimit === undefined ? `${dropped} more characters`
+    : dropped ? `at least ${dropped}+ more chars (reader capped)` : `reader capped at ${readerLimit} chars`;
   const prefix = `…[truncated: ${count}${label}; `;
   if (page.nextOffset === undefined) return `${prefix}raise maxChars to read further]`;
   const action = isBatch ? "re-fetch this single URL with" : "pass";
@@ -822,8 +833,11 @@ export function truncateBody(
     return pageNotice(output, partial ? "partial" : "section-not-found",
       sectionMiss(document, section ?? "") + (partial ? "\nThe reader returned only part of the document." : ""));
   }
+  const cappedSelection = hintContext.readerCapped && (!section || selected?.reachesDocumentEnd);
+  // Offsets are relative to the selection, but the next reader request starts at the document's beginning.
+  const readerCapped = cappedSelection && fetchBudget(maxChars, { ...options, offset: text.length }) > document.length;
   if (baseOffset >= text.length && baseOffset > 0 && status === "readable") {
-    if (hintContext.prefixOnly || hintContext.readerCapped) return pageNotice(output, "partial", "The requested offset is beyond the available prefix. The reader truncated this document.");
+    if (hintContext.prefixOnly || cappedSelection) return pageNotice(output, "partial", "The requested offset is beyond the available prefix. The reader truncated this document.");
     return pageNotice(output, "end", "Offset reached the end of the returned text.");
   }
 
@@ -832,8 +846,9 @@ export function truncateBody(
   const end = parsed ? pageEnd(text, start, Math.max(0, Math.floor(maxChars)), parsed.protectedSpans) : text.length;
   const slice = text.slice(start, end);
   const dropped = text.length - end;
-  const page: FetchPage = hintContext.prefixOnly ? { status: "partial", truncated: true } : { status: status ?? "readable" };
-  if ((dropped > 0 || hintContext.readerCapped) && (status ?? "readable") === "readable" && slice.length > 0) {
+  const exhausted = cappedSelection && !readerCapped && !dropped;
+  const page: FetchPage = hintContext.prefixOnly || exhausted ? { status: "partial", truncated: true } : { status: status ?? "readable" };
+  if ((dropped > 0 || readerCapped) && (status ?? "readable") === "readable" && slice.length > 0) {
     page.nextOffset = end;
     if (hintContext.url) page.continuation = pageDigest(output, hintContext, section, text, end);
     if (page.continuation && hintContext.issueCursor) page.cursor = hintContext.issueCursor(end, page.continuation);
@@ -856,12 +871,14 @@ export function truncateBody(
       position += block.text.length;
     }
   }
-  if (dropped > 0 || hintContext.readerCapped) {
+  if (exhausted) {
+    content.push({ type: "text", text: `…[reader capped at ${document.length} chars. No further text available in this window.]` });
+  } else if (dropped > 0 || readerCapped) {
     const unread = parsed?.headings.filter((h) => h.offset >= end).slice(0, 12);
     if (unread?.length) content.push({ type: "text", text: `Remaining outline\n${outlineRows(unread)}` });
     content.push({
       type: "text",
-      text: buildTruncationHint(dropped, page, hintContext.isBatch === true, hintContext.section?.trim() || section, hintContext.readerCapped === true),
+      text: buildTruncationHint(dropped, page, hintContext.isBatch === true, hintContext.section?.trim() || section, readerCapped ? document.length : undefined),
     });
   }
   const clipped = { ...record, content };

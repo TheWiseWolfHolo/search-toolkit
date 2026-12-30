@@ -523,7 +523,10 @@ test("Stateless Streamable HTTP supports per-token profiles, fast 405 on GET/PUT
     // The first generation has already read the old config when the update is written.
     const reloadA = fetch(`${baseUrl}/admin/reload`, { method: "POST", headers: { Authorization: `Bearer ${fullToken}` } });
     await reloadEntered.promise;
-    writeFileSync(configPath, JSON.stringify({ version: 2, statePath: join(directory, "state.db"), providers: {} }));
+    writeFileSync(configPath, JSON.stringify({
+      version: 2, statePath: join(directory, "state.db"),
+      providers: { brave: { enabled: true, auto: ["search"], keys: ["test-key"], integration: { kind: "rest", adapter: "brave" } } },
+    }));
     const trailingArrived = deferred();
     let trailingRequests = 0;
     listener.on("request", (request) => {
@@ -551,6 +554,88 @@ test("Stateless Streamable HTTP supports per-token profiles, fast 405 on GET/PUT
     await runtime.currentToolkit().close();
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("readiness distinguishes failed discovery from pending unlock and reload protects the active catalog and token", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "st-http-readiness-"));
+  const instances: SearchToolkit[] = [];
+  const create = async (providers: Record<string, unknown>) => {
+    const path = join(dir, `config-${instances.length}.json`);
+    writeFileSync(path, JSON.stringify({
+      version: 2, statePath: join(dir, `state-${instances.length}.db`), providers, secrets: { hushkeyMode: "env" },
+    }));
+    const toolkit = new SearchToolkit(path, { profile: "lean" });
+    instances.push(toolkit);
+    await toolkit.initialize();
+    return toolkit;
+  };
+  const mcp = (key: string) => ({ fake: {
+    enabled: true, auto: [], keys: [key],
+    integration: { kind: "stdio_mcp", command: process.execPath, args: ["-e", "process.exit(1)"], envKey: "FAKE_KEY" },
+  } });
+  const failed = await create(mcp("test-key"));
+  const owner = "readiness-owner";
+  const restricted = "readiness-client";
+  let next = failed;
+  let token = owner;
+  const runtime = createSearchToolkitHttpApp(failed, {
+    stateless: true,
+    tokens: [{ hash: sha256(owner), role: "owner" }],
+    onReload: async () => next,
+    onReloadTokens: () => [
+      { hash: sha256(token), role: "owner" },
+      { hash: sha256(restricted), role: "client", tools: ["provider_tools"] },
+    ],
+  });
+  const listener = runtime.app.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await runtime.close();
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    for (const toolkit of instances) await toolkit.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve) => listener.once("listening", resolve));
+  const base = `http://127.0.0.1:${(listener.address() as AddressInfo).port}`;
+  const ready = async () => (await fetch(base + "/readyz")).status;
+  assert.ok(failed.listTools().length > 0);
+  assert.ok(failed.warnings.some((message) => message.includes("fake")));
+  assert.equal(await ready(), 503);
+  next = await create({});
+  await runtime.reload!();
+  assert.equal(await ready(), 200);
+  next = await create({ brave: { enabled: true, auto: ["search"], keys: ["demo"], integration: { kind: "rest", adapter: "brave" } } });
+  await runtime.reload!();
+  const healthy = next;
+  token = "new-readiness-owner";
+  for (const replacement of [await create(mcp("test-key")), await create({})]) {
+    next = replacement;
+    await assert.rejects(runtime.reload!(), /no provider tools/i);
+    assert.equal(runtime.currentToolkit(), healthy);
+    assert.equal(await ready(), 200);
+    assert.throws(() => replacement.rotation.database(), /closed/);
+  }
+  const metrics = await fetch(base + "/metrics", { headers: { Authorization: `Bearer ${owner}` } });
+  assert.equal(metrics.status, 200);
+  assert.equal((await metrics.json() as { reloadEpoch: number }).reloadEpoch, 2);
+  const original = process.env.ST_READINESS_PENDING;
+  process.env.ST_READINESS_PENDING = "fixture-only";
+  t.after(() => {
+    if (original === undefined) delete process.env.ST_READINESS_PENDING;
+    else process.env.ST_READINESS_PENDING = original;
+  });
+  next = await create(mcp("hushkey:ST_READINESS_PENDING"));
+  await runtime.reload!();
+  assert.equal(runtime.currentToolkit(), next);
+  assert.equal(await ready(), 200);
+  const discover = async (bearer: string) => (await fetch(base + "/mcp", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "provider_tools", arguments: { provider: "fake" } } }),
+  })).text();
+  assert.match(await discover(restricted), /not available for this token/);
+  assert.equal(await ready(), 200);
+  assert.match(await discover(token), /"isError":true/);
+  assert.equal(await ready(), 503, "a failed catalog after unlock is no longer waiting for credentials");
 });
 
 test("Stateful /admin/reload keeps retired toolkit alive until in-flight calls finish and evicts old sessions", async () => {
@@ -1703,6 +1788,19 @@ test("arg-guard enforces Object.hasOwn, rejects scalar array/object coercion, va
   );
 });
 
+test("Retry-After includes next-window decay when the current window reaches its limit", () => {
+  const limiter = new TwoWindowRateLimiter<string>(60_000);
+  const start = 120_000;
+  assert.equal(limiter.check("one", 1, true, start), undefined);
+  assert.equal(limiter.check("one", 1, false, start), 120);
+  assert.equal(limiter.check("one", 1, false, start + 60_000), 60);
+  assert.equal(limiter.check("one", 1, false, start + 119_999), 1);
+  assert.equal(limiter.check("one", 1, false, start + 120_000), undefined);
+  for (let i = 0; i < 4; i++) limiter.record("four", start);
+  assert.equal(limiter.check("four", 4, false, start + 30_000), 45);
+  assert.equal(limiter.check("four", 4, false, start + 75_000), undefined);
+});
+
 test("TwoWindowRateLimiter protects high-score ban buckets under spray eviction and ConcurrencyBulkhead releases once", () => {
   const limiter = new TwoWindowRateLimiter<string>(60_000, 4);
   const t0 = 120_000;
@@ -1845,6 +1943,78 @@ test("HTTP enforces stateless httpRequestsPerMinute and per-token/global maxConc
       rmSync(directory, { recursive: true, force: true });
     }
   }
+});
+
+test("stateful batches complete each ID once when another ID is cancelled or times out", { timeout: 10_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "st-http-batch-cancel-"));
+  const path = join(dir, "config.json");
+  writeFileSync(path, JSON.stringify({
+    version: 2, statePath: join(dir, "state.db"),
+    providers: { brave: { enabled: true, auto: ["search"], keys: ["demo"], integration: { kind: "rest", adapter: "brave" } } },
+  }));
+  const toolkit = new SearchToolkit(path, { cache: false });
+  await toolkit.initialize();
+  const token = "batch-cancel-test";
+  const runtime = createSearchToolkitHttpApp(toolkit, { requestTimeoutMs: 1_500, tokens: [{ hash: sha256(token), role: "owner" }] });
+  const listener = runtime.app.listen(0, "127.0.0.1");
+  const original = globalThis.fetch;
+  const release = deferred();
+  const started = deferred();
+  const aborted = deferred();
+  t.after(async () => {
+    release.resolve();
+    globalThis.fetch = original;
+    await runtime.close();
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await toolkit.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve) => listener.once("listening", resolve));
+  const base = `http://127.0.0.1:${(listener.address() as AddressInfo).port}/mcp`;
+  const headers = new Headers({ Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" });
+  const post = (body: string) => original(base, { method: "POST", headers, body });
+  const init = await post(initPayload());
+  headers.set("MCP-Session-Id", init.headers.get("mcp-session-id")!);
+  await init.text();
+  let calls = 0;
+  globalThis.fetch = async (url, options) => {
+    if (++calls === 2) started.resolve();
+    if (String(url).includes("survive")) {
+      await release.promise;
+      assert.equal(options?.signal?.aborted, false);
+      return Response.json({ web: { results: [{ url: "https://example.org/", title: "Survived", description: "content" }] } });
+    }
+    return new Promise((_, reject) => options?.signal?.addEventListener("abort", () => {
+      aborted.resolve();
+      reject(options.signal?.reason);
+    }, { once: true }));
+  };
+  const search = (id: number | string, query: string) => ({
+    jsonrpc: "2.0", id, method: "tools/call", params: { name: "search_auto", arguments: { query } },
+  });
+  const list = (id: number) => ({ jsonrpc: "2.0", id, method: "tools/list" });
+  const responses = async (messages: object[]) => {
+    const stream = await (await post(JSON.stringify(messages))).text();
+    return stream.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) =>
+      JSON.parse(line.slice(5)) as { id: string | number; result?: unknown; error?: { message: string } });
+  };
+  const batch = responses([list(1), search("cancel", "cancel"), search(3, "survive")]);
+  await started.promise;
+  for (const requestId of ["cancel", "cancel", 1]) {
+    const cancelled = await post(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId } }));
+    assert.equal(cancelled.status, 202);
+  }
+  await aborted.promise;
+  release.resolve();
+  const replies = await batch;
+  assert.equal(replies.length, 3);
+  assert.ok(replies.find((reply) => reply.id === 1)?.result);
+  assert.match(replies.find((reply) => reply.id === "cancel")?.error?.message ?? "", /cancelled/);
+  assert.match(JSON.stringify(replies.find((reply) => reply.id === 3)?.result), /Survived/);
+  const timedOut = await responses([list(4), search(5, "timeout")]);
+  assert.equal(timedOut.length, 2);
+  assert.ok(timedOut.find((reply) => reply.id === 4)?.result);
+  assert.match(timedOut.find((reply) => reply.id === 5)?.error?.message ?? "", /timed out/);
 });
 
 test("stateful notifications/cancelled closes the SSE stream cleanly, active maxSessions returns 429, and owner quota is reserved", async () => {

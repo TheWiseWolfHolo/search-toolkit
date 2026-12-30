@@ -2,13 +2,12 @@ import { cacheKey, type ResultCache } from "./cache.js";
 import type { KeylessPolicy } from "./config.js";
 import { abortError } from "./errors.js";
 import { canUseStale } from "./routing-runner.js";
-import { allocatePageBudgets, selectedText, truncateBody, type TruncateOptions } from "./fetching.js";
+import { allocatePageBudgets, fetchBudget, selectedText, truncateBody, type TruncateOptions } from "./fetching.js";
 import { updateAutoMetadata } from "./provenance.js";
 import { DERIVED_CAPPED_FETCH_PROVIDERS } from "./providers/definitions.js";
 import { payloadRecordOf, succeeded } from "./result-postprocess.js";
 import type { AutoQuality } from "./routes.js";
 import { Singleflight } from "./singleflight.js";
-import { canonicalUrl } from "./merge.js";
 import type { FetchCursorStore, ResolveFetchCursorAuth } from "./fetch-cursors.js";
 import type { BackgroundWorkTracker } from "./work-tracker.js";
 import type { RoutingPreset } from "./types.js";
@@ -65,10 +64,7 @@ interface FetchPolicy {
   cursorAuth?: ResolveFetchCursorAuth;
 }
 
-export function fetchBudget(maxChars: number, options: TruncateOptions, prefetch = 32_000): number {
-  const minimum = Math.max(500, (options.offset ?? 0) + maxChars + 1);
-  return Math.max(minimum, options.section || options.find || options.view === "outline" ? 100_000 : prefetch);
-}
+export { fetchBudget } from "./fetching.js";
 
 /** Share raw reads, then select, validate continuation and slice separately for each caller. */
 export class FetchCoordinator {
@@ -94,8 +90,10 @@ export class FetchCoordinator {
     if (signal?.aborted) throw abortError(signal.reason);
     const requestChars = fetchBudget(maxChars, options, this.options.prefetchChars);
     const sources = policy?.sourcesForUrl?.(url) ?? policy?.getSources?.() ?? policy?.sources;
-    const key = cacheKey("fetch_auto:v3", {
-      url: canonicalUrl(url), quality, sources, keylessPolicy: policy?.keylessPolicy ?? "standard",
+    // parseFetchUrls already stripped ordinary anchors. Query order and tracking-like fields can select a different page.
+    const key = cacheKey("fetch_auto:v4", {
+      url, quality, sources, keylessPolicy: policy?.keylessPolicy ?? "standard",
+      principalScope: policy?.cursorAuth?.principalScope, policyDigest: policy?.cursorAuth?.policyDigest,
     });
     const hit = options.noCache ? undefined : this.cache?.get(key, this.fetchTtlMs);
     const cached = hit?.value as FetchCacheEntry | undefined;

@@ -24,6 +24,7 @@ type Reply = { status: number; body: JsonObject; retryAfterMs: number | undefine
 const ACTIVE = new Set(["READY", "RUNNING", "STOPPING"]);
 const TERMINAL = new Set(["BLOCKED", "COMPLETED", "FAILED", "STOPPED", "TIMED_OUT"]);
 const RETAIN_MS = 7 * 24 * 60 * 60 * 1_000;
+const CHECKING_TTL_MS = 5 * 60_000;
 const initialized = new WeakSet<DatabaseSync>();
 
 const PENDING = "state NOT IN ('COMPLETED','STOPPED','FAILED','BLOCKED','TIMED_OUT','REJECTED')";
@@ -320,7 +321,7 @@ export async function executeMonid(
   if (initialized.has(db) || db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='monid_limits'").get()) checkLimit();
   initialize(db);
   const prior = findPrior();
-  if (prior) {
+  if (prior && (prior.state !== "CHECKING" || prior.run_id || prior.updated_at >= Date.now() - CHECKING_TTL_MS)) {
     if (prior.run_id) {
       let reconciled: boolean;
       try {
@@ -336,9 +337,13 @@ export async function executeMonid(
   try {
     immediate(db, () => {
       checkLimit();
+      const now = Date.now();
+      // A live inspector must still win the CHECKING -> SUBMITTING update before it can POST /run.
+      if (prior) db.prepare(`UPDATE monid_runs SET state = 'REJECTED', updated_at = ?
+        WHERE operation = ? AND state = 'CHECKING' AND run_id IS NULL AND updated_at < ?`)
+        .run(now, prior.operation, now - CHECKING_TTL_MS);
       const concurrent = findPrior();
       if (concurrent) throw blocked(concurrent);
-      const now = Date.now();
       db.prepare("DELETE FROM monid_limits WHERE reset_at <= ?").run(now);
       db.prepare(`DELETE FROM monid_runs WHERE updated_at < ? AND NOT (${PENDING})`).run(now - RETAIN_MS);
       db.prepare(`INSERT INTO monid_runs (operation, key_ref, tool, digest, state, created_at, updated_at)
