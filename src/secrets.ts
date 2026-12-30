@@ -4,9 +4,8 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { loadBillingCredential, parseLoopbackHushkeyUrl, resolveHushkeyTokenFilePath } from "./config.js";
 import { Singleflight } from "./singleflight.js";
 import { abortError, SecretUnavailableError } from "./errors.js";
@@ -382,6 +381,11 @@ async function fetchViaHushkeyBridge(
     });
   });
 
+  const [{ Client }, httpMod, stdioMod] = await Promise.all([
+    import("@modelcontextprotocol/sdk/client/index.js"),
+    target.kind === "http" ? import("@modelcontextprotocol/sdk/client/streamableHttp.js") : undefined,
+    target.kind === "stdio" ? import("@modelcontextprotocol/sdk/client/stdio.js") : undefined,
+  ]);
   const client = new Client({ name: "search-toolkit", version: "1" });
   let transport: StreamableHTTPClientTransport | StdioClientTransport | undefined;
   let httpTransport: StreamableHTTPClientTransport | undefined;
@@ -412,12 +416,12 @@ async function fetchViaHushkeyBridge(
       if (bearerToken) {
         headers.Authorization = `Bearer ${bearerToken}`;
       }
-      httpTransport = new StreamableHTTPClientTransport(target.url, {
+      httpTransport = new httpMod!.StreamableHTTPClientTransport(target.url, {
         requestInit: { headers, redirect: "error" },
       });
       transport = httpTransport;
     } else {
-      transport = new StdioClientTransport({
+      transport = new stdioMod!.StdioClientTransport({
         command: process.execPath,
         args: ["--disable-sigusr1", target.cliPath, "mcp"],
         cwd,

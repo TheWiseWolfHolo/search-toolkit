@@ -634,3 +634,7 @@ export const DERIVED_KEY_PREFIX_PATTERNS: readonly string[] = [
   "sk-[A-Za-z0-9_-]{12,}",
   ...Object.values(PROVIDER_DEFINITIONS).flatMap((def) => def.security?.keyPrefixPatterns ?? []),
 ];
+
+export function sanitizeName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+}

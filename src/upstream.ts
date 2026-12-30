@@ -23,7 +23,7 @@ import {
 import { callWithRotation, failureFlags } from "./keys.js";
 import { dedupeItems } from "./merge.js";
 import { cleanError, redact, redactSnippet, routeBlock } from "./provenance.js";
-import { DEFAULT_FIRECRAWL_TOOLS, providerDefinitionFor } from "./providers/definitions.js";
+import { DEFAULT_FIRECRAWL_TOOLS, providerDefinitionFor, sanitizeName } from "./providers/definitions.js";
 import { renderPayload } from "./render.js";
 import { extractUpstreamSearchItems } from "./rest/normalize.js";
 import { keyFingerprint, maskKey, type RotationStore } from "./rotation.js";
@@ -31,7 +31,7 @@ import { hasUnresolvedHushkeyRef } from "./secrets.js";
 import type { CallOptions, KeySelection, ProviderConfig, ToolBinding } from "./types.js";
 import { PACKAGE_VERSION } from "./version.js";
 
-export { DEFAULT_FIRECRAWL_TOOLS } from "./providers/definitions.js";
+export { DEFAULT_FIRECRAWL_TOOLS, sanitizeName } from "./providers/definitions.js";
 
 const ANYSEARCH_SCRUBBED_402 = "anysearch HTTP 402: quota or credit exhausted (response body omitted for security)";
 const SHARED_LIMIT_CODES = new Set([
@@ -645,10 +645,6 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string, si
     clearTimeout(timer);
     if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   }
-}
-
-export function sanitizeName(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
 }
 
 export function filterUpstreamTools(provider: string, config: ProviderConfig, tools: Tool[]): Tool[] {

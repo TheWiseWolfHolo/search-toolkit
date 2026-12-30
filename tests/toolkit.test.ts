@@ -944,8 +944,8 @@ test("unified schemas compile, avoid route-changing defaults and enforce exclusi
     for (const [tool, args] of [
       [IMAGES_TOOL, { query: "x", imageUrl: "https://example.org" }], [IMAGES_TOOL, {}],
       [FETCH_TOOL, { url: "a", urls: ["b"] }], [FETCH_TOOL, {}], [AUTO_TOOL, { query: "x", language: "en_US" }],
-    ] as const) assert.throws(() => toolkit.validateArguments(tool, args), InvalidRequestError);
-    assert.doesNotThrow(() => toolkit.validateArguments(AUTO_TOOL, { query: "news", language: "zh-Hant-TW" }));
+    ] as const) await assert.rejects(() => toolkit.validateArguments(tool, args), InvalidRequestError);
+    await assert.doesNotReject(() => toolkit.validateArguments(AUTO_TOOL, { query: "news", language: "zh-Hant-TW" }));
     const listing = await toolkit.callTool("provider_tools", { query: "web_search" }) as { content: { text: string }[] };
     assert.match(listing.content[0]!.text, /brave_web_search\(query\*.*\) \[read\]/);
     const names = toolkit.listProviderToolsStructured("brave").slice(0, 2).map((tool) => tool.name);

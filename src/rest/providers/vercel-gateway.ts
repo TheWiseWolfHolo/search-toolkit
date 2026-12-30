@@ -16,23 +16,11 @@ import {
   DEEPSEEK_SEARCH_PROPERTIES, formatDeepSeekFetchResult, normalizeDeepSeekItems, prepareDeepSeekSearch,
 } from "./deepseek.js";
 
+import { DEFAULT_HOST_MODEL } from "../../providers/vercel-promo.js";
+export { isVercelParallelFree, isVercelParallelPromotionActive } from "../../providers/vercel-promo.js";
+
 const VERCEL_GATEWAY_ROOT = "https://ai-gateway.vercel.sh";
 const VERCEL_KNOWN_SUFFIXES = ["/v4/ai/language-model", "/v4"] as const;
-const DEFAULT_HOST_MODEL = "nvidia/nemotron-3.5-lightning-free";
-const PARALLEL_PROMO_END = Date.UTC(2027, 1, 1);
-
-export function isVercelParallelFree(config: ProviderConfig | undefined): boolean {
-  const model = config?.options?.model;
-  const fallbackModels = config?.options?.fallbackModels;
-  return isVercelParallelPromotionActive()
-    && (typeof model !== "string" || !model.trim() || model.trim() === DEFAULT_HOST_MODEL)
-    && (!Array.isArray(fallbackModels) || fallbackModels.every((entry) => !String(entry ?? "").trim()));
-}
-
-export function isVercelParallelPromotionActive(): boolean {
-  return Date.now() < PARALLEL_PROMO_END;
-}
-
 const DEFAULT_REASONING = "none";
 const GATEWAY_PROTOCOL_VERSION = "0.0.1";
 const GATEWAY_SPEC_VERSION = "4";

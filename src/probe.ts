@@ -9,7 +9,7 @@ import type { CallToolOptions, ProviderConfig, ToolBinding, ToolkitConfig } from
 export interface ProbeContext {
   config: ToolkitConfig;
   bindings: ReadonlyMap<string, ToolBinding>;
-  validateArguments: (tool: Tool, arguments_: Record<string, unknown>) => Record<string, unknown>;
+  validateArguments: (tool: Tool, arguments_: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>;
   poolStatus: (provider: string, config: ProviderConfig, verbose: boolean, isOwner: boolean) => unknown;
 }
 
@@ -66,7 +66,7 @@ export async function runProbe(
       ? (allowed ?? config.keys.map((_, slot) => slot)).slice(0, Math.min(Number(args.calls ?? config.keys.length), 12))
       : [undefined];
   const attempts: unknown[] = [];
-  const effectiveArgs = ctx.validateArguments(selected.exposed, probeArguments(selected.exposed, String(args.query ?? ""), 1));
+  const effectiveArgs = await ctx.validateArguments(selected.exposed, probeArguments(selected.exposed, String(args.query ?? ""), 1));
   const routeOptions = routeCallOptions(ctx.config, selected, signal);
   for (const [index, slot] of slots.entries()) {
     if (signal?.aborted) throw abortError(signal.reason);

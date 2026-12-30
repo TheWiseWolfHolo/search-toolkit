@@ -1,6 +1,6 @@
 import { dirname, join } from "node:path";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import type { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import { cacheKey, ResultCache } from "./cache.js";
 import { integrationFingerprint, ToolCatalogCache, toolsFingerprint } from "./catalog.js";
 import { loadConfigWithNotes, parseRoutingPreset, resolveRoutingPolicy, type ResolvedRoutingPolicy } from "./config.js";
@@ -17,13 +17,13 @@ import {
 import { runProbe } from "./probe.js";
 import { cleanError, registerKnownSecrets, result, updateAutoMetadata } from "./provenance.js";
 import {
-  DERIVED_CACHED_DIRECT_PROVIDERS, isEnvelopeFetchReader, providerDefinitionFor,
+  DERIVED_CACHED_DIRECT_PROVIDERS, isEnvelopeFetchReader, providerDefinitionFor, sanitizeName,
 } from "./providers/definitions.js";
 import { quotaEndpointFor, readAllQuotas, readQuota, type QuotaRow } from "./quota.js";
 import {
   assessSearchScope, capSearchOutput, filterOutputByDomains, hasContextContent, hasCitableSearchItems, hasCitableImageItems, itemsOf, replaceStructuredItems, succeeded,
 } from "./result-postprocess.js";
-import { adapterFor } from "./rest/adapters.js";
+import { loadAdapter } from "./rest/adapter-loader.js";
 import { RestProvider } from "./rest/base.js";
 import { RotationStore } from "./rotation.js";
 import {
@@ -47,7 +47,7 @@ import {
 import type {
   AutoCapability, CallToolOptions, ProviderConfig, RoutingPreset, SearchItem, ToolBinding, ToolkitConfig, ToolkitLifecycle, ToolkitProfile,
 } from "./types.js";
-import { sanitizeName, UpstreamMcpProvider } from "./upstream.js";
+import type { UpstreamMcpProvider } from "./upstream.js";
 
 export { isUsableFetchText, truncateBody, type TruncateOptions } from "./fetching.js";
 export { attachRouteMetadata } from "./provenance.js";
@@ -87,7 +87,7 @@ export class SearchToolkit {
   private readonly upstreams = new Map<string, UpstreamMcpProvider>();
   private readonly listeners = new Set<() => void>();
   private readonly validators = new Map<string, Validator | null>();
-  private validatorFactory?: AjvJsonSchemaValidator;
+  private validatorFactory: Promise<AjvJsonSchemaValidator> | undefined;
   private readonly catalog: ToolCatalogCache;
   private readonly inflight = new Map<string, Singleflight<unknown>>();
   private readonly fetchCoordinator: FetchCoordinator;
@@ -380,7 +380,7 @@ export class SearchToolkit {
     if (name === IMAGES_TOOL.name && (input.query === undefined) === (input.imageUrl === undefined)) {
       throw new InvalidRequestError("Invalid arguments for search_images: provide either query or imageUrl, not both");
     }
-    const args = this.validateArguments(binding.exposed, input);
+    const args = await this.validateArguments(binding.exposed, input);
     if (name === AUTO_TOOL.name) return this.callAuto(args, callOptions);
     if (name === FETCH_TOOL.name) return this.callFetch(args, callOptions);
     this.assertEffectiveArguments(binding.exposed, args, callOptions);
@@ -433,13 +433,26 @@ export class SearchToolkit {
     }, signal);
   }
 
+  private getValidatorFactory(): Promise<AjvJsonSchemaValidator> {
+    if (!this.validatorFactory) {
+      const pending = import("@modelcontextprotocol/sdk/validation/ajv").then(
+        ({ AjvJsonSchemaValidator }) => new AjvJsonSchemaValidator(),
+      );
+      pending.catch(() => {
+        if (this.validatorFactory === pending) this.validatorFactory = undefined;
+      });
+      this.validatorFactory = pending;
+    }
+    return this.validatorFactory;
+  }
+
   /** Validate arguments against the exposed schema. A schema the validator cannot compile is left to the upstream. */
-  validateArguments(tool: Tool, arguments_: Record<string, unknown>): Record<string, unknown> {
+  async validateArguments(tool: Tool, arguments_: Record<string, unknown>): Promise<Record<string, unknown>> {
     let validator = this.validators.get(tool.name);
     if (validator === undefined) {
       try {
-        this.validatorFactory ??= new AjvJsonSchemaValidator();
-        validator = this.validatorFactory.getValidator(tool.inputSchema as Parameters<AjvJsonSchemaValidator["getValidator"]>[0]);
+        const factory = await this.getValidatorFactory();
+        validator = factory.getValidator(tool.inputSchema as Parameters<AjvJsonSchemaValidator["getValidator"]>[0]);
       } catch (error) {
         if (MANAGEMENT_TOOL_NAMES.has(tool.name)) throw error;
         validator = null;
@@ -547,8 +560,10 @@ export class SearchToolkit {
     this.updateResultSource(name, config);
     const ensureSecrets = (signal?: AbortSignal) => this.ensureProviderSecrets(name, signal);
     if (config.integration.kind === "rest") {
-      bindings = new RestProvider(name, config, this.rotation, adapterFor(config.integration.adapter), ensureSecrets).bindings();
+      const adapter = await loadAdapter(config.integration.adapter);
+      bindings = new RestProvider(name, config, this.rotation, adapter, ensureSecrets).bindings();
     } else {
+      const { UpstreamMcpProvider } = await import("./upstream.js");
       const provider = new UpstreamMcpProvider(name, config, this.rotation, ensureSecrets);
       this.upstreams.set(name, provider);
       const cached = this.catalog.get(name, fingerprint);
@@ -1114,7 +1129,7 @@ export class SearchToolkit {
     if (callOptions?.allowTool && !callOptions.allowTool(target.exposed)) {
       throw new Error(`Tool ${name} is not available for this token`);
     }
-    const effective = this.validateArguments(target.exposed, inner);
+    const effective = await this.validateArguments(target.exposed, inner);
     this.assertEffectiveArguments(target.exposed, effective, callOptions);
     return this.invokeBinding(target, effective, callOptions?.signal);
   }
@@ -1123,8 +1138,8 @@ export class SearchToolkit {
     return runProbe({
       config: this.config,
       bindings: this.bindings,
-      validateArguments: (tool, arguments_) => {
-        const effective = this.validateArguments(tool, arguments_);
+      validateArguments: async (tool, arguments_) => {
+        const effective = await this.validateArguments(tool, arguments_);
         this.assertEffectiveArguments(tool, effective, scope);
         return effective;
       },
