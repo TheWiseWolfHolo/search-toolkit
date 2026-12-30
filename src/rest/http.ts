@@ -33,8 +33,12 @@ export interface ProviderHttpOptions {
   onHeaders?: (headers: Headers, status: number) => void;
   /** Called on HTTP 2xx parsed JSON before returning. */
   onSuccessBody?: (data: Record<string, unknown>, headers: Headers) => void;
-  /** When true, convert mid-flight network/timeout drops into unknown-acceptance ProviderFaultError (for non-idempotent keyed runs). */
-  guardNetworkDropAsUnknownAcceptance?: boolean;
+  /**
+   * When true, convert mid-flight network/timeout drops into unknown-acceptance ProviderFaultError
+   * (prevents retrying another key on the same provider while still allowing idempotent provider failover
+   * unless `stopProviderFailover: true` is passed).
+   */
+  guardNetworkDropAsUnknownAcceptance?: boolean | { stopProviderFailover?: boolean };
   /** Optional provider label for timeout/network error messages. */
   providerLabel?: string;
 }
@@ -57,28 +61,32 @@ function normalizeFetchSignalError(
   timeoutSignal: AbortSignal,
   timeoutMs: number,
   providerLabel?: string,
-  guardUnknownAcceptance?: boolean,
+  guardUnknownAcceptance?: boolean | { stopProviderFailover?: boolean },
 ): Error {
   if (callerSignal?.aborted || isAbortError(error, callerSignal)) {
     return abortError(callerSignal?.reason ?? error);
   }
+  const guardEnabled = Boolean(guardUnknownAcceptance);
+  const stopFailover = typeof guardUnknownAcceptance === "object"
+    ? guardUnknownAcceptance.stopProviderFailover === true
+    : false;
   if (timeoutSignal.aborted) {
     const label = providerLabel ? `${providerLabel} request` : "Request";
-    if (guardUnknownAcceptance) {
+    if (guardEnabled) {
       return new ProviderFaultError(
         `${label} timed out after ${timeoutMs}ms; upstream acceptance is unknown`,
-        { scope: "provider", acceptance: "unknown", status: 504, stopProviderFailover: true },
+        { scope: "provider", acceptance: "unknown", status: 504, stopProviderFailover: stopFailover },
       );
     }
     const timeoutErr = new Error(`${label} timed out after ${timeoutMs}ms`);
     timeoutErr.name = "TimeoutError";
     return timeoutErr;
   }
-  if (guardUnknownAcceptance && !(error instanceof ProviderFaultError)) {
+  if (guardEnabled && !(error instanceof ProviderFaultError)) {
     const msg = error instanceof Error ? redact(error.message) : redact(String(error));
     return new ProviderFaultError(
       `${providerLabel ?? "Provider"} connection dropped (${msg}); upstream acceptance is unknown`,
-      { scope: "provider", acceptance: "unknown", stopProviderFailover: true },
+      { scope: "gateway", acceptance: "unknown", stopProviderFailover: stopFailover },
     );
   }
   return error instanceof Error ? error : new Error(String(error));

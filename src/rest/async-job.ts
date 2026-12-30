@@ -1,4 +1,5 @@
 import { InvalidRequestError } from "../errors.js";
+import { redact } from "../provenance.js";
 import { safeSlice } from "../shape.js";
 
 export const ACTION_OPEN = {
@@ -8,7 +9,7 @@ export const ACTION_OPEN = {
   openWorldHint: true,
 } as const;
 
-export const SAFE_JOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const SAFE_JOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 export const DEFAULT_MAX_JOB_JSON_CHARS = 32_000;
 
 /** Strictly validate an async job/run/crawl ID before interpolating it into a REST URL path. */
@@ -37,15 +38,17 @@ export function formatJobStarted(params: {
   label: string;
   id: string;
   statusTool: string;
+  idParam?: string | undefined;
   status?: string | undefined;
   extraLines?: readonly string[] | undefined;
 }): string {
+  const idParam = params.idParam ?? "id";
   const lines = [
     `${params.label} started.`,
-    `ID: ${params.id}`,
+    ...(params.id ? [`ID: ${params.id}`] : []),
     ...(params.status ? [`Status: ${params.status}`] : []),
     ...(params.extraLines ?? []),
-    `Poll with ${params.statusTool}({ id: "${params.id}" }).`,
+    ...(params.id ? [`Poll with ${params.statusTool}({ ${idParam}: "${params.id}" }).`] : []),
   ];
   return lines.join("\n");
 }
@@ -59,6 +62,8 @@ export function formatJobStatus(params: {
   progress?: string | undefined;
   creditsUsed?: number | undefined;
   data?: unknown;
+  dataHeading?: string | undefined;
+  extraSections?: readonly string[] | undefined;
   citations?: readonly { title?: string; url: string }[] | undefined;
   maxJsonChars?: number | undefined;
 }): string {
@@ -67,14 +72,21 @@ export function formatJobStatus(params: {
     `${params.label} (${params.id}): ${params.status}`,
     ...(params.progress ? [`Progress: ${params.progress}`] : []),
     ...(params.creditsUsed !== undefined ? [`Credits used: ${params.creditsUsed}`] : []),
-    ...(params.error ? [`Error: ${params.error}`] : []),
+    ...(params.error ? [`Error: ${redact(params.error)}`] : []),
   ];
   parts.push(header.join("\n"));
   if (params.summary?.trim()) parts.push(params.summary.trim());
   if (params.data !== undefined && params.data !== null) {
-    parts.push(typeof params.data === "string"
-      ? safeSlice(params.data.trim(), 0, params.maxJsonChars ?? DEFAULT_MAX_JOB_JSON_CHARS)
-      : boundedJsonBlock(params.data, params.maxJsonChars ?? DEFAULT_MAX_JOB_JSON_CHARS));
+    const cap = params.maxJsonChars ?? DEFAULT_MAX_JOB_JSON_CHARS;
+    const body = typeof params.data === "string"
+      ? safeSlice(params.data.trim(), 0, cap)
+      : boundedJsonBlock(params.data, cap);
+    parts.push(params.dataHeading ? `${params.dataHeading}\n${body}` : body);
+  }
+  if (params.extraSections?.length) {
+    for (const section of params.extraSections) {
+      if (section.trim()) parts.push(section.trim());
+    }
   }
   if (params.citations?.length) {
     const sources = params.citations.map((c, idx) => `${idx + 1}. ${c.title ? `${c.title} — ` : ""}${c.url}`);

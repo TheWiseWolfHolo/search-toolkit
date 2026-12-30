@@ -98,7 +98,7 @@ export function validateIsoCalendarDate(raw: unknown, fieldName: string): string
 export function validateRfc3339(raw: unknown, fieldName: string): string {
   if (typeof raw !== "string") throw new InvalidRequestError(`${fieldName} must be an RFC 3339 timestamp`);
   const value = raw.trim();
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) {
+  if (!/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)$/i.test(value)) {
     throw new InvalidRequestError(`${fieldName} must be an RFC 3339 timestamp with timezone (e.g. 2026-01-01T00:00:00Z)`);
   }
   const datePart = value.slice(0, 10);
@@ -143,11 +143,12 @@ export function collectWarnings(...sources: unknown[]): string[] {
         text = entry.trim();
       } else if (entry && typeof entry === "object") {
         const rec = entry as Record<string, unknown>;
+        const code = typeof rec.code === "string" ? rec.code.trim() : "";
         const msg = typeof rec.message === "string" ? rec.message.trim()
           : typeof rec.warning === "string" ? rec.warning.trim()
             : typeof rec.detail === "string" ? rec.detail.trim()
               : "";
-        text = msg || JSON.stringify(entry);
+        text = code && msg && !msg.startsWith(code) ? `${code}: ${msg}` : msg || code || JSON.stringify(entry);
       }
       if (text && !seen.has(text)) {
         seen.add(text);
@@ -169,21 +170,27 @@ export function interleaveBuckets<T>(
 ): T[] {
   const out: T[] = [];
   const seen = new Set<string>();
-  const maxDepth = Math.max(0, ...buckets.map((bucket) => bucket.length));
-  for (let i = 0; i < maxDepth && out.length < limit; i += 1) {
-    for (const bucket of buckets) {
-      if (i >= bucket.length) continue;
-      const item = bucket[i]!;
-      if (dedupeKey) {
-        const key = dedupeKey(item);
-        if (key) {
-          if (seen.has(key)) continue;
-          seen.add(key);
+  const cursors = buckets.map(() => 0);
+  while (out.length < limit) {
+    let progressed = false;
+    for (let b = 0; b < buckets.length && out.length < limit; b += 1) {
+      const bucket = buckets[b]!;
+      while (cursors[b]! < bucket.length) {
+        const item = bucket[cursors[b]!]!;
+        cursors[b] = cursors[b]! + 1;
+        if (dedupeKey) {
+          const key = dedupeKey(item);
+          if (key) {
+            if (seen.has(key)) continue;
+            seen.add(key);
+          }
         }
+        out.push(item);
+        progressed = true;
+        break;
       }
-      out.push(item);
-      if (out.length >= limit) break;
     }
+    if (!progressed) break;
   }
   return out;
 }

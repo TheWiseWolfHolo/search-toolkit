@@ -8,9 +8,10 @@ import { callWithRotation, failureFlags } from "../keys.js";
 import { dedupeItems } from "../merge.js";
 import { cleanError, redact, routeBlock } from "../provenance.js";
 import { providerDefinitionFor } from "../providers/definitions.js";
-import { renderPayload } from "../render.js";
+import { renderPayload, type RenderOptions } from "../render.js";
 import { keyFingerprint, maskKey, type RotationStore } from "../rotation.js";
 import { hasUnresolvedHushkeyRef } from "../secrets.js";
+import { safeSlice } from "../shape.js";
 import type {
   CallOptions, KeySelection, MonthlyRequestQuota, PassiveAllowanceReport, PassiveBalanceReport,
   ProviderConfig, QuotaReportScope, SearchItem, ToolBinding,
@@ -32,11 +33,17 @@ export const KNOWN_ENDPOINT_SUFFIX = /\/(?:(?:res\/)?v\d+\/(?:web\/search|news\/
 
 export const DEFAULT_MAX_JSON_BYTES = 10 * 1024 * 1024;
 export const MAX_FETCH_URL_LENGTH = 8_192;
+export const DIRECT_SEARCH_DEFAULT_ITEM_CHARS = 2_400;
+export const DIRECT_SEARCH_TOTAL_CHARS = 24_000;
+const DIRECT_SEARCH_EXPLICIT_TOTAL_CHARS = 48_000;
+const DIRECT_SEARCH_MIN_ITEM_CHARS = 400;
 
 export interface RestAdapterContext {
   signal?: AbortSignal;
   /** Borrow the rotation database for durable run receipts. The adapter must not close it. */
   database?: ReturnType<RotationStore["database"]>;
+  /** Selected key slot index in config.keys, if keyed. */
+  slot?: number;
   /** Selected key slot's configured org/account identifier, if any. */
   account?: string;
   /** Passively persist a live balance/credit reading observed on a normal API response. */
@@ -121,6 +128,18 @@ export class RestProvider {
     }
   }
 
+  private safeRecordWithPropagation(
+    selection: KeySelection,
+    outcome: Parameters<RotationStore["recordWithPropagation"]>[1],
+    propagation?: Parameters<RotationStore["recordWithPropagation"]>[2],
+  ): void {
+    try {
+      this.rotation.recordWithPropagation(selection, outcome, propagation);
+    } catch {
+      // Rotation metrics are advisory; a busy or read-only SQLite file must never discard an upstream answer.
+    }
+  }
+
   private recordError(selection: KeySelection, error: unknown, latencyMs: number, idempotent = true): void {
     const status = statusFromError(error);
     const retryAfterMs = retryAfterMsFromError(error);
@@ -135,49 +154,59 @@ export class RestProvider {
       ...flags,
       error: cleanError(error),
     };
-    this.safeRecord(selection, outcome);
 
-    // Propagate account-scoped exhaustion and workspace-scoped 402/429 to sibling slots sharing the same account
-    // so subsequent requests skip already-exhausted/cooling accounts instead of re-hitting them.
+    const benchScope = error instanceof ProviderFaultError ? error.benchScope : undefined;
+    // Per-vertical/unscoped limits (e.g. Firecrawl INDEX_DAILY_LIMIT) must never bench the key or account siblings.
+    if (benchScope === "none") {
+      this.safeRecordWithPropagation(selection, { ...outcome, nonKeyError: true });
+      return;
+    }
+
     const account = selection.account ?? this.config.keyMeta?.[selection.slot]?.account;
-    if (!account) return;
-    const def = providerDefinitionFor(this.name, this.config);
-    const isAccountScoped = (error instanceof ProviderFaultError && error.accountScoped === true)
-      || (!(error instanceof ProviderFaultError) && def?.quota?.accountScopedBalance === true);
+    const effectiveSelection: KeySelection = account && !selection.account ? { ...selection, account } : selection;
+    const siblingsForAccount = (): Array<{ key: string; keyRef?: string | undefined }> => {
+      if (!account || benchScope === "slot") return [];
+      return this.keysForScope(effectiveSelection, "account")
+        .filter(({ slot }) => slot !== effectiveSelection.slot)
+        .map(({ slot, key }) => ({
+          key,
+          ...(this.config.keyRefs?.[slot] ? { keyRef: this.config.keyRefs[slot] } : {}),
+        }));
+    };
+
     const workspaceQuotaOrRate = error instanceof ProviderFaultError
       && !error.stopProviderFailover
       && error.scope === "workspace"
       && (error.status === 402 || error.status === 429);
-    const accountExhausted = failure.kind === "quota_exhausted" && isAccountScoped;
-    if (!accountExhausted && !workspaceQuotaOrRate) return;
 
-    const siblingOutcome: Parameters<RotationStore["record"]>[1] = workspaceQuotaOrRate
-      ? {
-          ok: false,
-          latencyMs,
-          httpStatus: error.status === 402 ? 402 : 429,
-          ...(error.status === 402 ? { exhausted: true } : {}),
-          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-          error: cleanError(error),
-        }
-      : outcome;
-
-    const effectiveSelection: KeySelection = selection.account ? selection : { ...selection, account };
     if (workspaceQuotaOrRate) {
-      // Persist cooldown/exhausted on the triggering slot as well (recordError above marked it nonKeyError).
-      this.safeRecord(effectiveSelection, siblingOutcome);
+      // Single atomic transaction: records requests once on the triggering slot, benches it even without `account`,
+      // and propagates cooldown/exhaustion to same-account siblings without polluting sibling request/failure counts.
+      this.safeRecordWithPropagation(effectiveSelection, outcome, {
+        siblings: siblingsForAccount(),
+        status: error.status === 402 ? 402 : 429,
+      });
+      return;
     }
-    for (const { slot, key } of this.keysForScope(effectiveSelection, "account")) {
-      if (slot === effectiveSelection.slot) continue;
-      this.safeRecord({
-        provider: this.name,
-        slot,
-        key,
-        masked: maskKey(key),
-        fingerprint: keyFingerprint(key),
-        account,
-      }, siblingOutcome);
+
+    const def = providerDefinitionFor(this.name, this.config);
+    const isAccountScoped = (error instanceof ProviderFaultError && error.accountScoped === true)
+      || (!(error instanceof ProviderFaultError) && def?.quota?.accountScopedBalance === true);
+    const shouldPropagateAccount = failure.kind === "account_exhausted"
+      || (failure.kind === "quota_exhausted" && isAccountScoped)
+      || (benchScope === "account" && failure.benchKey);
+
+    if (shouldPropagateAccount) {
+      const siblings = siblingsForAccount();
+      this.safeRecordWithPropagation(
+        effectiveSelection,
+        outcome,
+        siblings.length ? { siblings } : undefined,
+      );
+      return;
     }
+
+    this.safeRecordWithPropagation(effectiveSelection, outcome);
   }
 
   private keysForScope(selection: KeySelection, scope: QuotaReportScope): Array<{ slot: number; key: string }> {
@@ -211,18 +240,22 @@ export class RestProvider {
     const context: RestAdapterContext = {
       ...(signal ? { signal } : {}),
       ...(def?.pool?.requiresJournal ? { database: this.rotation.database() } : {}),
+      ...(trackRotation ? { slot: selection.slot } : {}),
       ...(account ? { account } : {}),
       recordBalance: (report) => {
         if (!trackRotation) return;
         const scope: QuotaReportScope = report.scope ?? "key";
         const observedAt = report.observedAt ?? callStartedAt;
-        for (const { key } of this.keysForScope(effectiveSelection, scope)) {
+        for (const { slot, key } of this.keysForScope(effectiveSelection, scope)) {
           try {
             this.rotation.recordQuota(this.name, key, report.remaining, {
               unit: report.unit,
               exhaustOnZero: report.exhaustOnZero ?? true,
               preserveStatusOnPositive: report.preserveStatusOnPositive ?? false,
               readStartedAt: observedAt,
+              ...(this.config.keyRefs?.[slot] ? { keyRef: this.config.keyRefs[slot] } : {}),
+              ...(report.planLimit !== undefined ? { planLimit: report.planLimit } : {}),
+              ...(report.resetsAt !== undefined ? { resetsAt: report.resetsAt } : {}),
             });
           } catch {
             // Advisory passive balance; a busy or read-only DB must never abort a live HTTP 200 response.
@@ -304,11 +337,12 @@ export class RestProvider {
         }
       }
       const route = { provider: this.name, tool, upstreamTool: tool };
+      const usage = extractPayloadUsage(payload);
       return {
         // Model-visible content: one compact route block, then readable text.
         content: [
           routeBlock(route),
-          { type: "text", text: renderPayload(payload, { dedupe: false }) },
+          { type: "text", text: renderPayload(payload, directRenderOptions(payload, args)) },
         ],
         structuredContent: {
           provider: this.name,
@@ -319,7 +353,14 @@ export class RestProvider {
           data: payload,
         },
         _meta: {
-          searchToolkit: { provider: this.name, upstreamTool: tool, keySlot: selection.masked, latencyMs, route },
+          searchToolkit: {
+            provider: this.name,
+            upstreamTool: tool,
+            keySlot: selection.masked,
+            latencyMs,
+            route,
+            ...(usage ? { usage } : {}),
+          },
         },
       };
     } catch (error) {
@@ -400,8 +441,20 @@ export function validateFetchTargetUrl(raw: string, toolName = "fetch"): URL {
   return parsed;
 }
 
+export interface CollectValidatedUrlsOptions {
+  /** Reject input exceeding `maxUrls` with InvalidRequestError and validate every entry rather than silently truncating. */
+  strictLimit?: boolean;
+  /** Optional detail appended to the limit error message (e.g. "in keyless mode"). */
+  limitDetail?: string;
+}
+
 /** Collect, validate, deduplicate, and cap `url` + `urls` arguments while preserving original trimmed URL strings. */
-export function collectValidatedUrls(args: Record<string, unknown>, toolName: string, maxUrls: number): string[] {
+export function collectValidatedUrls(
+  args: Record<string, unknown>,
+  toolName: string,
+  maxUrls: number,
+  options?: CollectValidatedUrlsOptions,
+): string[] {
   const raw: string[] = [];
   if (typeof args.url === "string" && args.url.trim()) raw.push(args.url.trim());
   if (Array.isArray(args.urls)) {
@@ -411,6 +464,7 @@ export function collectValidatedUrls(args: Record<string, unknown>, toolName: st
     }
   }
   if (!raw.length) throw new InvalidRequestError(`${toolName} requires url or urls`);
+  const strictLimit = options?.strictLimit === true;
   const seen = new Set<string>();
   const valid: string[] = [];
   for (const candidate of raw) {
@@ -418,8 +472,12 @@ export function collectValidatedUrls(args: Record<string, unknown>, toolName: st
     if (!seen.has(candidate)) {
       seen.add(candidate);
       valid.push(candidate);
-      if (valid.length >= maxUrls) break;
+      if (!strictLimit && valid.length >= maxUrls) break;
     }
+  }
+  if (strictLimit && valid.length > maxUrls) {
+    const suffix = options?.limitDetail ? ` ${options.limitDetail}` : "";
+    throw new InvalidRequestError(`${toolName} accepts at most ${maxUrls} unique URLs${suffix}`);
   }
   return valid;
 }
@@ -449,7 +507,7 @@ export function formatExtractedPage(page: {
   const title = page.title?.trim();
   const url = page.url?.trim();
   const rawDate = page.date?.trim();
-  const date = rawDate ? (/^\d{4}-\d{2}-\d{2}/.test(rawDate) ? rawDate.slice(0, 10) : rawDate.slice(0, 40)) : undefined;
+  const date = rawDate ? (/^\d{4}-\d{2}-\d{2}/.test(rawDate) ? rawDate.slice(0, 10) : safeSlice(rawDate, 0, 40)) : undefined;
   const header = [
     title ? `# ${title}` : "",
     url ? `URL: ${url}${date ? ` (${date})` : ""}` : "",
@@ -683,4 +741,97 @@ export function searchTool(name: string, title: string, description: string, ext
     },
     annotations: READ_ONLY_OPEN,
   };
+}
+
+function explicitItemBudget(args: Record<string, unknown>): { chars?: number; fullContent: boolean } {
+  let chars: number | undefined;
+  const pickPosInt = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined;
+  for (const key of ["maxCharsPerResult", "contentMaxChars", "textMaxCharacters", "highlightsMaxCharacters", "maxCharacters", "snippetMaxLength"]) {
+    const val = pickPosInt(args[key]);
+    if (val !== undefined) chars = Math.max(chars ?? 0, val);
+  }
+  const contents = args.contents && typeof args.contents === "object" && !Array.isArray(args.contents)
+    ? args.contents as Record<string, unknown>
+    : undefined;
+  if (contents) {
+    for (const sub of [contents.text, contents.highlights]) {
+      if (sub && typeof sub === "object" && !Array.isArray(sub)) {
+        const val = pickPosInt((sub as Record<string, unknown>).maxCharacters);
+        if (val !== undefined) chars = Math.max(chars ?? 0, val);
+      }
+    }
+  }
+  const fullContent = args.fullContent === true
+    || args.needContent === true
+    || args.contentLevel === "full_page"
+    || (args.includeRawContent !== undefined && args.includeRawContent !== false)
+    || args.text === true
+    || contents?.text === true
+    || (Boolean(args.scrapeOptions) && typeof args.scrapeOptions === "object" && !Array.isArray(args.scrapeOptions));
+  return { ...(chars !== undefined ? { chars } : {}), fullContent };
+}
+
+function directRenderOptions(payload: unknown, args: Record<string, unknown>): RenderOptions {
+  const base: RenderOptions = { dedupe: false };
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return base;
+  const items = (payload as { items?: unknown }).items;
+  if (!Array.isArray(items) || items.length === 0) return base;
+
+  let totalTextChars = 0;
+  let maxItemChars = 0;
+  for (const entry of items) {
+    const text = entry && typeof entry === "object" ? (entry as { text?: unknown }).text : undefined;
+    if (typeof text === "string") {
+      totalTextChars += text.length;
+      if (text.length > maxItemChars) maxItemChars = text.length;
+    }
+  }
+
+  const budget = explicitItemBudget(args);
+  const query = typeof args.query === "string" && args.query.trim() ? args.query.trim() : undefined;
+
+  if (!budget.fullContent && budget.chars === undefined) {
+    if (maxItemChars <= DIRECT_SEARCH_DEFAULT_ITEM_CHARS && totalTextChars <= DIRECT_SEARCH_TOTAL_CHARS) {
+      return base;
+    }
+    const perItem = totalTextChars > DIRECT_SEARCH_TOTAL_CHARS
+      ? Math.min(
+          DIRECT_SEARCH_DEFAULT_ITEM_CHARS,
+          Math.max(DIRECT_SEARCH_MIN_ITEM_CHARS, Math.floor(DIRECT_SEARCH_TOTAL_CHARS / items.length)),
+        )
+      : DIRECT_SEARCH_DEFAULT_ITEM_CHARS;
+    return { ...base, maxCharsPerItem: perItem, ...(query ? { query } : {}) };
+  }
+
+  const totalCeiling = DIRECT_SEARCH_EXPLICIT_TOTAL_CHARS;
+  const requestedPerItem = budget.chars !== undefined
+    ? Math.max(DIRECT_SEARCH_DEFAULT_ITEM_CHARS, Math.min(budget.chars, 16_000))
+    : undefined;
+  if (totalTextChars <= totalCeiling && (requestedPerItem === undefined || maxItemChars <= requestedPerItem)) {
+    return base;
+  }
+  const converged = Math.max(DIRECT_SEARCH_MIN_ITEM_CHARS, Math.floor(totalCeiling / items.length));
+  const perItem = requestedPerItem !== undefined ? Math.min(requestedPerItem, converged) : converged;
+  return { ...base, maxCharsPerItem: perItem, ...(query ? { query } : {}) };
+}
+
+function extractPayloadUsage(payload: unknown): Record<string, unknown> | undefined {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  const rec = payload as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  if (rec.usage !== undefined && rec.usage !== null) {
+    if (typeof rec.usage === "object" && !Array.isArray(rec.usage)) {
+      Object.assign(out, rec.usage as Record<string, unknown>);
+    } else {
+      out.usage = rec.usage;
+    }
+  }
+  if (typeof rec.creditsUsed === "number" && Number.isFinite(rec.creditsUsed)) {
+    out.creditsUsed = rec.creditsUsed;
+  }
+  if (rec.costDollars !== undefined && rec.costDollars !== null) {
+    out.costDollars = rec.costDollars;
+  }
+  return Object.keys(out).length ? out : undefined;
 }

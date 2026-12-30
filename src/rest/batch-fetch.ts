@@ -174,16 +174,19 @@ export interface FinalizeBatchFetchInput {
   extra?: Record<string, unknown> | undefined;
   /** Custom omission message when an upstream drops a requested URL silently. */
   omittedMessage?: string;
+  /** Optional per-page section renderer (defaults to formatExtractedPage). */
+  formatSection?: (page: NormalizedFetchPage, index: number) => string;
 }
 
 /**
  * Unify post-processing for all multi-URL batch fetch adapters:
  * - Aligns pages & errors back to requestedUrls without silent drops.
  * - Computes strict sharedStatus (only propagates status to outer TargetPageError when ALL errors share it).
+ * - Avoids putting raw URL paths (e.g. /robots.txt) into TargetPageError.message so isTerminalPageError never misfires.
  * - Propagates single-URL coverage/truncated/excerptOnly flags to top-level so single & batch paths agree.
  */
 export function finalizeBatchFetch(input: FinalizeBatchFetchInput): Record<string, unknown> {
-  const { label, requestedUrls, pages, errors, warnings, extra, omittedMessage } = input;
+  const { label, requestedUrls, pages, errors, warnings, extra, omittedMessage, formatSection } = input;
   const seenPages = new Set<string>(pages.map((p) => p.url));
   const seenErrors = new Set<string>(errors.map((e) => e.url));
   const fullErrors: NormalizedFetchPageError[] = [...errors];
@@ -210,20 +213,32 @@ export function finalizeBatchFetch(input: FinalizeBatchFetchInput): Record<strin
       && statuses.every((s) => s === statuses[0])
       ? statuses[0]
       : undefined;
-    const summary = fullErrors.map((e) => `${e.url}: ${e.error}`).join("; ") || `${label} returned no readable content`;
+    const summary = fullErrors.length === 1
+      ? `${label} failed: ${fullErrors[0]!.error}`
+      : fullErrors.length > 1
+        ? `${label} failed for ${fullErrors.length} URLs: ${fullErrors.map((e) => e.error).join("; ")}`
+        : `${label} returned no readable content`;
     throw new TargetPageError(summary, sharedStatus, fullErrors);
   }
 
-  const sections = pages.map((page) => formatExtractedPage({
-    url: page.finalUrl ?? page.url,
-    body: page.text,
-    ...(page.title ? { title: page.title } : {}),
-    ...(page.date ? { date: page.date } : {}),
-    ...(page.links?.length ? { links: page.links } : {}),
-  }));
+  const normalizedPages: NormalizedFetchPage[] = pages.map((page) => {
+    const coverage = page.coverage
+      ?? (page.excerptOnly ? "excerpt" : page.truncated ? "prefix" : undefined);
+    return coverage && !page.coverage ? { ...page, coverage } : page;
+  });
+
+  const sections = normalizedPages.map((page, index) => formatSection
+    ? formatSection(page, index)
+    : formatExtractedPage({
+        url: page.finalUrl ?? page.url,
+        body: page.text,
+        ...(page.title ? { title: page.title } : {}),
+        ...(page.date ? { date: page.date } : {}),
+        ...(page.links?.length ? { links: page.links } : {}),
+      }));
 
   const text = sections.join("\n\n---\n\n");
-  const singlePage = pages.length === 1 && fullErrors.length === 0 ? pages[0] : undefined;
+  const singlePage = normalizedPages.length === 1 && fullErrors.length === 0 ? normalizedPages[0] : undefined;
 
   return {
     text,
@@ -232,7 +247,7 @@ export function finalizeBatchFetch(input: FinalizeBatchFetchInput): Record<strin
     ...(singlePage?.truncated ? { truncated: true } : {}),
     ...(singlePage?.excerptOnly ? { excerptOnly: true } : {}),
     ...(singlePage?.coverage ? { coverage: singlePage.coverage } : {}),
-    batchPages: [...pages],
+    batchPages: normalizedPages,
     ...(fullErrors.length ? { batchErrors: fullErrors } : {}),
     ...(warnings?.length ? { warnings: [...warnings] } : {}),
     ...(extra ?? {}),
