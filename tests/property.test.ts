@@ -87,7 +87,7 @@ property("failure matrix preserves cancellation, key attribution, and retry guar
   const genericKinds = {
     400: "invalid_request", 401: "key_auth", 402: "quota_exhausted", 403: "key_auth", 404: "invalid_request",
     408: "timeout", 410: "transient_upstream", 422: "invalid_request", 425: "transient_upstream", 429: "rate_limit",
-    432: "policy_block", 433: "policy_block", 434: "shared_rate_limit", 451: "policy_block",
+    432: "account_exhausted", 433: "account_exhausted", 434: "shared_rate_limit", 451: "policy_block",
     500: "transient_upstream", 502: "transient_upstream", 503: "transient_upstream",
   } as Record<number, ReturnType<typeof classifyFailure>["kind"]>;
   const quiet = { benchKey: false, retryNextKey: false, failoverProvider: false, penalizeProvider: false };
@@ -113,9 +113,9 @@ property("failure matrix preserves cancellation, key attribution, and retry guar
             assert.equal(shouldFailoverProvider(error), classifyFailure(error).failoverProvider);
             if (!callerAborted && bodyClass === "generic") {
               assert.equal(classified.kind, status === undefined ? "tool_error" : genericKinds[status]);
-              assert.equal(classified.failoverProvider, idempotent && status !== undefined && ![400, 404, 410, 422, 432, 433, 451].includes(status));
+              assert.equal(classified.failoverProvider, idempotent && status !== undefined && ![400, 404, 410, 422, 451].includes(status));
             }
-            if (classified.kind === "quota_exhausted") assert.deepEqual(flags, { exhausted: true });
+            if (classified.kind === "quota_exhausted" || classified.kind === "account_exhausted") assert.deepEqual(flags, { exhausted: true });
             if (classified.kind === "plan_limit") assert.deepEqual(flags, { planLimit: true });
             if (callerAborted) {
               assert.equal(classified.kind, "caller_abort");
@@ -125,11 +125,17 @@ property("failure matrix preserves cancellation, key attribution, and retry guar
               assert.equal(classified.benchKey, false);
               assert.equal(classified.retryNextKey, false);
               assert.deepEqual(flags, { nonKeyError: true });
-            } else if ((bodyClass === "policyBlock" && status === 403) || (bodyClass !== "targetPage" && (status === 433 || status === 451))) {
+            } else if ((bodyClass === "policyBlock" && status === 403) || (bodyClass !== "targetPage" && status === 451)) {
               assert.equal(classified.kind, "policy_block");
               assert.deepEqual(actions(classified), quiet);
               assert.deepEqual(flags, { nonKeyError: true });
               assert.equal(shouldFailoverProvider(error), false);
+            } else if (bodyClass !== "targetPage" && status === 433) {
+              assert.equal(classified.kind, "account_exhausted");
+              assert.equal(classified.benchKey, true);
+              assert.equal(classified.retryNextKey, false);
+              assert.equal(classified.failoverProvider, idempotent);
+              assert.deepEqual(flags, { exhausted: true });
             } else if (error instanceof TargetPageError) {
               assert.equal(classified.kind, "target_page");
               const terminal = status !== undefined && [401, 403, 404, 410, 429, 451].includes(status);

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  abortError, classifyFailure, HttpError, InvalidRequestError, isAbortError, isConnectionFailure, isPageFailure, isPlanLimit,
-  isQuotaExhausted, keyFaultStatusFromToolText, parseRetryAfter, shouldFailoverProvider, shouldRetryWithNextKey,
-  MonidError, statusFromError, TargetPageError, ToolResultError,
+  abortError, CallerAbortError, classifyFailure, formatActionableError, HttpError, InvalidRequestError, isAbortError, isConnectionFailure, isPageFailure, isPlanLimit,
+  isQuotaExhausted, keyFaultStatusFromToolText, parseRetryAfter, ProviderFaultError, ProviderRejectedError, shouldFailoverProvider, shouldRetryWithNextKey,
+  MonidError, statusFromError, TargetPageError, toActionableError, ToolResultError,
 } from "../src/errors.js";
 
 test("request-shape errors do not rotate through good keys", () => {
@@ -176,6 +176,42 @@ test("abortError and isAbortError normalize caller cancellation consistently", (
   assert.equal(internalAbort.failoverProvider, true);
   controller.abort("cancelled");
   assert.equal(isAbortError(new Error("ordinary"), controller.signal), true);
+
+  // Bare upstream/internal AbortError without an aborted caller signal must NOT be classified as caller_abort.
+  const bareUpstreamAbort = Object.assign(new Error("upstream timed out"), { name: "AbortError" });
+  assert.equal(isAbortError(bareUpstreamAbort), false);
+  const bareClassified = classifyFailure(bareUpstreamAbort);
+  assert.equal(bareClassified.kind, "timeout");
+  assert.equal(bareClassified.failoverProvider, true);
+  assert.ok(plain instanceof CallerAbortError);
+});
+
+test("ProviderRejectedError classifies as adapter_contract, benchScope controls key benching, and toActionableError maps cleanly", () => {
+  const rejected = new ProviderRejectedError("Unknown wire parameter foo", { status: 400, code: "INVALID_PARAM", field: "foo" });
+  const c = classifyFailure(rejected);
+  assert.equal(c.kind, "adapter_contract");
+  assert.equal(c.retryNextKey, false);
+  assert.equal(c.benchKey, false);
+  assert.equal(c.failoverProvider, true);
+  assert.equal(c.penalizeProvider, false);
+  assert.equal(classifyFailure(rejected, { idempotent: false }).failoverProvider, false);
+
+  const indexCap = new ProviderFaultError("INDEX_DAILY_LIMIT", {
+    scope: "workspace",
+    acceptance: "not_accepted",
+    status: 429,
+    stopProviderFailover: false,
+    benchScope: "none",
+  });
+  const ic = classifyFailure(indexCap);
+  assert.equal(ic.kind, "shared_rate_limit");
+  assert.equal(ic.benchKey, false);
+  assert.equal(ic.failoverProvider, true);
+
+  const blocked = toActionableError(new TargetPageError("HTTP 403 Forbidden", 403), "HTTP 403 Forbidden");
+  assert.equal(blocked.code, "TARGET_BLOCKED");
+  assert.equal(blocked.retryable, false);
+  assert.match(formatActionableError(blocked), /^\[error: TARGET_BLOCKED \| retryable=no\]/);
 });
 
 test("policy 403 never retries, benches, fails over, or penalizes; unsafe calls only retry key rejections", () => {

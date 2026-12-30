@@ -71,10 +71,10 @@ test("error classification covers Tavily 432/433/434, TinyFish daily cap, and pr
     new HttpError("quota_for_entity_exceeded", 402), new HttpError("project budget exceeded", 403),
   ]) {
     const failure = classifyFailure(error);
-    assert.equal(failure.kind, "policy_block");
-    assert.equal(failure.benchKey, false);
+    assert.equal(failure.kind, "account_exhausted");
+    assert.equal(failure.benchKey, true);
     assert.equal(failure.retryNextKey, false);
-    assert.equal(failure.failoverProvider, false);
+    assert.equal(failure.failoverProvider, true);
   }
   for (const error of [new HttpError("Flex Tier Capacity", 434), new HttpError("organization rate limit", 429)]) {
     const failure = classifyFailure(error);

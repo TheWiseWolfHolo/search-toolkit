@@ -2,20 +2,23 @@
 import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { parseRouteHeader } from "../src/provenance.js";
 
 const rawArgs = process.argv.slice(2);
 const checkFriendPolicy = rawArgs.includes("--check-friend-policy");
+const offlinePolicyOnly = rawArgs.includes("--offline-policy-only");
 const positional = rawArgs.filter((arg) => !arg.startsWith("--"));
 const endpoint = positional[0];
 const tokenPath = positional[1];
 if (!endpoint || !tokenPath) {
-  throw new Error("Usage: smoke-http <http://host:port/mcp> <token-file> [--check-friend-policy]");
+  throw new Error("Usage: smoke-http <http://host:port/mcp> <token-file> [--check-friend-policy] [--offline-policy-only]");
 }
 
-const token = readFileSync(tokenPath, "utf8").trim();
+const token = readFileSync(tokenPath, "utf8").replace(/^\uFEFF/, "").trim();
 if (!token) throw new Error("HTTP MCP token file is empty");
 
-const client = new Client({ name: "search-toolkit-http-smoke", version: "0.1.0" });
+const TIMEOUT_MS = 30_000;
+const client = new Client({ name: "search-toolkit-http-smoke", version: "0.5.0" });
 const transport = new StreamableHTTPClientTransport(new URL(endpoint), {
   requestInit: { headers: { Authorization: `Bearer ${token}` } },
 });
@@ -23,43 +26,65 @@ const transport = new StreamableHTTPClientTransport(new URL(endpoint), {
 const textOf = (output: unknown, index: number): string =>
   ((output as { content?: Array<{ text?: string }> })?.content?.[index]?.text ?? "");
 
+const extractRoute = (output: unknown): { provider: string; tool?: string } | undefined => {
+  const meta = (output as { _meta?: { searchToolkit?: { route?: { provider?: unknown; tool?: unknown } } } })?._meta?.searchToolkit?.route;
+  if (meta && typeof meta.provider === "string") {
+    return { provider: meta.provider, ...(typeof meta.tool === "string" ? { tool: meta.tool } : {}) };
+  }
+  return parseRouteHeader(textOf(output, 0));
+};
+
+const callWithTimeout = (name: string, args: Record<string, unknown>) =>
+  client.callTool({ name, arguments: args }, undefined, { timeout: TIMEOUT_MS, signal: AbortSignal.timeout(TIMEOUT_MS) });
+
 try {
-  await client.connect(transport as unknown as Parameters<typeof client.connect>[0]);
-  const tools = await client.listTools();
+  await client.connect(
+    transport as unknown as Parameters<typeof client.connect>[0],
+    { timeout: TIMEOUT_MS, signal: AbortSignal.timeout(TIMEOUT_MS) },
+  );
+  const tools = await client.listTools(undefined, { timeout: TIMEOUT_MS, signal: AbortSignal.timeout(TIMEOUT_MS) });
   const toolNames = new Set(tools.tools.map((tool) => tool.name));
   if (tools.tools.length === 0) throw new Error("HTTP MCP server returned zero tools");
 
   const poolStatusVisible = toolNames.has("search_pool_status");
-  const status = poolStatusVisible
-    ? await client.callTool({ name: "search_pool_status", arguments: {} })
-    : undefined;
+  const status = poolStatusVisible ? await callWithTimeout("search_pool_status", {}) : undefined;
   if (status?.isError === true) {
     throw new Error(`search_pool_status failed: ${textOf(status, 0)}`);
   }
-  const structured = status ? JSON.parse(textOf(status, 0) || "{}") as Record<string, unknown> : undefined;
-  const warnings = Array.isArray(structured?.warnings) ? structured.warnings.length : null;
-
-  const imageSearch = await client.callTool({
-    name: "search_images",
-    arguments: { query: "Singapore Marina Bay skyline", limit: 1 },
-  });
-  if (imageSearch.isError === true) {
-    throw new Error(`search_images failed: ${textOf(imageSearch, 0) || "unknown error"}`);
-  }
-  let route: Record<string, unknown> | undefined;
-  try {
-    route = (JSON.parse(textOf(imageSearch, 0) || "{}") as { searchToolkitRoute?: Record<string, unknown> }).searchToolkitRoute;
-  } catch (error) {
-    throw new Error(`search_images returned non-JSON route header: ${textOf(imageSearch, 0).slice(0, 200)} (${String(error)})`);
-  }
-  const imageItems = (textOf(imageSearch, 1).match(/^\d+\. /gm) ?? []).length;
-  if (imageItems < 1) {
-    throw new Error(`search_images returned 0 items (route=${route ? `${String(route.provider)}/${String(route.tool)}` : "none"})`);
+  let warnings: number | null = null;
+  if (status) {
+    try {
+      const parsed = JSON.parse(textOf(status, 0) || "{}") as Record<string, unknown>;
+      warnings = Array.isArray(parsed.warnings) ? parsed.warnings.length : null;
+    } catch {
+      warnings = null;
+    }
   }
 
-  const invalidImageSearch = await client.callTool({
-    name: "search_images",
-    arguments: { query: "", limit: 9_999, bogusField: true },
+  let route: { provider: string; tool?: string } | undefined;
+  let imageItems: number | null = null;
+  if (!offlinePolicyOnly) {
+    const imageSearch = await callWithTimeout("search_images", {
+      query: "Singapore Marina Bay skyline",
+      limit: 1,
+    });
+    if (imageSearch.isError === true) {
+      throw new Error(`search_images failed: ${textOf(imageSearch, 0) || "unknown error"}`);
+    }
+    route = extractRoute(imageSearch);
+    if (!route) {
+      throw new Error(`search_images returned unrecognized route header: ${textOf(imageSearch, 0).slice(0, 200)}`);
+    }
+    imageItems = (textOf(imageSearch, 1).match(/^\d+\. /gm) ?? []).length;
+    if (imageItems < 1) {
+      throw new Error(`search_images returned 0 items (route=${route.provider}/${route.tool ?? "?"})`);
+    }
+  }
+
+  const invalidImageSearch = await callWithTimeout("search_images", {
+    query: "",
+    limit: 9_999,
+    bogusField: true,
   });
   if (invalidImageSearch.isError !== true) {
     throw new Error("Expected invalid search_images arguments to be rejected with isError=true");
@@ -68,27 +93,31 @@ try {
   let friendPolicyChecked: Record<string, boolean | null> | undefined;
   if (checkFriendPolicy) {
     friendPolicyChecked = { grokMaxDenied: null, linkupFlashAllowedByPolicy: null };
-    if (toolNames.has("grok_web_search")) {
-      const grokMax = await client.callTool({
-        name: "grok_web_search",
-        arguments: { query: "policy smoke check", depth: "max" },
-      });
-      const msg = textOf(grokMax, 0);
-      if (grokMax.isError !== true || !/not allowed for this token/i.test(msg)) {
-        throw new Error(`Expected friend grok_web_search(depth=max) denial, got: ${msg}`);
-      }
-      friendPolicyChecked.grokMaxDenied = true;
+    if (!toolNames.has("grok_web_search")) {
+      throw new Error("Expected friend policy token to expose grok_web_search");
     }
+    const grokMax = await callWithTimeout("grok_web_search", {
+      query: "policy smoke check",
+      depth: "max",
+    });
+    const grokMsg = textOf(grokMax, 0);
+    if (grokMax.isError !== true || !/not allowed for this token/i.test(grokMsg)) {
+      throw new Error(`Expected friend grok_web_search(depth=max) denial, got: ${grokMsg}`);
+    }
+    friendPolicyChecked.grokMaxDenied = true;
+
     const linkupTool = toolNames.has("linkup_search")
       ? "linkup_search"
       : toolNames.has("linkup_linkup_search")
         ? "linkup_linkup_search"
         : undefined;
     if (linkupTool) {
-      // Wrong query type fails AJV validation after policy checks, proving depth=flash is allowed with zero paid quota spent.
-      const linkupFlash = await client.callTool({
-        name: linkupTool,
-        arguments: { query: 123, depth: "flash" },
+      // Valid schema arguments pass AJV and policy checks, then trigger Linkup's local date-range validation with zero upstream quota spent.
+      const linkupFlash = await callWithTimeout(linkupTool, {
+        query: "policy smoke check",
+        depth: "flash",
+        fromDate: "2026-12-31",
+        toDate: "2026-01-01",
       });
       const msg = textOf(linkupFlash, 0);
       if (linkupFlash.isError !== true || /not allowed for this token/i.test(msg)) {
@@ -103,7 +132,7 @@ try {
     toolCount: tools.tools.length,
     warnings,
     poolStatusVisible,
-    imageRoute: route ? `${String(route.provider)}/${String(route.tool)}` : null,
+    imageRoute: route ? `${route.provider}/${route.tool ?? "?"}` : null,
     imageItems,
     inputValidation: true,
     ...(friendPolicyChecked ? { friendPolicyChecked } : {}),

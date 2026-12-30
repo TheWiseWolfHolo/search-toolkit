@@ -1,4 +1,5 @@
 import { DERIVED_KEY_PREFIX_PATTERNS } from "./providers/definitions.js";
+import { safeSlice } from "./shape.js";
 import type { ToolBinding } from "./types.js";
 
 export interface Route {
@@ -8,20 +9,27 @@ export interface Route {
 }
 
 const ROUTE_PREFIX = '{"searchToolkitRoute":';
+const COMPACT_ROUTE_RE = /^\[route [a-z0-9_+.-]+(?:\/[a-z0-9_.-]+)?(?: \| [^\r\n]+)?\]$/;
 
 export function result(value: unknown): unknown {
   return { content: [{ type: "text", text: JSON.stringify(value) }], structuredContent: value };
 }
 
 const KNOWN_SECRETS = new Set<string>();
+const KNOWN_CASE_INSENSITIVE_SECRETS = new Set<string>();
 let sortedKnownSecrets: string[] | undefined;
-const KNOWN_KEY_PREFIX = new RegExp(`\\b(?:${DERIVED_KEY_PREFIX_PATTERNS.join("|")})`, "g");
+let sortedCaseInsensitiveSecrets: string[] | undefined;
+const KNOWN_KEY_PREFIX = new RegExp(`\\b(?:${DERIVED_KEY_PREFIX_PATTERNS.join("|")}|jina_[A-Za-z0-9_-]{12,})`, "g");
 const BEARER_HEADER = /\b(Bearer\s+)[^\s"'`<>]+/gi;
+const BASIC_HEADER = /\b(Basic\s+)[A-Za-z0-9+/=]{12,}/gi;
+const JWT_TOKEN = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const HEADER_OR_JSON_SECRET = /((?:x-api-key|api[_-]?key|authorization|access[_-]?token)["']?\s*[:=]\s*["']?)(?!<redacted>)[A-Za-z0-9._:/+=-]{10,}(["']?)/gi;
 const SECRET_QUERY_PARAM = /([?&][a-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|key)=)[^&\s"'`<>]+/gi;
 const PLAIN_SNAKE_IDENTIFIER = /^[a-z]+(?:_[a-z]+)+$/;
 const SCREAMING_SNAKE_IDENTIFIER = /^[A-Z]{2,}(?:_[A-Z]{2,})+(?:_[0-9]{1,4})?$/;
 const PLAIN_KEBAB_SLUG = /^[a-z]+(?:-[a-z]+){2,}$/;
 const UUID_TOKEN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HEX_SECRET = /^[0-9a-f]{16,}$/i;
 
 function isSafeNonSecretToken(token: string): boolean {
   if (PLAIN_SNAKE_IDENTIFIER.test(token)) return true;
@@ -36,9 +44,10 @@ function isSafeNonSecretToken(token: string): boolean {
   return false;
 }
 
-/** Register configured key literals (and URL-encoded forms) so `redact()` always masks them regardless of shape. */
+/** Register configured key literals (and URL-encoded / case-insensitive hex/UUID forms) so `redact()` always masks them. */
 export function registerKnownSecrets(keys: Iterable<string>): void {
   let changed = false;
+  let ciChanged = false;
   for (const raw of keys) {
     const value = raw.trim();
     if (value.length >= 6 && !/^(?:env|file|hushkey):/i.test(value)) {
@@ -51,21 +60,45 @@ export function registerKnownSecrets(keys: Iterable<string>): void {
         KNOWN_SECRETS.add(encoded);
         changed = true;
       }
+      if (UUID_TOKEN.test(value) || HEX_SECRET.test(value)) {
+        const lower = value.toLowerCase();
+        if (!KNOWN_CASE_INSENSITIVE_SECRETS.has(lower)) {
+          KNOWN_CASE_INSENSITIVE_SECRETS.add(lower);
+          ciChanged = true;
+        }
+      }
     }
   }
   if (changed) sortedKnownSecrets = undefined;
+  if (ciChanged) sortedCaseInsensitiveSecrets = undefined;
 }
 
 /** Reset process-global known secrets (for isolated tests). */
 export function clearKnownSecretsForTest(): void {
   KNOWN_SECRETS.clear();
+  KNOWN_CASE_INSENSITIVE_SECRETS.clear();
   sortedKnownSecrets = undefined;
+  sortedCaseInsensitiveSecrets = undefined;
+}
+
+function replaceCaseInsensitiveLiteral(text: string, lowerNeedle: string, replacement: string): string {
+  const lower = text.toLowerCase();
+  let start = 0;
+  let index = lower.indexOf(lowerNeedle, start);
+  if (index === -1) return text;
+  let resultText = "";
+  while (index !== -1) {
+    resultText += text.slice(start, index) + replacement;
+    start = index + lowerNeedle.length;
+    index = lower.indexOf(lowerNeedle, start);
+  }
+  return resultText + text.slice(start);
 }
 
 /**
- * Hide configured secrets, bearer tokens, secret query parameters, known key
- * prefixes, and high-entropy key-like runs while preserving plain identifiers,
- * URL slugs, and UUID request IDs (configured UUID keys are still masked via KNOWN_SECRETS).
+ * Hide configured secrets, bearer/basic/JWT tokens, secret query parameters,
+ * header/JSON credential values, known key prefixes, and high-entropy runs
+ * while preserving plain identifiers, URL slugs, and non-configured UUID request IDs.
  */
 export function redact(text: string): string {
   let out = text;
@@ -75,15 +108,108 @@ export function redact(text: string): string {
       if (out.includes(secret)) out = out.split(secret).join("<redacted>");
     }
   }
+  if (KNOWN_CASE_INSENSITIVE_SECRETS.size > 0) {
+    sortedCaseInsensitiveSecrets ??= Array.from(KNOWN_CASE_INSENSITIVE_SECRETS).sort((a, b) => b.length - a.length);
+    for (const secret of sortedCaseInsensitiveSecrets) {
+      out = replaceCaseInsensitiveLiteral(out, secret, "<redacted>");
+    }
+  }
   return out
     .replace(BEARER_HEADER, "$1<redacted>")
+    .replace(BASIC_HEADER, "$1<redacted>")
+    .replace(JWT_TOKEN, "<redacted>")
+    .replace(HEADER_OR_JSON_SECRET, "$1<redacted>$2")
     .replace(SECRET_QUERY_PARAM, "$1<redacted>")
     .replace(KNOWN_KEY_PREFIX, "<redacted>")
     .replace(/[A-Za-z0-9_-]{24,}/g, (token) => (isSafeNonSecretToken(token) ? token : "<redacted>"));
 }
 
+/** Redact BEFORE truncating so secrets split across the slice boundary are never exposed. */
+export function redactSnippet(text: string, maxChars = 500): string {
+  const safe = redact(text);
+  return safe.length <= maxChars ? safe : safeSlice(safe, 0, maxChars);
+}
+
 export function cleanError(error: unknown): string {
-  return redact(error instanceof Error ? error.message : String(error)).slice(0, 500);
+  return redactSnippet(error instanceof Error ? error.message : String(error), 500);
+}
+
+/** Format a compact single-line text route header (used for compact rendering and parsing). */
+export function formatCompactRouteLine(route: Route, auto?: Record<string, unknown>): string {
+  const segments: string[] = [];
+  if (auto?.batch && typeof auto.batch === "object") {
+    const batch = auto.batch as { total?: number; succeeded?: number; partial?: string[]; failed?: unknown[] };
+    segments.push("route batch");
+    if (typeof auto.mode === "string") segments.push(auto.mode);
+    if (typeof auto.quality === "string" && auto.quality !== "balanced") segments.push(auto.quality);
+    const total = Number(batch.total ?? 0);
+    const ok = Number(batch.succeeded ?? 0);
+    const errCount = Array.isArray(batch.failed) ? batch.failed.length : 0;
+    const partialCount = Array.isArray(batch.partial) ? batch.partial.length : 0;
+    const parts = [`${ok}/${total} readable`];
+    if (partialCount) parts.push(`${partialCount} partial`);
+    if (errCount) parts.push(`${errCount} error`);
+    segments.push(parts.join(", "));
+  } else if (auto?.crossCheck && typeof auto.crossCheck === "object") {
+    const cc = auto.crossCheck as { routes?: Array<{ provider?: string }>; status?: string; corroborated?: number };
+    const providers = (cc.routes ?? []).map((r) => r.provider).filter(Boolean);
+    const head = providers.length >= 2 ? `route ${providers.join("+")}` : `route ${route.provider}/${route.tool}`;
+    segments.push(head);
+    if (typeof auto.mode === "string") {
+      segments.push(auto.modeInferred === true && auto.mode !== "general" ? `${auto.mode}(inferred)` : auto.mode);
+    }
+    if (typeof auto.quality === "string" && auto.quality !== "balanced") segments.push(auto.quality);
+    if (typeof auto.freshness === "string") segments.push(`freshness=${auto.freshness}`);
+    segments.push(`cross-check ${cc.status ?? "partial"} (${Number(cc.corroborated ?? 0)} corroborated)`);
+  } else {
+    segments.push(`route ${route.provider}/${route.tool}`);
+    if (typeof auto?.mode === "string") {
+      segments.push(auto.modeInferred === true && auto.mode !== "general" ? `${auto.mode}(inferred)` : auto.mode);
+    }
+    if (typeof auto?.quality === "string" && auto.quality !== "balanced") segments.push(auto.quality);
+    if (typeof auto?.freshness === "string") segments.push(`freshness=${auto.freshness}`);
+    if (typeof auto?.view === "string" && auto.view !== "content") segments.push(auto.view);
+    if (typeof auto?.find === "string" && auto.find) segments.push(`find="${auto.find.slice(0, 40)}"`);
+    if (auto?.page && typeof auto.page === "object") {
+      const page = auto.page as { status?: string; nextOffset?: number };
+      if (page.status && page.status !== "readable") segments.push(page.status);
+    }
+  }
+  if (typeof auto?.summaryNote === "string" && auto.summaryNote) segments.push(auto.summaryNote);
+  if (typeof auto?.cached === "string" && auto.cached) {
+    segments.push(auto.stale === true ? `stale cached ${auto.cached}` : `cached ${auto.cached}`);
+  }
+  if (Array.isArray(auto?.attempts)) {
+    const failed = (auto.attempts as Array<{ provider?: string; tool?: string; outcome?: string; status?: number }>)
+      .filter((a) => a.outcome && a.outcome !== "success" && a.outcome !== "skipped" && a.outcome !== "cancelled");
+    if (failed.length) {
+      segments.push(`tried ${failed.map((a) => `${a.provider ?? a.tool}:${a.status ?? a.outcome}`).join(",")}`);
+    }
+  }
+  return `[${segments.join(" | ")}]`;
+}
+
+/** Parse either compact `[route provider/tool | ...]` or legacy JSON route blocks into a Route. */
+export function parseRouteHeader(text: string): { provider: string; tool?: string } | undefined {
+  const trimmed = text.trim();
+  if (trimmed.startsWith(ROUTE_PREFIX)) {
+    try {
+      const parsed = JSON.parse(trimmed) as { searchToolkitRoute?: { provider?: unknown; tool?: unknown } };
+      const provider = typeof parsed.searchToolkitRoute?.provider === "string" ? parsed.searchToolkitRoute.provider : undefined;
+      const tool = typeof parsed.searchToolkitRoute?.tool === "string" ? parsed.searchToolkitRoute.tool : undefined;
+      return provider ? { provider, ...(tool ? { tool } : {}) } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (COMPACT_ROUTE_RE.test(trimmed)) {
+    const first = trimmed.slice(7, -1).split(" | ", 1)[0]?.trim() ?? "";
+    if (!first) return undefined;
+    const slash = first.indexOf("/");
+    if (slash > 0) return { provider: first.slice(0, slash), tool: first.slice(slash + 1) };
+    return { provider: first };
+  }
+  return undefined;
 }
 
 /**
@@ -191,8 +317,10 @@ export function attachRouteMetadata(
 export function isRouteContentBlock(value: unknown): boolean {
   if (!value || typeof value !== "object") return false;
   const block = value as Record<string, unknown>;
+  if (block.type !== "text" || typeof block.text !== "string") return false;
+  if (COMPACT_ROUTE_RE.test(block.text)) return true;
   // Checking the prefix first avoids parsing a large JSON body on every call.
-  if (block.type !== "text" || typeof block.text !== "string" || !block.text.startsWith(ROUTE_PREFIX)) return false;
+  if (!block.text.startsWith(ROUTE_PREFIX)) return false;
   try {
     const parsed = JSON.parse(block.text) as Record<string, unknown>;
     return Boolean(parsed.searchToolkitRoute && typeof parsed.searchToolkitRoute === "object");

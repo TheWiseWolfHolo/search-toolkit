@@ -175,10 +175,10 @@ function attachAccount(selection: KeySelection, config: ProviderConfig): KeySele
 export function failureFlags(error: unknown, context?: Parameters<typeof classifyFailure>[1]): { exhausted?: true; planLimit?: true; nonKeyError?: true } {
   const { kind, benchKey } = classifyFailure(error, context);
   if (error instanceof ProviderFaultError && !benchKey) return { nonKeyError: true };
-  if (kind === "target_page" || kind === "invalid_request" || kind === "policy_block" || kind === "shared_rate_limit") {
+  if (kind === "target_page" || kind === "invalid_request" || kind === "adapter_contract" || kind === "policy_block" || kind === "shared_rate_limit") {
     return { nonKeyError: true };
   }
-  if (kind === "quota_exhausted") return { exhausted: true };
+  if (kind === "quota_exhausted" || kind === "account_exhausted") return { exhausted: true };
   if (kind === "plan_limit") return { planLimit: true };
   return {};
 }

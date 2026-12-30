@@ -510,7 +510,9 @@ export async function readLimitedText(
     if (Buffer.byteLength(text, "utf8") > maxBytes) {
       if (throwOnLimit) throw new HttpError(`HTTP 502: response body exceeded ${maxBytes}-byte limit`, 502, undefined, { noKeyRetry: response.ok });
       options.onTruncated?.();
-      return Buffer.from(text, "utf8").subarray(0, maxBytes).toString("utf8");
+      // Stream-decode bounded bytes so multi-byte UTF-8 sequences cut at maxBytes never inject U+FFFD.
+      const clipped = Buffer.from(text, "utf8").subarray(0, maxBytes);
+      return new TextDecoder().decode(clipped, { stream: true });
     }
     return text;
   }
@@ -531,7 +533,8 @@ export async function readLimitedText(
           throw new HttpError(`HTTP 502: response body exceeded ${maxBytes}-byte limit`, 502, undefined, { noKeyRetry: response.ok });
         }
         options.onTruncated?.();
-        text += decoder.decode(kept, { stream: false });
+        // Keep `{ stream: true }` so any split trailing UTF-8 byte sequence is discarded cleanly instead of U+FFFD.
+        text += decoder.decode(kept, { stream: true });
         return text;
       }
       text += decoder.decode(value, { stream: true });
