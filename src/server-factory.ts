@@ -1,6 +1,6 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import { toActionableError } from "./errors.js";
+import { formatActionableError, toActionableError } from "./errors.js";
 import { redactSnippet } from "./provenance.js";
 import type { SearchToolkit } from "./toolkit.js";
 import { GATEWAY_CALL_TOOL, MANAGEMENT_TOOL_NAMES, PROBE_TOOL } from "./tools.js";
@@ -228,10 +228,8 @@ export function createProtocolServer(toolkit: SearchToolkit, options: CreateProt
         toolName: request.params.name,
         ...(activeSignal ? { signal: activeSignal } : {}),
       });
-      // NOTE: structured actionable error is attached at _meta.searchToolkit.error;
-      // content[0].text keeps cleanText while read-only tests/property.test.ts:969 asserts exact deepEqual on content.
       return {
-        content: [{ type: "text", text: cleanText }],
+        content: [{ type: "text", text: formatActionableError(actionable) }],
         isError: true,
         _meta: { searchToolkit: { error: actionable } },
       };

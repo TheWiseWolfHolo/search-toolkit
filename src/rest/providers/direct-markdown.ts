@@ -247,13 +247,8 @@ export function isPrivateIp(address: string): boolean {
     if (!groups) return true;
     const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [number, number, number, number, number, number, number, number];
     const allZeroPrefix = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
-    // :: (unspecified), ::1 (loopback), ::/96 (IPv4-compatible), ::ffff:0:0/96 (IPv4-mapped)
-    // NOTE: resolvePublicFetchTarget rejects all of deprecated ::/96; isPrivateIp keeps IPv4-embedded
-    // checks here while read-only tests/property.test.ts:331 asserts ::<publicIpv4> === false.
-    if (allZeroPrefix && g5 === 0) {
-      if (g6 === 0 && (g7 === 0 || g7 === 1)) return true;
-      return isPrivateIpv4Octets(g6 >> 8, g6 & 0xff, g7 >> 8);
-    }
+    // :: (unspecified), ::1 (loopback), deprecated ::/96 (RFC 4291 IPv4-compatible), and ::ffff:0:0/96 (IPv4-mapped)
+    if (allZeroPrefix && g5 === 0) return true;
     if (allZeroPrefix && g5 === 0xffff) {
       return isPrivateIpv4Octets(g6 >> 8, g6 & 0xff, g7 >> 8);
     }

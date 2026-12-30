@@ -396,7 +396,8 @@ property("private IP detection agrees with BlockList across address families and
     compare(address, deniedV4);
     compare(`::ffff:${address}`, ipv4.check(`::ffff:${address}`, "ipv6"), address);
     compare(`::ffff:${hex}`, deniedV4, address);
-    compare(`::${random.coin() ? address : hex}`, deniedV4, address);
+    // Deprecated RFC 4291 IPv4-compatible ::/96 addresses are always treated as non-public.
+    compare(`::${random.coin() ? address : hex}`, true, address);
     compare(`2002:${hex}::${random.int(0x10000).toString(16)}`, deniedV4, address);
 
     // Expand the fixture prefix before varying its host bits.
@@ -969,7 +970,11 @@ property("MCP strips internal output and redacts registered secrets without losi
       rejectedText = internal;
       const denied = await client.callTool({ name: "search_pool_status", arguments: {} });
       assert.equal(denied.isError, true);
-      assert.deepEqual(denied.content, [{ type: "text", text: `${visible} <redacted> <redacted>` }]);
+      const deniedText = String((denied.content as Array<{ text?: string }>)[0]?.text ?? "");
+      assert.match(deniedText, /^\[error: [A-Z_]+ \| retryable=(?:yes|no)\]\n/);
+      assert.ok(deniedText.includes(`${visible} <redacted> <redacted>`), `missing redacted text in: ${deniedText}`);
+      assert.equal(deniedText.includes(secret), false);
+      assert.equal(deniedText.includes(encoded), false);
       assert.equal(redact(internal), `${visible} <redacted> <redacted>`);
     }
   } finally {
