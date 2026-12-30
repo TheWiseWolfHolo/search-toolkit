@@ -465,3 +465,85 @@ test("Brave extracts profile.long_name + infobox/faq, filters empty imageUrl, an
     globalThis.fetch = originalFetch;
   }
 });
+
+test("Brave propagates passive monthly quota to same-account siblings with the original selection.selectedAt timestamp", async () => {
+  const originalFetch = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-brave-sibling-ts-"));
+  const rotation = new RotationStore(join(dir, "state.db"));
+  const config = {
+    enabled: true,
+    auto: ["search"] as Array<"search">,
+    keys: ["brave-acct-key-0", "brave-acct-key-1"],
+    keyMeta: [{ account: "brave-org" }, { account: "brave-org" }],
+    integration: { kind: "rest" as const, adapter: "brave" as const },
+  };
+
+  let releaseSlowFirst!: () => void;
+  const slowFirstStarted = new Promise<void>((resolve) => {
+    globalThis.fetch = async (_input, init) => {
+      const token = new Headers(init?.headers).get("X-Subscription-Token");
+      if (token === "brave-acct-key-0") {
+        resolve();
+        await new Promise<void>((done) => { releaseSlowFirst = done; });
+        return new Response(JSON.stringify({
+          web: { results: [{ title: "Older Slow", url: "https://older.example/", description: "slow" }] },
+        }), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-RateLimit-Remaining": "1, 1500",
+            "X-RateLimit-Limit": "1, 2000",
+          },
+        });
+      }
+      return new Response(JSON.stringify({
+        web: { results: [{ title: "Newer Fast", url: "https://newer.example/", description: "fast" }] },
+      }), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "X-RateLimit-Remaining": "1, 1490",
+          "X-RateLimit-Limit": "1, 2000",
+        },
+      });
+    };
+  });
+
+  try {
+    const provider = new RestProvider("brave", config, rotation, new BraveAdapter());
+    const web = provider.bindings().find((b) => b.upstreamName === "brave_web_search")!;
+
+    // Start slot 0 first (selected earlier, returns stale remaining=1500 later).
+    const slowFirst = web.call({ query: "first" });
+    await slowFirstStarted;
+
+    // Wait briefly so slot 1 gets a strictly newer selectedAt, then complete slot 1 first (remaining=1490).
+    await new Promise((r) => setTimeout(r, 15));
+    await web.call({ query: "second" });
+
+    const midRows = rotation.database()
+      .prepare("SELECT fp, monthly_requests_remaining, monthly_requests_checked_at FROM key_state WHERE provider = 'brave' ORDER BY fp")
+      .all() as Array<{ fp: string; monthly_requests_remaining: number; monthly_requests_checked_at: number }>;
+    assert.equal(midRows.length, 2);
+    assert.equal(midRows[0]?.monthly_requests_checked_at, midRows[1]?.monthly_requests_checked_at,
+      "same-account sibling must share identical monthly_requests_checked_at");
+    assert.equal(midRows[0]?.monthly_requests_remaining, 1490);
+    assert.equal(midRows[1]?.monthly_requests_remaining, 1490);
+
+    // Now finish the earlier slow slot 0 call; its older selectedAt must NOT overwrite slot 1's newer 1490 reading.
+    releaseSlowFirst();
+    await slowFirst;
+
+    const finalRows = rotation.database()
+      .prepare("SELECT fp, monthly_requests_remaining, monthly_requests_checked_at FROM key_state WHERE provider = 'brave' ORDER BY fp")
+      .all() as Array<{ fp: string; monthly_requests_remaining: number; monthly_requests_checked_at: number }>;
+    assert.equal(finalRows[0]?.monthly_requests_remaining, 1490);
+    assert.equal(finalRows[1]?.monthly_requests_remaining, 1490);
+    assert.equal(finalRows[0]?.monthly_requests_checked_at, midRows[0]?.monthly_requests_checked_at);
+    assert.equal(finalRows[1]?.monthly_requests_checked_at, midRows[1]?.monthly_requests_checked_at);
+  } finally {
+    globalThis.fetch = originalFetch;
+    rotation.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

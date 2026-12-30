@@ -40,6 +40,12 @@ function Get-Sha256Hex([string]$Path) {
   } finally { $sha.Dispose() }
 }
 
+function Normalize-InstallPath([string]$Path) {
+  if ([string]::IsNullOrWhiteSpace($Path)) { return "" }
+  try { return [IO.Path]::GetFullPath($Path.Trim()).TrimEnd('\') }
+  catch { return "" }
+}
+
 function Find-RunningInstallProcesses([string]$TargetDir) {
   Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object {
     $_.CommandLine -and $_.CommandLine.Replace('/', '\').IndexOf("$TargetDir\dist\src\", [StringComparison]::OrdinalIgnoreCase) -ge 0
@@ -146,12 +152,33 @@ try {
     throw "Installation failed. $failure"
   }
   if ($backedUp) { Write-Host "[search-toolkit] Previous installation kept at $backupDir" }
-  $prevBackups = @(
+  $normalizedBackupDir = Normalize-InstallPath $backupDir
+  $olderBackups = @(
     Get-ChildItem -LiteralPath $parentDir -Directory -Force |
-      Where-Object { $_.Name -match '^\.SearchToolkit\.prev-[a-f0-9]{32}$' } |
+      Where-Object {
+        if ($_.Name -notmatch '^\.SearchToolkit\.prev-[a-f0-9]{32}$') { return $false }
+        if (($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        $candidatePath = Normalize-InstallPath $_.FullName
+        if (-not $candidatePath -or [string]::Equals($candidatePath, $normalizedBackupDir, [StringComparison]::OrdinalIgnoreCase)) {
+          return $false
+        }
+        $candidateReceiptPath = Join-Path $_.FullName "installation.json"
+        if (-not (Test-Path -LiteralPath $candidateReceiptPath -PathType Leaf)) { return $false }
+        try {
+          $candidateReceiptItem = Get-Item -LiteralPath $candidateReceiptPath -Force
+          if (($candidateReceiptItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+          $candidateReceipt = Get-Content -LiteralPath $candidateReceiptPath -Raw | ConvertFrom-Json
+          $candidateInstallDir = Normalize-InstallPath ([string]$candidateReceipt.installDir)
+          return (-not [string]::IsNullOrEmpty($candidateInstallDir)) -and
+            [string]::Equals($candidateInstallDir, $InstallDir, [StringComparison]::OrdinalIgnoreCase)
+        } catch {
+          return $false
+        }
+      } |
       Sort-Object LastWriteTimeUtc -Descending
   )
-  foreach ($oldBackup in ($prevBackups | Select-Object -Skip 2)) {
+  $keepOlderCount = if ($backedUp) { 1 } else { 2 }
+  foreach ($oldBackup in ($olderBackups | Select-Object -Skip $keepOlderCount)) {
     Remove-Item -LiteralPath $oldBackup.FullName -Recurse -Force
   }
 } finally {

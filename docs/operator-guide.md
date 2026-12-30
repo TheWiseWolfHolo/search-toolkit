@@ -246,7 +246,7 @@ Supported policy fields (strict allowlist): `hash`, `role`, `profile`, `routingP
 | --- | --- |
 | `search-toolkit config validate [--strict]` | Validate `providers.json` syntax, options, secret ref syntax and policy constraints (`--strict` turns warnings/notes into failure) |
 | `search-toolkit doctor` | Offline/local diagnostic check of config, SQLite state, HushKey reachability and provider readiness |
-| `search-toolkit state gc` | Prune expired cache rows, expired pagination cursors, old settled Monid runs and compact state |
+| `search-toolkit state gc [--dry-run]` | Remove obsolete state rows for removed providers and expired `fetch_cursors` while preserving pending Monid records (supports `--dry-run`) |
 | `search-toolkit monid reconcile` | Inspect and reconcile unresolved `SUBMITTING` / `UNKNOWN` entries in `monid_runs` under the original workspace |
 | `search-toolkit reset <provider> [slot]` / `reset --all --include-health` | Clear key cooldowns/exhaustion (and optionally reset provider EWMA health and hedge-loss state across all providers) |
 | `search-toolkit quota [provider] [--slot n] [--verbose] [--force]` | Read balances per slot or billing account |
@@ -258,8 +258,8 @@ Consistent CLI exit codes:
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Success |
-| `1` | Upstream or runtime error (`UPSTREAM_ERROR`) |
-| `2` | Invalid arguments, usage error, or config validation failure (`INVALID_ARGUMENT`, `CONFIG_ERROR`) |
+| `1` | Upstream or runtime error (`UPSTREAM_ERROR`), including partial failures in `quota`, `probe`, or `monid reconcile` |
+| `2` | Invalid arguments, usage error, config validation failure, or failed `doctor` checks (`INVALID_ARGUMENT`, `CONFIG_ERROR`) |
 | `3` | Rate limit, quota exhaustion, or pool exhausted (`RATE_LIMITED`, `QUOTA_EXHAUSTED`, `POOL_EXHAUSTED`) |
 | `4` | Target page blocked or policy refusal (`TARGET_BLOCKED`, `POLICY_BLOCKED`) |
 | `5` | Authentication or HushKey secret unavailability (`AUTH_OR_SECRET_ERROR`) |

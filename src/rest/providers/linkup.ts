@@ -449,25 +449,30 @@ export class LinkupAdapter implements RestAdapter {
         timeoutMs: timeoutOf(config, 30_000),
         signal: context?.signal,
         providerLabel: "Linkup",
-        guardNetworkDropAsUnknownAcceptance: true,
+        guardNetworkDropAsUnknownAcceptance: { stopProviderFailover: true },
         classifyHttpError: (ctx) => mapLinkupHttpError(ctx, false),
       },
     );
 
-    const id = stringValue(res.id) ?? "";
+    const id = stringValue(res.id)?.trim() || stringValue(res.researchId)?.trim() || "";
+    if (!id) {
+      throw new ProviderFaultError(
+        "Linkup research response did not include a verifiable task id; upstream acceptance is unknown",
+        { scope: "provider", acceptance: "unknown", status: 502, maxKeyRetries: 0, stopProviderFailover: true },
+      );
+    }
     const status = stringValue(res.status) ?? "pending";
-    const text = id
-      ? formatJobStarted({
-          label: "Linkup research task",
-          id,
-          statusTool: "linkup_research_status",
-          status,
-          extraLines: ["Poll at most once per second."],
-        })
-      : `Linkup research task started with status "${status}".`;
+    const text = formatJobStarted({
+      label: "Linkup research task",
+      id,
+      statusTool: "linkup_research_status",
+      status,
+      extraLines: ["Poll at most once per second."],
+    });
     return {
       text,
       ...res,
+      id,
     };
   }
 

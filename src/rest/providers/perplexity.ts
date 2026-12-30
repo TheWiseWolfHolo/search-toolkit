@@ -20,7 +20,7 @@ import {
 import { interleaveBuckets, validateIsoCalendarDate, validateRfc3339 } from "../schema.js";
 
 const PERPLEXITY_ROOT = "https://api.perplexity.ai";
-const PERPLEXITY_SUFFIXES = ["/v1/context", "/search"] as const;
+const PERPLEXITY_SUFFIXES = ["/v1/context", "/v1/search", "/context", "/search", "/v1"] as const;
 const SEARCH_MAX_RESULTS_PEOPLE = 50;
 const SEARCH_MAX_RESULTS_STANDARD = 20;
 const SEARCH_MAX_QUERIES = 5;

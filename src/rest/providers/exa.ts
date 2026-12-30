@@ -169,11 +169,43 @@ function requestedMaxCharsFrom(option: true | Record<string, unknown> | undefine
   return option && option !== true ? numberValue(option.maxCharacters) : undefined;
 }
 
+function canonicalEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, index) => canonicalEqual(item, b[index]));
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const aKeys = Object.keys(a).filter((key) => a[key] !== undefined);
+    const bKeys = Object.keys(b).filter((key) => b[key] !== undefined);
+    if (aKeys.length !== bKeys.length) return false;
+    return aKeys.every((key) => Object.hasOwn(b, key) && canonicalEqual(a[key], b[key]));
+  }
+  return false;
+}
+
+function assertNoConflictingExaContentAliases(args: Record<string, unknown>, rawContents: Record<string, unknown>): void {
+  for (const field of [
+    "maxAgeHours", "text", "highlights", "summary", "livecrawl", "livecrawlTimeout", "snapshotAsOf", "extras",
+  ] as const) {
+    if (args[field] === undefined || !Object.hasOwn(rawContents, field) || rawContents[field] === undefined) continue;
+    const topVal = typeof args[field] === "string" ? (args[field] as string).trim() : args[field];
+    const nestedVal = typeof rawContents[field] === "string" ? (rawContents[field] as string).trim() : rawContents[field];
+    if (!canonicalEqual(topVal, nestedVal)) {
+      throw new InvalidRequestError(
+        `exa_search received conflicting top-level "${field}" and "contents.${field}" values; specify only one or use identical values`,
+      );
+    }
+  }
+}
+
 function buildExaSearchContents(args: Record<string, unknown>, isLite: boolean): {
   contents?: Record<string, unknown>;
   itemMaxChars: number;
 } {
   const rawContents = isPlainObject(args.contents) ? args.contents : {};
+  assertNoConflictingExaContentAliases(args, rawContents);
   const explicitContentChoice = [
     "contents", "highlights", "text", "summary", "enableHighlights",
     "highlightsMaxCharacters", "textMaxCharacters", "maxCharacters",
@@ -356,7 +388,7 @@ function collectAgentGroundingCitations(output: Record<string, unknown>): Array<
 }
 
 function formatAgentRunPayload(data: Record<string, unknown>, fallbackId?: string): Record<string, unknown> {
-  const id = stringValue(data.id) ?? fallbackId ?? "";
+  const id = stringValue(data.id)?.trim() || stringValue(data.runId)?.trim() || fallbackId?.trim() || "";
   const status = stringValue(data.status) ?? "unknown";
   const output = isPlainObject(data.output) ? data.output : undefined;
   const outputText = output ? stringValue(output.text)?.trim() : undefined;
@@ -911,9 +943,19 @@ export class ExaAdapter implements RestAdapter {
       this.endpoint(config, "/agent/runs"),
       { "x-api-key": key },
       body,
-      this.httpOptions(timeoutOf(config, 30_000), context?.signal),
+      {
+        ...this.httpOptions(timeoutOf(config, 30_000), context?.signal),
+        guardNetworkDropAsUnknownAcceptance: { stopProviderFailover: true },
+      },
     );
-    return formatAgentRunPayload(data);
+    const id = stringValue(data.id)?.trim() || stringValue(data.runId)?.trim() || "";
+    if (!id) {
+      throw new ProviderFaultError(
+        "Exa agent run response did not include a verifiable run id; upstream acceptance is unknown",
+        { scope: "provider", acceptance: "unknown", status: 502, maxKeyRetries: 0, stopProviderFailover: true },
+      );
+    }
+    return formatAgentRunPayload(data, id);
   }
 
   private async callAgentRunStatus(

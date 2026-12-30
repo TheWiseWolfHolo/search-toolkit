@@ -524,6 +524,9 @@ export function parseLoopbackHushkeyUrl(raw: unknown, label = "secrets.hushkeyUr
   if (!LOOPBACK_HUSHKEY_HOSTS.has(parsed.hostname)) {
     throw new Error(`${label} must use a loopback host (127.0.0.1, localhost, or [::1])`);
   }
+  if (parsed.search || parsed.hash || raw.includes("?") || raw.includes("#")) {
+    throw new Error(`${label} must not contain query parameters or a fragment`);
+  }
   return parsed;
 }
 

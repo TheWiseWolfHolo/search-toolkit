@@ -848,3 +848,94 @@ test("CLI quota formats account-level rows (row.account, slot === null, and bill
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("CLI monid reconcile resolves env: and file: credentials and warns on unmatched pending receipts", async (t) => {
+  const { dir, path, statePath, config, doc } = fixture(t, {
+    monid: {
+      enabled: true,
+      auto: [],
+      keys: ["env:CLI_MONID_ENV_KEY", "file:monid.key"],
+      integration: { kind: "rest", adapter: "monid" },
+    },
+  });
+  writeFileSync(join(dir, "monid.key"), "cli-file-monid-secret\n");
+  const store = new RotationStore(statePath);
+  try {
+    const db = store.database();
+    db.exec(`CREATE TABLE monid_runs (
+      operation TEXT PRIMARY KEY, key_ref TEXT, tool TEXT, digest TEXT, state TEXT, run_id TEXT,
+      reported_micros INTEGER, created_at INTEGER, updated_at INTEGER
+    )`);
+    db.prepare(`INSERT INTO monid_runs VALUES
+      ('op-env', ?, 'monid_tinyfish_search', 'd1', 'RUNNING', 'run-env', NULL, 1, 1),
+      ('op-file', ?, 'monid_tinyfish_search', 'd2', 'RUNNING', 'run-file', NULL, 1, 1),
+      ('op-orphan', ?, 'monid_tinyfish_search', 'd3', 'RUNNING', 'run-orphan', NULL, 1, 1)`)
+      .run(keyFingerprint("cli-env-monid-secret"), keyFingerprint("cli-file-monid-secret"), keyFingerprint("unconfigured-monid-secret"));
+
+    const mockScript = `
+      const auth = init.headers.Authorization;
+      if (url === "https://api.monid.ai/v1/runs/run-env" && auth === "Bearer cli-env-monid-secret") {
+        return Response.json({ runId: "run-env", status: "COMPLETED", tag: "search-op-env",
+          provider: "tinyfish", endpoint: "/free/search",
+          billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } });
+      }
+      if (url === "https://api.monid.ai/v1/runs/run-file" && auth === "Bearer cli-file-monid-secret") {
+        return Response.json({ runId: "run-file", status: "COMPLETED", tag: "search-op-file",
+          provider: "tinyfish", endpoint: "/free/search",
+          billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } });
+      }
+      throw new Error("unexpected request " + url);
+    `;
+    const env = { CLI_MONID_ENV_KEY: "cli-env-monid-secret" };
+    const result = await runCli(["monid", "reconcile", ...config, "--json"], { env, nodeArgs: mockFetch(mockScript) });
+    assert.equal(result.code, 0, result.stderr);
+    const parsed = JSON.parse(result.stdout) as {
+      reconciled: number;
+      pending: Array<{ run_id: string }>;
+      errors: number;
+      unmatchedPending?: number;
+      warning?: string;
+    };
+    assert.equal(parsed.reconciled, 2);
+    assert.equal(parsed.errors, 0);
+    assert.deepEqual(parsed.pending.map((row) => row.run_id), ["run-orphan"]);
+    assert.equal(parsed.unmatchedPending, 1);
+    assert.match(parsed.warning ?? "", /no configured Monid key matches/i);
+
+    // Non-JSON mode prints warning on stderr for unmatched pending receipt.
+    const human = await runCli(["monid", "reconcile", ...config], { env, nodeArgs: mockFetch('throw new Error("no network expected");') });
+    assert.equal(human.code, 0);
+    assert.match(human.stdout, /Monid: 0 reconciled, 1 pending, 0 errors/);
+    assert.match(human.stderr, /warning:.*1 pending Monid receipt/i);
+
+    // Disabled monid emits clear warning mentioning provider is not enabled.
+    writeFileSync(path, JSON.stringify({ ...doc, providers: {
+      monid: { enabled: false, auto: [], keys: ["env:CLI_MONID_ENV_KEY"], integration: { kind: "rest", adapter: "monid" } },
+    } }));
+    const disabled = await runCli(["monid", "reconcile", ...config, "--json"], { env });
+    assert.equal(disabled.code, 0, disabled.stderr);
+    assert.match(JSON.parse(disabled.stdout).warning ?? "", /not enabled/i);
+  } finally {
+    store.close();
+  }
+});
+
+test("CLI early --json detection honors --json=true/1/yes on parse-time errors and stops at --", async () => {
+  for (const jsonFlag of ["--json=true", "--json=1", "--json=yes", "--json=TRUE"]) {
+    assertCliError(await runCli(["search", "q", "--bogus", jsonFlag]), 2, "INVALID_ARGUMENT");
+    assertCliError(await runCli(["unknown-cmd", jsonFlag]), 2, "INVALID_ARGUMENT");
+  }
+
+  // --json=false and --json after `--` must emit plain text errors, not JSON envelopes.
+  for (const args of [
+    ["search", "q", "--bogus", "--json=false"],
+    ["search", "q", "--bogus", "--", "--json"],
+    ["search", "q", "--bogus", "--", "--json=true"],
+  ]) {
+    const res = await runCli(args);
+    assert.equal(res.code, 2);
+    assert.equal(res.stdout, "");
+    assert.match(res.stderr, /Unknown option --bogus/);
+    assert.throws(() => JSON.parse(res.stderr), "stderr should be plain text, not JSON");
+  }
+});

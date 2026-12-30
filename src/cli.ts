@@ -85,8 +85,18 @@ const COMMAND_SPECS: Record<string, CommandFlagSpec> = {
 
 class ConfigError extends Error {}
 
+function detectEarlyJsonFlag(argv: readonly string[]): boolean {
+  let enabled = false;
+  for (const token of argv) {
+    if (token === "--") break;
+    if (/^--json(?:=(?:true|1|yes))?$/i.test(token)) enabled = true;
+    else if (/^--json=(?:false|0|no)$/i.test(token)) enabled = false;
+  }
+  return enabled;
+}
+
 const rawArgv = process.argv.slice(2);
-let jsonErrors = rawArgv.includes("--json");
+let jsonErrors = detectEarlyJsonFlag(rawArgv);
 try {
   const { command, explicitCommand, positional, flags } = parseCliArgv(rawArgv);
   jsonErrors = flags.has("json");
@@ -366,20 +376,38 @@ async function resolveKeys(config: ToolkitConfig, providers: string[], allowPart
   }
 }
 
-async function reconcile(config: ToolkitConfig, options: Flags): Promise<void> {
-  const { hasUnresolvedHushkeyRef, isUnresolvedSecretRef } = await import("./secrets.js");
+async function reconcile(path: string, options: Flags): Promise<void> {
+  const config = offlineConfig(path);
+  const { isUnresolvedSecretRef } = await import("./secrets.js");
   const monid = config.providers.monid;
-  if (hasUnresolvedHushkeyRef(monid)) await resolveKeys(config, ["monid"]);
+  if (monid?.enabled) {
+    await resolvePoolKeys(config, dirname(resolve(path)), ["monid"], undefined, false);
+  }
   const keys = monid?.enabled ? monid.keys.filter((key) => !isUnresolvedSecretRef(key)) : [];
   registerKnownSecrets(keys);
-  const { RotationStore } = await import("./rotation.js");
+  const { keyFingerprint, RotationStore } = await import("./rotation.js");
   const { listPendingMonidRuns, reconcileMonidRuns } = await import("./monid-run.js");
   const rotation = new RotationStore(config.statePath);
   try {
     const db = rotation.database();
     const report = keys.length ? await reconcileMonidRuns(db, keys) : { reconciled: 0, pending: listPendingMonidRuns(db), errors: 0 };
-    if (options.has("json")) console.log(JSON.stringify(report, null, 2));
-    else console.log(`Monid: ${report.reconciled} reconciled, ${report.pending.length} pending, ${report.errors} errors`);
+    const keyFingerprints = new Set(keys.filter((key) => key.trim()).map((key) => keyFingerprint(key)));
+    const unmatchedPending = report.pending.filter((row) => !keyFingerprints.has(row.key_ref));
+    const warning = unmatchedPending.length
+      ? !monid?.enabled
+        ? `${unmatchedPending.length} pending Monid receipt(s) could not be reconciled because provider "monid" is not enabled in ${path}.`
+        : `${unmatchedPending.length} pending Monid receipt(s) could not be reconciled because no configured Monid key matches their key fingerprint.`
+      : undefined;
+    if (options.has("json")) {
+      console.log(JSON.stringify(
+        warning ? { ...report, unmatchedPending: unmatchedPending.length, warning } : report,
+        null,
+        2,
+      ));
+    } else {
+      console.log(`Monid: ${report.reconciled} reconciled, ${report.pending.length} pending, ${report.errors} errors`);
+      if (warning) console.error(`warning: ${warning}`);
+    }
     if (report.errors) process.exitCode = 1;
   } finally {
     rotation.close();
@@ -596,7 +624,7 @@ async function run(name: string, args: string[], options: Flags, profile?: Toolk
       return gc(offlineConfig(path), options);
     case "monid":
       if (args.length !== 1 || args[0] !== "reconcile") usage(name);
-      return reconcile(offlineConfig(path), options);
+      return reconcile(path, options);
     case "reset":
       if (options.has("all") ? args.length : !args[0] || args.length > 2) usage(name);
       return runStateCommand(name, path, args, options);

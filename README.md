@@ -30,7 +30,7 @@ The router applies tool permissions, domain and time constraints, recent failure
 | Capability | Available integrations |
 | --- | --- |
 | Search and grounding | Keenable, Exa, Perplexity, Parallel, Brave, You.com, Octen, Tavily, DeepSeek, TinyFish, Serper, Querit and Jina (all native REST; legacy MCP remains supported) |
-| Reading and verticals | Direct Markdown, Firecrawl, LinkUp and AnySearch (native REST), plus native batch readers above |
+| Reading and verticals | Direct Markdown, Firecrawl and LinkUp (native REST), AnySearch (remote MCP), plus native batch readers above |
 | Additional channels | Vercel AI Gateway for DeepSeek and Parallel Fast, optional keyless Keenable, Parallel, You.com, Tavily and Firecrawl |
 | Monid | Six fixed operations for TinyFish, Keenable, YouTube and X. Only the two TinyFish operations are eligible for automatic selection. |
 | Explicit requests | Grok Web/X, Doubao, answer/synthesis tools, research, crawl and job tools |

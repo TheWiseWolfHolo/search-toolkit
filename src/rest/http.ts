@@ -75,7 +75,7 @@ function normalizeFetchSignalError(
     if (guardEnabled) {
       return new ProviderFaultError(
         `${label} timed out after ${timeoutMs}ms; upstream acceptance is unknown`,
-        { scope: "provider", acceptance: "unknown", status: 504, stopProviderFailover: stopFailover },
+        { scope: "provider", acceptance: "unknown", status: 504, maxKeyRetries: 0, stopProviderFailover: stopFailover },
       );
     }
     const timeoutErr = new Error(`${label} timed out after ${timeoutMs}ms`);
@@ -86,7 +86,7 @@ function normalizeFetchSignalError(
     const msg = error instanceof Error ? redact(error.message) : redact(String(error));
     return new ProviderFaultError(
       `${providerLabel ?? "Provider"} connection dropped (${msg}); upstream acceptance is unknown`,
-      { scope: "gateway", acceptance: "unknown", stopProviderFailover: stopFailover },
+      { scope: "gateway", acceptance: "unknown", maxKeyRetries: 0, stopProviderFailover: stopFailover },
     );
   }
   return error instanceof Error ? error : new Error(String(error));
@@ -422,6 +422,9 @@ export async function postProviderSse(
     }
     flushEvent();
     return { sawDone, eventCount };
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
   } finally {
     reader.releaseLock();
   }

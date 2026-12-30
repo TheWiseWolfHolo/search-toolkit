@@ -1,5 +1,5 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { HttpError, InvalidRequestError, TargetPageError } from "../../errors.js";
+import { HttpError, InvalidRequestError, ProviderFaultError, TargetPageError } from "../../errors.js";
 import { extractPageStatus } from "../../fetching.js";
 import { redact } from "../../provenance.js";
 import type {
@@ -599,13 +599,21 @@ export class TavilyAdapter implements RestAdapter {
         timeoutMs: timeoutOf(config, defaultTimeoutMs),
         signal: context?.signal,
         providerLabel: "Tavily",
+        guardNetworkDropAsUnknownAcceptance: { stopProviderFailover: true },
       });
     } catch (error) {
       rethrowTargetUnsupported(error, "Tavily Crawl");
     }
 
+    if (!Array.isArray(data.results)) {
+      throw new ProviderFaultError(
+        "Tavily crawl response did not include a verifiable results payload; upstream acceptance is unknown",
+        { scope: "provider", acceptance: "unknown", status: 502, maxKeyRetries: 0, stopProviderFailover: true },
+      );
+    }
+
     const baseUrl = stringValue(data.base_url)?.trim() ?? url;
-    const rawResults = Array.isArray(data.results) ? data.results.map(objectRecord).slice(0, limit) : [];
+    const rawResults = data.results.map(objectRecord).slice(0, limit);
     const allImages: string[] = [];
     const seenImages = new Set<string>();
 
@@ -667,9 +675,19 @@ export class TavilyAdapter implements RestAdapter {
       timeoutMs: timeoutOf(config, 30_000),
       signal: context?.signal,
       providerLabel: "Tavily",
+      guardNetworkDropAsUnknownAcceptance: { stopProviderFailover: true },
     });
 
-    const requestId = stringValue(data.request_id) ?? "";
+    const requestId = stringValue(data.request_id)?.trim()
+      || stringValue(data.requestId)?.trim()
+      || stringValue(data.id)?.trim()
+      || "";
+    if (!requestId) {
+      throw new ProviderFaultError(
+        "Tavily research response did not include a verifiable request_id; upstream acceptance is unknown",
+        { scope: "provider", acceptance: "unknown", status: 502, maxKeyRetries: 0, stopProviderFailover: true },
+      );
+    }
     const status = stringValue(data.status) ?? "pending";
     const resolvedModel = stringValue(data.model) ?? (model || "auto");
     return {
@@ -680,7 +698,7 @@ export class TavilyAdapter implements RestAdapter {
         idParam: "requestId",
         status,
       }),
-      ...(requestId ? { requestId } : {}),
+      requestId,
       status,
       ...(data.created_at !== undefined ? { createdAt: data.created_at } : {}),
       ...(data.input !== undefined ? { input: data.input } : {}),

@@ -4,8 +4,8 @@ import test from "node:test";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  defaultConfigPath, exampleConfigPath, loadBillingCredential, migrateConfig, normalizeConfig, readConfigFile,
-  sanitizedConfig, validateConfig, validateConfigReport,
+  defaultConfigPath, exampleConfigPath, loadBillingCredential, migrateConfig, normalizeConfig, parseLoopbackHushkeyUrl,
+  readConfigFile, sanitizedConfig, validateConfig, validateConfigReport,
 } from "../src/config.js";
 import type { ToolkitConfig } from "../src/types.js";
 
@@ -572,5 +572,37 @@ test("UTF-8 BOM is removed from config and file references and renewable survive
     assert.doesNotMatch(JSON.stringify(sanitizedConfig(loaded)), /sample-value|file:key/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseLoopbackHushkeyUrl and offline config validation reject query parameters and fragments", () => {
+  assert.equal(parseLoopbackHushkeyUrl("http://127.0.0.1:18488/mcp").href, "http://127.0.0.1:18488/mcp");
+  for (const badUrl of [
+    "http://127.0.0.1:18488/mcp?token=abc",
+    "http://localhost:18488/mcp#frag",
+    "http://[::1]:18488/mcp?a=1#b",
+    "http://127.0.0.1:18488/mcp?",
+    "http://127.0.0.1:18488/mcp#",
+  ]) {
+    assert.throws(() => parseLoopbackHushkeyUrl(badUrl), /query parameters or a fragment/);
+    assert.throws(
+      () => normalizeConfig({
+        version: 2,
+        statePath: "state.db",
+        secrets: { hushkeyUrl: badUrl },
+        providers: {},
+      }),
+      /query parameters or a fragment/,
+    );
+    const report = validateConfigReport({
+      version: 2,
+      statePath: "state.db",
+      secrets: { hushkeyUrl: badUrl },
+      providers: {},
+    });
+    assert.ok(
+      report.errors.some((err) => err.startsWith("$.secrets.hushkeyUrl:") && /query parameters or a fragment/.test(err)),
+      `Expected validateConfigReport error for ${badUrl}, got: ${JSON.stringify(report.errors)}`,
+    );
   }
 });

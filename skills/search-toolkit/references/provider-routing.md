@@ -96,7 +96,7 @@ search-toolkit search "<query>" [--mode general|exact|current|official|scholar|c
 search-toolkit images "<query | image-url>" [--query "..."] [--image-url "https://..."] [--limit 10] [--language code] [--safesearch strict|off] [--no-cache] [--json]
 search-toolkit fetch <url...> [--quality balanced|max] [--max-chars 12000] [--view content|outline] [--section "Heading"] [--find "query"] [--cursor c_...] [--offset n] [--continuation hash] [--include-links] [--no-cache] [--json]
 search-toolkit tools [--profile full|curated|lean] [--provider <name>] [--describe <tool>] [--json]
-search-toolkit call <tool> '<json>' [--input - | @args.json] [--no-cache] [--json]
+search-toolkit call <tool> ['<json>' | @args.json] [--input - | <file.json>] [--no-cache] [--json]
 search-toolkit status [--verbose]
 ```
 

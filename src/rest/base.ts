@@ -9,7 +9,7 @@ import { dedupeItems } from "../merge.js";
 import { cleanError, redact, routeBlock } from "../provenance.js";
 import { providerDefinitionFor } from "../providers/definitions.js";
 import { renderPayload, type RenderOptions } from "../render.js";
-import { keyFingerprint, maskKey, type RotationStore } from "../rotation.js";
+import { keyFingerprint, maskKey, type PoolSelection, type RotationStore } from "../rotation.js";
 import { hasUnresolvedHushkeyRef } from "../secrets.js";
 import { safeSlice } from "../shape.js";
 import type {
@@ -286,9 +286,10 @@ export class RestProvider {
       recordMonthlyRequestQuota: (quota) => {
         if (!trackRotation) return;
         const scope: QuotaReportScope = quota.scope ?? "key";
+        const selectedAt = (selection as PoolSelection).selectedAt;
         for (const { slot, key } of this.keysForScope(effectiveSelection, scope)) {
           try {
-            const target: KeySelection = slot === effectiveSelection.slot
+            const target: PoolSelection = slot === effectiveSelection.slot
               ? effectiveSelection
               : {
                   provider: this.name,
@@ -297,8 +298,10 @@ export class RestProvider {
                   masked: maskKey(key),
                   fingerprint: keyFingerprint(key),
                   ...(account ? { account } : {}),
+                  ...(this.config.keyRefs?.[slot] ? { keyRef: this.config.keyRefs[slot] } : {}),
+                  ...(selectedAt !== undefined ? { selectedAt } : {}),
                 };
-            this.rotation.recordMonthlyRequestQuota(target, quota);
+            this.rotation.recordMonthlyRequestQuota(target, quota, selectedAt);
           } catch {
             // Advisory header quota; a busy or read-only DB must never abort a live HTTP 200 response.
           }

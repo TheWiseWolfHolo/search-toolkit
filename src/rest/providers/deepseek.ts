@@ -198,9 +198,9 @@ function classifyDeepSeekFetchHttpError(ctx: HttpErrorContext): Error | undefine
     return undefined;
   }
   // DeepSeek /v1/tools/fetch conflates 404 for both dead URLs and unextractable/SPA pages;
-  // omit pageStatus so fetch_auto still fails over to browser-capable readers.
+  // omit pageStatus and avoid bare "HTTP 404" wording so isTerminalPageError does not block failover.
   if (ctx.status === 404) {
-    return new TargetPageError(`DeepSeek fetch could not extract page: HTTP 404: ${safe}`);
+    return new TargetPageError("DeepSeek content extraction unavailable (upstream code 404)");
   }
   return undefined;
 }

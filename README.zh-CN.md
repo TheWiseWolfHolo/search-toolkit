@@ -30,7 +30,7 @@
 | 能力 | 已有接入 |
 | --- | --- |
 | 搜索与可引用段落 | Keenable、Exa、Perplexity、Parallel、Brave、You.com、Octen、Tavily、DeepSeek、TinyFish、Serper、Querit、Jina（均提供原生 REST，同时兼容历史 MCP 配置） |
-| 网页读取与垂直检索 | Direct Markdown、Firecrawl、LinkUp、AnySearch（原生 REST），以及支持原生批量读取的服务 |
+| 网页读取与垂直检索 | Direct Markdown、Firecrawl、LinkUp（原生 REST），AnySearch（远程 MCP），以及支持原生批量读取的服务 |
 | 其他渠道 | Vercel AI Gateway 中的 DeepSeek 和 Parallel Fast；可选免 Key 的 Keenable、Parallel、You.com、Tavily、Firecrawl |
 | Monid | 提供 TinyFish、Keenable、YouTube 和 X 的六个固定操作，只有 TinyFish 的搜索和读取可参加自动路由 |
 | 需点名授权 | Grok 网页及 X 检索、豆包、综合问答工具、研究、爬取和异步任务 |

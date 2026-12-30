@@ -195,6 +195,33 @@ test("http.ts: postProviderSse concatenates multiline data events, stops on [DON
       (err: unknown) => err instanceof HttpError && err.status === 502 && err.noKeyRetry === true,
     );
   });
+
+  // onData callback exception must cancel the upstream ReadableStream before rethrowing.
+  let readerCancelled = false;
+  await withMockFetch(async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode("event: error\ndata: {\"code\":\"QUOTA_LIMITED\"}\n\n"));
+        controller.enqueue(encoder.encode("data: trailing-chunk\n\n"));
+      },
+      cancel() {
+        readerCancelled = true;
+      },
+    });
+    return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+  }, async () => {
+    const expected = new HttpError("HTTP 402: QUOTA_LIMITED", 402);
+    await assert.rejects(
+      postProviderSse("https://api.example/sse", {}, {}, {
+        onData: (_data, eventType) => {
+          if (eventType === "error") throw expected;
+        },
+      }),
+      (err: unknown) => err === expected,
+    );
+    assert.equal(readerCancelled, true, "postProviderSse must cancel reader when onData throws");
+  });
 });
 
 test("batch-fetch.ts: matches URLs cleanly, bounds concurrency with failFast, and unifies batch finalization", async () => {

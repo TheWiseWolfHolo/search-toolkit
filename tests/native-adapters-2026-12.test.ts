@@ -974,3 +974,165 @@ test("Wave 2B Top-6 regressions: Perplexity timeout failover + invalid_url seman
     assert.match(crawl.text, /https:\/\/img\.example\/b\.png/);
   });
 });
+
+test("Wave 4-FixB regressions: non-idempotent async submissions guard network drops and missing job IDs with unknown acceptance and zero retries", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-w4-async-guard-"));
+  const rotation = new RotationStore(join(dir, "state.db"));
+  const cases: Array<{ adapter: "linkup" | "firecrawl" | "exa" | "tavily"; tool: string; args: Record<string, unknown> }> = [
+    { adapter: "linkup", tool: "linkup_research", args: { query: "async research" } },
+    { adapter: "firecrawl", tool: "firecrawl_crawl", args: { url: "https://docs.example" } },
+    { adapter: "firecrawl", tool: "firecrawl_batch_scrape", args: { urls: ["https://docs.example/a"] } },
+    { adapter: "firecrawl", tool: "firecrawl_agent", args: { prompt: "extract table" } },
+    { adapter: "exa", tool: "exa_agent_run", args: { instructions: "research topic" } },
+    { adapter: "tavily", tool: "tavily_research", args: { input: "research topic" } },
+    { adapter: "tavily", tool: "tavily_crawl", args: { url: "https://docs.example" } },
+  ];
+
+  try {
+    for (const c of cases) {
+      // 1. Mid-flight network drop -> ProviderFaultError(acceptance="unknown", maxKeyRetries=0, stopProviderFailover=true), 1 attempt only.
+      let dropCalls = 0;
+      await withMockFetch(async () => {
+        dropCalls += 1;
+        throw new TypeError("fetch failed: socket closed");
+      }, async () => {
+        const cfg = restCfg(c.adapter, [`${c.tool}-k1`, `${c.tool}-k2`]);
+        const provider = new RestProvider(`${c.adapter}_drop_${c.tool}`, cfg, rotation, adapterFor(c.adapter));
+        const binding = provider.bindings().find((b) => b.exposed.name === c.tool);
+        assert.ok(binding, `Missing binding for ${c.tool}`);
+        await assert.rejects(
+          binding.call(c.args),
+          (err: unknown) => err instanceof ProviderFaultError
+            && err.acceptance === "unknown"
+            && err.maxKeyRetries === 0
+            && err.stopProviderFailover === true
+            && classifyFailure(err, { idempotent: true }).failoverProvider === false
+            && classifyFailure(err, { idempotent: false }).maxKeyRetries === 0,
+          `${c.tool} network drop must throw unknown-acceptance ProviderFaultError with stopProviderFailover=true`,
+        );
+        assert.equal(dropCalls, 1, `${c.tool} must never retry a second key after a network drop`);
+      });
+
+      // 2. 2xx response missing verifiable job ID / payload -> ProviderFaultError(acceptance="unknown", maxKeyRetries=0, stopProviderFailover=true), 1 attempt only.
+      let emptyIdCalls = 0;
+      await withMockFetch(async () => {
+        emptyIdCalls += 1;
+        return Response.json({ success: true, status: "pending", id: "   " });
+      }, async () => {
+        const cfg = restCfg(c.adapter, [`${c.tool}-id-k1`, `${c.tool}-id-k2`]);
+        const provider = new RestProvider(`${c.adapter}_missingid_${c.tool}`, cfg, rotation, adapterFor(c.adapter));
+        const binding = provider.bindings().find((b) => b.exposed.name === c.tool);
+        assert.ok(binding, `Missing binding for ${c.tool}`);
+        await assert.rejects(
+          binding.call(c.args),
+          (err: unknown) => err instanceof ProviderFaultError
+            && err.acceptance === "unknown"
+            && err.maxKeyRetries === 0
+            && err.stopProviderFailover === true
+            && classifyFailure(err, { idempotent: true }).failoverProvider === false
+            && classifyFailure(err, { idempotent: false }).maxKeyRetries === 0,
+          `${c.tool} 2xx response without verifiable ID must throw unknown-acceptance ProviderFaultError`,
+        );
+        assert.equal(emptyIdCalls, 1, `${c.tool} must never retry when 2xx lacks job ID`);
+      });
+    }
+  } finally {
+    rotation.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Wave 4-FixB regressions: Perplexity/Firecrawl /v1 baseUrl resolution, Exa nested alias conflicts, and DeepSeek 404 non-terminal failover", async () => {
+  // 1. Perplexity & Firecrawl custom reverse-proxy /v1 baseUrl normalization.
+  const capturedUrls: string[] = [];
+  const pplx = adapterFor("perplexity");
+  const fc = adapterFor("firecrawl");
+  await withMockFetch(async (input) => {
+    const url = String(input);
+    capturedUrls.push(url);
+    if (url.includes("/perplexity/")) {
+      return Response.json({
+        results: url.endsWith("/context")
+          ? [{ url: "https://a.example", status: { type: "ok" }, markdown: LONG }]
+          : [{ title: "Hit", url: "https://a.example", snippet: "ok" }],
+      });
+    }
+    return Response.json({
+      success: true,
+      data: url.endsWith("/scrape")
+        ? { markdown: LONG, metadata: { title: "Scraped", url: "https://a.example" } }
+        : { web: [{ title: "FC Hit", url: "https://a.example", description: "ok" }] },
+    });
+  }, async () => {
+    const pplxV1Cfg: ProviderConfig = {
+      ...restCfg("perplexity", ["pplx-k1"]),
+      integration: { kind: "rest", adapter: "perplexity", baseUrl: "https://proxy.example/perplexity/v1" },
+    };
+    await pplx.call("perplexity_context", { url: "https://a.example" }, "pplx-k1", pplxV1Cfg);
+    await pplx.call("perplexity_search", { query: "q" }, "pplx-k1", pplxV1Cfg);
+    const pplxCtxCfg: ProviderConfig = {
+      ...restCfg("perplexity", ["pplx-k1"]),
+      integration: { kind: "rest", adapter: "perplexity", baseUrl: "https://proxy.example/perplexity/v1/context" },
+    };
+    await pplx.call("perplexity_search", { query: "q" }, "pplx-k1", pplxCtxCfg);
+
+    const fcLegacyScrapeCfg: ProviderConfig = {
+      ...restCfg("firecrawl", ["fc-k1"]),
+      integration: { kind: "rest", adapter: "firecrawl", baseUrl: "https://proxy.example/firecrawl/v1/scrape" },
+    };
+    await fc.call("firecrawl_scrape", { url: "https://a.example" }, "fc-k1", fcLegacyScrapeCfg);
+    await fc.call("firecrawl_search", { query: "q" }, "fc-k1", fcLegacyScrapeCfg);
+    const fcV1Cfg: ProviderConfig = {
+      ...restCfg("firecrawl", ["fc-k1"]),
+      integration: { kind: "rest", adapter: "firecrawl", baseUrl: "https://proxy.example/firecrawl/v1" },
+    };
+    await fc.call("firecrawl_scrape", { url: "https://a.example" }, "fc-k1", fcV1Cfg);
+  });
+  assert.deepEqual(capturedUrls, [
+    "https://proxy.example/perplexity/v1/context",
+    "https://proxy.example/perplexity/search",
+    "https://proxy.example/perplexity/search",
+    "https://proxy.example/firecrawl/v2/scrape",
+    "https://proxy.example/firecrawl/v2/search",
+    "https://proxy.example/firecrawl/v2/scrape",
+  ]);
+
+  // 2. Exa conflicting top-level and nested contents.* aliases throw InvalidRequestError; matching values succeed.
+  const exa = adapterFor("exa");
+  const exaCfg = restCfg("exa", ["exa-k1"]);
+  for (const conflictingArgs of [
+    { query: "q", maxAgeHours: 0, contents: { maxAgeHours: -1 } },
+    { query: "q", text: true, contents: { text: false } },
+    { query: "q", text: true, contents: { text: { maxCharacters: 500 } } },
+    { query: "q", text: { maxCharacters: 1000 }, contents: { text: { maxCharacters: 500 } } },
+    { query: "q", type: "lite", text: true, contents: { text: false } },
+  ]) {
+    await assert.rejects(
+      exa.call("exa_search", conflictingArgs, "exa-k1", exaCfg),
+      InvalidRequestError,
+      `Expected conflicting Exa aliases to throw InvalidRequestError: ${JSON.stringify(conflictingArgs)}`,
+    );
+  }
+  await withMockFetch(async () => Response.json({ results: [] }), async () => {
+    await assert.doesNotReject(
+      exa.call("exa_search", {
+        query: "q",
+        maxAgeHours: -1,
+        text: { maxCharacters: 500, verbosity: "compact" },
+        contents: { maxAgeHours: -1, text: { verbosity: "compact", maxCharacters: 500 } },
+      }, "exa-k1", exaCfg),
+    );
+  });
+
+  // 3. DeepSeek /v1/tools/fetch HTTP 404 must remain non-terminal so fetch_auto can fail over.
+  const ds = adapterFor("deepseek");
+  await withMockFetch(async () => new Response(JSON.stringify({ error: "HTTP 404 Not Found" }), { status: 404 }), async () => {
+    await assert.rejects(
+      ds.call("deepseek_fetch", { url: "https://spa.example/app" }, "ds-k1", restCfg("deepseek")),
+      (err: unknown) => err instanceof TargetPageError
+        && err.pageStatus === undefined
+        && !isTerminalPageError(err)
+        && classifyFailure(err).failoverProvider === true,
+    );
+  });
+});

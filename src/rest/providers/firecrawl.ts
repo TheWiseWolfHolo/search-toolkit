@@ -26,7 +26,8 @@ import {
 const FIRECRAWL_ROOT = "https://api.firecrawl.dev";
 const FIRECRAWL_SUFFIXES = [
   "/v2/search/research/papers", "/v2/search/developer", "/v2/search/gov", "/v2/batch/scrape",
-  "/v2/scrape", "/v2/search", "/v2/map", "/v2/crawl", "/v2/agent", "/v2", "/v1",
+  "/v2/scrape", "/v2/search", "/v2/map", "/v2/crawl", "/v2/agent", "/v2",
+  "/v1/batch/scrape", "/v1/scrape", "/v1/search", "/v1/map", "/v1/crawl", "/v1/agent", "/v1/extract", "/v1",
 ] as const;
 const FULL_SCRAPE_MAX_CHARS = 32_000;
 
@@ -489,9 +490,18 @@ export class FirecrawlAdapter implements RestAdapter {
       firecrawlEndpoint(config, "/v2/batch/scrape"),
       this.authHeaders(key),
       body,
-      firecrawlRequestOptions(timeoutOf(config, 30_000), context?.signal),
+      {
+        ...firecrawlRequestOptions(timeoutOf(config, 30_000), context?.signal),
+        guardNetworkDropAsUnknownAcceptance: { stopProviderFailover: true },
+      },
     );
-    const id = stringValue(res.id) ?? "";
+    const id = stringValue(res.id)?.trim() || stringValue(res.jobId)?.trim() || "";
+    if (!id) {
+      throw new ProviderFaultError(
+        "Firecrawl batch scrape response did not include a verifiable job id; upstream acceptance is unknown",
+        { scope: "provider", acceptance: "unknown", status: 502, maxKeyRetries: 0, stopProviderFailover: true },
+      );
+    }
     const statusUrl = stringValue(res.url);
     const invalidURLs = Array.isArray(res.invalidURLs) ? res.invalidURLs.map(String).filter(Boolean) : undefined;
     return {
@@ -501,7 +511,7 @@ export class FirecrawlAdapter implements RestAdapter {
         statusTool: "firecrawl_batch_scrape_status",
         extraLines: invalidURLs?.length ? [`Invalid URLs skipped: ${invalidURLs.join(", ")}`] : undefined,
       }),
-      ...(id ? { id } : {}),
+      id,
       ...(statusUrl ? { url: statusUrl } : {}),
       ...(invalidURLs?.length ? { invalidURLs } : {}),
     };
@@ -892,9 +902,18 @@ export class FirecrawlAdapter implements RestAdapter {
       firecrawlEndpoint(config, "/v2/crawl"),
       this.authHeaders(key),
       body,
-      firecrawlRequestOptions(timeoutOf(config, 30_000), context?.signal),
+      {
+        ...firecrawlRequestOptions(timeoutOf(config, 30_000), context?.signal),
+        guardNetworkDropAsUnknownAcceptance: { stopProviderFailover: true },
+      },
     );
-    const id = stringValue(res.id) ?? "";
+    const id = stringValue(res.id)?.trim() || stringValue(res.jobId)?.trim() || "";
+    if (!id) {
+      throw new ProviderFaultError(
+        "Firecrawl crawl response did not include a verifiable job id; upstream acceptance is unknown",
+        { scope: "provider", acceptance: "unknown", status: 502, maxKeyRetries: 0, stopProviderFailover: true },
+      );
+    }
     const statusUrl = stringValue(res.url);
     return {
       text: formatJobStarted({
@@ -902,7 +921,7 @@ export class FirecrawlAdapter implements RestAdapter {
         id,
         statusTool: "firecrawl_crawl_status",
       }),
-      ...(id ? { id } : {}),
+      id,
       ...(statusUrl ? { url: statusUrl } : {}),
       ...(res.promptGeneratedOptions !== undefined ? { promptGeneratedOptions: res.promptGeneratedOptions } : {}),
       ...(res.finalCrawlerOptions !== undefined ? { finalCrawlerOptions: res.finalCrawlerOptions } : {}),
@@ -937,9 +956,18 @@ export class FirecrawlAdapter implements RestAdapter {
       firecrawlEndpoint(config, "/v2/agent"),
       this.authHeaders(key),
       body,
-      firecrawlRequestOptions(timeoutOf(config, 30_000), context?.signal),
+      {
+        ...firecrawlRequestOptions(timeoutOf(config, 30_000), context?.signal),
+        guardNetworkDropAsUnknownAcceptance: { stopProviderFailover: true },
+      },
     );
-    const id = stringValue(res.id) ?? "";
+    const id = stringValue(res.id)?.trim() || stringValue(res.jobId)?.trim() || "";
+    if (!id) {
+      throw new ProviderFaultError(
+        "Firecrawl agent response did not include a verifiable job id; upstream acceptance is unknown",
+        { scope: "provider", acceptance: "unknown", status: 502, maxKeyRetries: 0, stopProviderFailover: true },
+      );
+    }
     const resThreadId = stringValue(res.threadId);
     const threadTurn = numberValue(res.threadTurn);
     return {
@@ -952,7 +980,7 @@ export class FirecrawlAdapter implements RestAdapter {
           ? [`Thread: ${resThreadId}${threadTurn !== undefined ? ` (turn ${threadTurn})` : ""}`]
           : undefined,
       }),
-      ...(id ? { id } : {}),
+      id,
       ...(resThreadId ? { threadId: resThreadId } : {}),
       ...(threadTurn !== undefined ? { threadTurn } : {}),
     };
