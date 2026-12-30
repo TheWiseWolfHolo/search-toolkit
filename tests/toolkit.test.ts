@@ -44,6 +44,7 @@ test("search_auto results preserve content and expose an auditable route", () =>
     route: { provider: "exa", tool: "exa_web_search_exa", upstreamTool: "web_search_exa" },
   });
   assert.equal((output.content as Array<{ text: string }>).length, 2);
+  assert.equal((output.content as Array<{ text: string }>)[0]?.text, "[route exa/exa_web_search_exa]");
   assert.equal((output.content as Array<{ text: string }>)[1]?.text, "result body");
 });
 

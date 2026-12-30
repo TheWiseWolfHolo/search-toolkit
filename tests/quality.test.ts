@@ -133,11 +133,19 @@ const braveOk = () => new Response(JSON.stringify({ web: { results: [{ url: "htt
 
 test("a repeated search is answered from the cache and says how old it is", async () => {
   await withRest({ brave: "brave" }, braveOk, async (toolkit, hits) => {
-    const first = await toolkit.callTool("search_auto", { query: "same question" }) as { content: Array<{ text: string }> };
-    const second = await toolkit.callTool("search_auto", { query: "same question" }) as { content: Array<{ text: string }> };
+    const first = await toolkit.callTool("search_auto", { query: "same question" }) as {
+      content: Array<{ text: string }>;
+      structuredContent: { searchAuto: Json };
+    };
+    const second = await toolkit.callTool("search_auto", { query: "same question" }) as {
+      content: Array<{ text: string }>;
+      structuredContent: { searchAuto: Json };
+    };
     assert.equal(hits["api.search.brave.com"], 1);
-    assert.equal((JSON.parse(first.content[0]?.text ?? "{}") as { searchToolkitAuto: Json }).searchToolkitAuto.cached, undefined);
-    assert.match(String((JSON.parse(second.content[0]?.text ?? "{}") as { searchToolkitAuto: Json }).searchToolkitAuto.cached), /^\d+s$/);
+    assert.equal(first.content[0]?.text, "[route brave/brave_web_search]");
+    assert.equal(first.structuredContent.searchAuto.cached, undefined);
+    assert.match(second.content[0]?.text ?? "", /^\[route brave\/brave_web_search \| cached \d+s\]$/);
+    assert.match(String(second.structuredContent.searchAuto.cached), /^\d+s$/);
     assert.equal(second.content[1]?.text, first.content[1]?.text);
     await toolkit.callTool("search_auto", { query: "same question", limit: 3 });
     assert.equal(hits["api.search.brave.com"], 2, "different arguments are a different answer");
@@ -178,9 +186,13 @@ test("a cached page serves the next offset without fetching again", async () => 
     results: [{ url: "https://doc.example/", title: "Doc", full_content: page }], errors: [],
   }), { status: 200 }), async (toolkit, hits) => {
     await toolkit.callTool("fetch_auto", { url: "https://doc.example/", maxChars: 1000 });
-    const next = await toolkit.callTool("fetch_auto", { url: "https://doc.example/", maxChars: 1000, offset: 1000 }) as { content: Array<{ text: string }> };
+    const next = await toolkit.callTool("fetch_auto", { url: "https://doc.example/", maxChars: 1000, offset: 1000 }) as {
+      content: Array<{ text: string }>;
+      structuredContent: { searchAuto: Json };
+    };
     assert.equal(hits["api.parallel.ai"], 1);
-    assert.match(next.content[0]?.text ?? "", /"cached":"\d+s"/);
+    assert.match(next.content[0]?.text ?? "", /\| cached \d+s\]$/);
+    assert.match(String(next.structuredContent.searchAuto.cached), /^\d+s$/);
   });
 });
 
@@ -577,10 +589,11 @@ test("coversRequest refetches for capped readers (parallel) on section/offset wh
     }) as { content: Array<{ text: string }> };
     const paged = await toolkit.callTool("fetch_auto", {
       url: "https://doc.example/uncapped", maxChars: 600, offset: 900,
-    }) as { content: Array<{ text: string }> };
+    }) as { content: Array<{ text: string }>; structuredContent: { searchAuto: Json } };
     assert.equal(youHits, 1, "uncapped reader serves section and offset directly from cache");
     assert.match(sectioned.content[1]?.text ?? "", /## Details/);
-    assert.match(paged.content[0]?.text ?? "", /"cached":"\d+s"/);
+    assert.match(paged.content[0]?.text ?? "", /\| cached \d+s\]$/);
+    assert.match(String(paged.structuredContent.searchAuto.cached), /^\d+s$/);
   });
 });
 
@@ -735,9 +748,10 @@ test("FetchCoordinator never overwrites wider or uncapped cache entries with nar
         called += 1;
         return makeOutput("parallel", fullBody.slice(0, 600));
       },
-    ) as { content: Array<{ text: string }> };
+    ) as { content: Array<{ text: string }>; structuredContent: { searchAuto: Json } };
     assert.equal(called, 0);
-    assert.match(hit.content[0]?.text ?? "", /"cached":"/);
+    assert.match(hit.content[0]?.text ?? "", /^\[route you\/you_fetch \| cached \d+[sm]\]$/);
+    assert.match(String(hit.structuredContent.searchAuto.cached), /^\d+[sm]$/);
     const scoped = await coordinator.fetchSingleUrl(
       "https://guard.example/doc", "balanced", 800, {}, false,
       async () => {

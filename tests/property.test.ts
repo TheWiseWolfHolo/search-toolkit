@@ -675,12 +675,12 @@ property("search and fetch share equivalent cache keys and isolate different key
         assert.equal(jsonResult(await toolkit.callTool("search_auto", search, { routingPreset: preset })).isError, undefined);
         assert.equal(requests, before + 1);
         const cachedSearch = jsonResult(await toolkit.callTool("search_auto", searchVariant, { routingPreset: preset }));
-        assert.match(cachedSearch.content?.[0]?.text ?? "", /"cached":/);
+        assert.match(cachedSearch.content?.[0]?.text ?? "", /\| cached \d+[sm]\]$/);
         assert.equal(requests, before + 1);
         assert.equal(jsonResult(await toolkit.callTool("fetch_auto", fetchArgs, { routingPreset: preset })).isError, undefined);
         assert.equal(requests, before + 2);
         const cachedFetch = jsonResult(await toolkit.callTool("fetch_auto", { ...fetchArgs, url: `${fetchArgs.url}#section` }, { routingPreset: preset }));
-        assert.match(cachedFetch.content?.[0]?.text ?? "", /"cached":/);
+        assert.match(cachedFetch.content?.[0]?.text ?? "", /\| cached \d+[sm]\]$/);
         assert.equal(requests, before + 2);
       }
       assert.equal(routeKeys.size, 3);

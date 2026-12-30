@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { InvalidRequestError } from "../src/errors.js";
 import { parseFetchUrls } from "../src/fetching.js";
+import { parseRouteHeader } from "../src/provenance.js";
 import {
   chineseScript, cleanDomains, detectLangProfile, inferMode, isChineseQuery, isHongKongQuery,
   SIMPLIFIED_ONLY_HAN_CHARS, TRADITIONAL_ONLY_HAN_CHARS,
@@ -52,8 +53,12 @@ function text(output: unknown): string {
   return (output as { content: Array<{ text: string }> }).content.map((block) => block.text).join("\n");
 }
 
-function route(output: unknown): Json {
-  return JSON.parse((output as { content: Array<{ text: string }> }).content[0]?.text ?? "{}") as Json;
+function routeLine(output: unknown): string {
+  return (output as { content: Array<{ text: string }> }).content[0]?.text ?? "";
+}
+
+function routeHeader(output: unknown): { provider: string; tool?: string } | undefined {
+  return parseRouteHeader(routeLine(output));
 }
 
 function autoMeta(output: unknown): Json {
@@ -68,7 +73,8 @@ test("fetch_auto uses the first reader that returns real content and skips the r
     tavily: upstream("tavily_extract", "never reached"),
   }, async (toolkit) => {
     const output = await toolkit.callTool("fetch_auto", { url: "https://example.com/page" });
-    assert.equal((route(output).searchToolkitRoute as Json).tool, "exa_web_fetch_exa");
+    assert.equal(routeLine(output), "[route exa/exa_web_fetch_exa | fetch]");
+    assert.deepEqual(routeHeader(output), { provider: "exa", tool: "exa_web_fetch_exa" });
     assert.match(text(output), /readable page content/);
     assert.deepEqual((autoMeta(output) as Json).attempts, [
       { provider: "exa", tool: "exa_web_fetch_exa", candidateRank: 8, outcome: "success" },
@@ -83,7 +89,8 @@ test("fetch_auto falls through a reader that answers with almost nothing", async
   }, async (toolkit) => {
     const output = await toolkit.callTool("fetch_auto", { url: "https://example.com/page" });
     const auto = autoMeta(output) as { attempts: Array<Json> };
-    assert.equal((route(output).searchToolkitRoute as Json).provider, "tavily");
+    assert.equal(routeHeader(output)?.provider, "tavily");
+    assert.equal(routeLine(output), "[route tavily/tavily_tavily_extract | fetch | tried exa:empty]");
     assert.deepEqual(auto.attempts.map((attempt) => attempt.outcome), ["empty", "success"]);
   });
 });
@@ -95,7 +102,8 @@ test("fetch_auto returns the fullest thin answer rather than failing when nothin
   }, async (toolkit) => {
     const output = await toolkit.callTool("fetch_auto", { url: "https://example.com/page" });
     assert.match(text(output), /a bit more text/);
-    assert.equal((route(output).searchToolkitRoute as Json).provider, "tavily");
+    assert.equal(routeHeader(output)?.provider, "tavily");
+    assert.match(routeLine(output), /^\[route tavily\/tavily_tavily_extract \| fetch \| partial \| tried exa:empty,tavily:empty\]$/);
     assert.deepEqual(autoMeta(output).page, { status: "partial" });
   });
 });
@@ -165,13 +173,13 @@ test("fetch_auto stops on missing or restricted pages and falls through on avail
     tavily: upstream("tavily_extract", LONG),
   }, async (toolkit) => {
     const output = await toolkit.callTool("fetch_auto", { url: "https://example.com/page" });
-    assert.equal((route(output).searchToolkitRoute as Json).provider, "tavily");
-    const auto = autoMeta(output) as { attempts: Json[] };
+    assert.equal(routeHeader(output)?.provider, "tavily");
+    assert.equal(routeLine(output), "[route tavily/tavily_tavily_extract | fetch | tried exa:error]");
+    const auto = autoMeta(output) as { mode: string; quality: string; page: Json; attempts: Json[] };
+    assert.equal(auto.mode, "fetch");
+    assert.equal(auto.quality, "balanced");
+    assert.deepEqual(auto.page, { status: "readable" });
     assert.deepEqual(auto.attempts.map((attempt) => attempt.outcome), ["error", "success"]);
-    assert.deepEqual(route(output).searchToolkitAuto, {
-      mode: "fetch", quality: "balanced", page: { status: "readable" },
-      attempts: ["exa_web_fetch_exa:error", "tavily_tavily_extract:success"],
-    });
   });
 });
 
@@ -272,8 +280,8 @@ test("crossCheck merges two independent indexes and reports which provider found
       assert.equal(auto.crossCheck.corroborated, 1);
       assert.deepEqual(auto.crossCheck.failed, []);
       const rendered = text(output);
-      assert.match(rendered, /1\. Shared A \(2026-09-30\)\n/);
-      assert.match(rendered, /\[corroborated: parallel, brave\]/);
+      assert.equal(routeLine(output), "[route parallel+brave | general | cross-check complete (1 corroborated)]");
+      assert.match(rendered, /1\. Shared A\n   https:\/\/example\.com\/a\/\?utm_source=x · 2026-09-30 \[corroborated: parallel, brave\]/);
       assert.doesNotMatch(rendered, /found by:/);
       assert.match(rendered, /brave text that is longer/);
       assert.doesNotMatch(rendered, /<strong>/);
@@ -413,9 +421,11 @@ test("fetch_auto counts full bodies separately from excerpts and provides a cont
         urls: ["https://example.com/excerpt", "https://example.com/full"], maxChars: 500,
       });
       assert.equal(upstreamCalls, 1, "native batch fetch sends both URLs in a single upstream call");
-      assert.deepEqual((route(output).searchToolkitAuto as Json).batch, {
-        total: 2, succeeded: 1, partial: ["https://example.com/excerpt"],
-      });
+      assert.equal(routeLine(output), "[route batch | 1/2 readable, 1 partial]");
+      const batch = autoMeta(output).batch as { total: number; succeeded: number; partial: string[] };
+      assert.equal(batch.total, 2);
+      assert.equal(batch.succeeded, 1);
+      assert.deepEqual(batch.partial, ["https://example.com/excerpt"]);
       assert.match(text(output), /\(parallel, partial\)/);
       assert.match(text(output), /re-fetch this single URL with offset=250/);
       const pages = (output as { structuredContent: { result: { pages: Json[] } } }).structuredContent.result.pages;
@@ -458,10 +468,11 @@ test("crossCheck keeps distinct Markdown and extensionless URLs across REST and 
       assert.deepEqual(auto.crossCheck.routes.map((item) => item.provider), ["parallel", "exa"]);
       assert.equal(auto.crossCheck.corroborated, 0);
       const rendered = text(output);
+      assert.equal(routeLine(output), "[route parallel+exa | general | cross-check complete (0 corroborated)]");
       assert.doesNotMatch(rendered, /corroborated:/);
       assert.doesNotMatch(rendered, /found by:/);
       assert.match(rendered, /2025-11-25\n   short/);
-      assert.match(rendered, /2025-11-25\.md\n   Exa highlight for the shared specification page/);
+      assert.match(rendered, /2025-11-25\.md · 2025-11-25\n   Exa highlight for the shared specification page/);
     });
   } finally {
     restore();
@@ -481,7 +492,8 @@ test("search_auto prioritizes providers with healthy keys over providers whose k
       const slot = toolkit.rotation.select("parallel", ["k1"], true);
       toolkit.rotation.record(slot, { ok: false, latencyMs: 10, httpStatus: 429 });
       const output = await toolkit.callTool("search_auto", { query: "q" });
-      assert.equal((route(output).searchToolkitRoute as Json).provider, "brave");
+      assert.equal(routeLine(output), "[route brave/brave_web_search]");
+      assert.equal(routeHeader(output)?.provider, "brave");
       assert.deepEqual((autoMeta(output) as Json).attempts, [
         { provider: "brave", tool: "brave_web_search", candidateRank: 4, outcome: "success" },
       ]);

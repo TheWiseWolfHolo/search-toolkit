@@ -15,7 +15,7 @@ export interface RenderOptions {
   maxOutputChars?: number | undefined;
   /**
    * Place publication date on the single-line `URL · siteName/author · date` metadata line.
-   * Defaults to false in Wave 1C so legacy direct-REST assertions remain intact until Wave 2 switches globally.
+   * Defaults to true; set to false to keep the legacy title-parenthesized date layout.
    */
   compactMeta?: boolean | undefined;
 }
@@ -148,7 +148,7 @@ export function renderItems(items: unknown[], options: RenderOptions = {}): stri
   if (!list.length) return "No results.";
   const maxChars = options.maxCharsPerItem && options.maxCharsPerItem > 0 ? options.maxCharsPerItem : 0;
   const compiledQuery: CompiledQueryMatcher | undefined = maxChars > 0 ? compileQueryMatcher(options.query) : undefined;
-  const inlineDate = options.compactMeta === true;
+  const inlineDate = options.compactMeta !== false;
 
   return list.map((value, index) => {
     const item = objectRecord(value);

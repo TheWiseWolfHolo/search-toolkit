@@ -1,4 +1,5 @@
 import type { ImageSearchItem, SearchItem } from "../types.js";
+import { isRouteContentBlock } from "../provenance.js";
 import { safeSlice } from "../shape.js";
 
 export const DEFAULT_ITEM_TEXT_CHARS = 16_000;
@@ -55,9 +56,8 @@ const SLASH_DATE_RE = /^(\d{4})\/(\d{1,2})\/(\d{1,2})(?:$|[T\s])/;
 const ZH_DATE_RE = /^(\d{4})年(\d{1,2})月(\d{1,2})日/;
 const EN_RELATIVE_RE = /^(\d+|an?|one)\s+(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|wks?|w|months?|mos?|years?|yrs?|y)\s+ago$/i;
 const ZH_RELATIVE_RE = /^(\d+)\s*(秒|分钟|小时|天|日|周|星期|个月|年)前$/;
-// Keep default false while legacy assertions in tests/output.test.ts:230,246 (outside Wave 2B's writable list)
-// still assert raw relative strings ("2 days ago", "2 hours ago"). Flip to true when updating tests/output.test.ts.
-const DEFAULT_RESOLVE_RELATIVE = false;
+// Convert common relative phrases ("2 days ago", "2 hours ago", "yesterday") to YYYY-MM-DD by default.
+const DEFAULT_RESOLVE_RELATIVE = true;
 
 export interface PickDateOptions {
   /** Convert common relative phrases ("3 hours ago", "2 days ago", "yesterday", "1 week ago") to YYYY-MM-DD. */
@@ -654,7 +654,8 @@ export function extractUpstreamSearchItems(upstreamTool: string, output: unknown
     .filter(Boolean);
   if (!texts.length) return fromStructured;
 
-  for (const text of texts) {
+  const bodyTexts = texts.filter((text) => !isRouteContentBlock({ type: "text", text }));
+  for (const text of bodyTexts) {
     if (text.startsWith("{") || text.startsWith("[")) {
       try {
         const parsed = JSON.parse(text) as unknown;
@@ -670,9 +671,7 @@ export function extractUpstreamSearchItems(upstreamTool: string, output: unknown
     }
   }
 
-  const combined = texts
-    .filter((text) => !text.startsWith('{"searchToolkitRoute"'))
-    .join("\n\n");
+  const combined = bodyTexts.join("\n\n");
   return parseTitleUrlBlocks(combined) ?? parseMarkdownResultBlocks(combined) ?? (foundEmptyList ? [] : undefined);
 }
 

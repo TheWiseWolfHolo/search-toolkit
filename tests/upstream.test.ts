@@ -110,12 +110,7 @@ test("upstream direct results expose route provenance to models", () => {
     12,
   ) as Record<string, unknown>;
   const content = output.content as Array<{ type: string; text: string }>;
-  assert.deepEqual(JSON.parse(content[0]?.text ?? "{}"), {
-    searchToolkitRoute: {
-      provider: "linkup",
-      tool: "linkup_linkup_search",
-    },
-  });
+  assert.equal(content[0]?.text, "[route linkup/linkup_linkup_search]");
   assert.equal(content[1]?.text, "result body");
   assert.deepEqual(output._meta, {
     upstream: "preserved",

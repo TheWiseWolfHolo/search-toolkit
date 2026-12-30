@@ -84,7 +84,7 @@ test("results cross MCP as readable content only, because clients show structure
     const result = await client.callTool({ name: "search_auto", arguments: { query: "example" } });
     assert.equal(result.structuredContent, undefined);
     const content = result.content as Array<{ text?: string }>;
-    assert.match(String(content[0]?.text), /"searchToolkitRoute":\{"provider":"brave"/);
+    assert.equal(String(content[0]?.text), "[route brave/brave_web_search]");
     assert.match(String(content[1]?.text), /1\. Example\n {3}https:\/\/example\.com\/\n {3}Readable excerpt/);
     const status = await client.callTool({ name: "search_pool_status", arguments: {} });
     assert.equal((JSON.parse(String((status.content as Array<{ text?: string }>)[0]?.text)) as { version: number }).version, 2);

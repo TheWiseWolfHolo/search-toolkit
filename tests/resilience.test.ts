@@ -164,16 +164,17 @@ test("the model-visible route block is compact and keeps the details for fallbac
     mode: "fetch", quality: "balanced", candidateRank: 1, providerAttempt: 1,
     attempts: [{ provider: "exa", tool: "exa_web_fetch_exa", candidateRank: 1, outcome: "success" }],
   });
-  assert.equal(quiet.text, '{"searchToolkitRoute":{"provider":"exa","tool":"exa_web_fetch_exa"},"searchToolkitAuto":{"mode":"fetch","quality":"balanced"}}');
+  assert.equal(quiet.text, "[route exa/exa_web_fetch_exa | fetch]");
   assert.equal(isRouteContentBlock(quiet), true);
-  const noisy = JSON.parse(routeBlock(route, {
+  const noisy = routeBlock(route, {
     mode: "general",
     attempts: [
       { provider: "parallel", tool: "parallel_search", outcome: "error", status: 429 },
       { provider: "exa", tool: "exa_web_fetch_exa", outcome: "success" },
     ],
-  }).text) as { searchToolkitAuto: Json };
-  assert.deepEqual(noisy.searchToolkitAuto.attempts, ["parallel_search:429", "exa_web_fetch_exa:success"]);
+  });
+  assert.equal(noisy.text, "[route exa/exa_web_fetch_exa | tried parallel:429]");
+  assert.equal(isRouteContentBlock(noisy), true);
   // A large JSON body is not mistaken for a route block, and is not parsed to find out.
   assert.equal(isRouteContentBlock({ type: "text", text: JSON.stringify({ results: [], searchToolkitRoute: {} }) }), false);
 });
@@ -226,9 +227,15 @@ test("search_auto reaches a third provider when the first two are unavailable", 
   const toolkit = new SearchToolkit(configPath);
   try {
     await toolkit.initialize();
-    const output = await toolkit.callTool("search_auto", { query: "q" }) as { content: Array<{ text: string }> };
-    const visible = JSON.parse(output.content[0]?.text ?? "{}") as { searchToolkitAuto: Json };
-    assert.deepEqual(visible.searchToolkitAuto.attempts, ["parallel_search:503", "brave_web_search:503", "you_search:success"]);
+    const output = await toolkit.callTool("search_auto", { query: "q" }) as {
+      content: Array<{ text: string }>;
+      structuredContent: { searchAuto: { attempts: Array<{ tool: string; outcome: string; status?: number }> } };
+    };
+    assert.equal(output.content[0]?.text, "[route you/you_search | tried parallel:503,brave:503]");
+    assert.deepEqual(
+      output.structuredContent.searchAuto.attempts.map((a) => `${a.tool}:${a.status ?? a.outcome}`),
+      ["parallel_search:503", "brave_web_search:503", "you_search:success"],
+    );
   } finally {
     globalThis.fetch = original;
     await toolkit.close();

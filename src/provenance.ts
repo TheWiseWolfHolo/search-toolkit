@@ -9,7 +9,7 @@ export interface Route {
 }
 
 const ROUTE_PREFIX = '{"searchToolkitRoute":';
-const COMPACT_ROUTE_RE = /^\[route [a-z0-9_+.-]+(?:\/[a-z0-9_.-]+)?(?: \| [^\r\n]+)?\]$/;
+const COMPACT_ROUTE_RE = /^\[route [A-Za-z0-9_+.-]+(?:\/[A-Za-z0-9_.:-]+)?(?: \| [^\r\n\u2028\u2029]*\S[^\r\n\u2028\u2029]*)?\]$/;
 
 export function result(value: unknown): unknown {
   return { content: [{ type: "text", text: JSON.stringify(value) }], structuredContent: value };
@@ -134,16 +134,65 @@ export function cleanError(error: unknown): string {
   return redactSnippet(error instanceof Error ? error.message : String(error), 500);
 }
 
+function sanitizeProviderToken(value: string): string {
+  return value.replace(/[^A-Za-z0-9_.-]/g, "");
+}
+
+function sanitizeToolToken(value: string): string {
+  return value.replace(/[^A-Za-z0-9_.:-]/g, "");
+}
+
+function sanitizeSegmentToken(value: string): string {
+  return value.replace(/[^A-Za-z0-9_.:+-]/g, "");
+}
+
+function sanitizeHeaderText(value: string, maxChars: number): string {
+  const cleaned = redact(value)
+    .replace(/[\r\n\u2028\u2029\x00-\x1f\x7f]+/g, " ")
+    .replace(/\|/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length <= maxChars ? cleaned : safeSlice(cleaned, 0, maxChars).trimEnd();
+}
+
+function formatModeSegment(auto: Record<string, unknown>, includeGeneral: boolean): string | undefined {
+  if (typeof auto.mode !== "string") return undefined;
+  const mode = sanitizeSegmentToken(auto.mode);
+  if (!mode) return undefined;
+  if (mode === "general") return includeGeneral ? mode : undefined;
+  return auto.modeInferred === true ? `${mode}(inferred)` : mode;
+}
+
+function formatPresetSegment(auto: Record<string, unknown>): string | undefined {
+  if (typeof auto.preset !== "string") return undefined;
+  const preset = sanitizeSegmentToken(auto.preset);
+  if (!preset || preset === "balanced") return undefined;
+  const quality = typeof auto.quality === "string" ? sanitizeSegmentToken(auto.quality) : undefined;
+  // "quality" preset defaults to quality="max"; avoid repeating both "max" and "preset=quality".
+  if (preset === "quality" && quality === "max") return undefined;
+  return `preset=${preset}`;
+}
+
 /** Format a compact single-line text route header (used for compact rendering and parsing). */
 export function formatCompactRouteLine(route: Route, auto?: Record<string, unknown>): string {
   const segments: string[] = [];
+  const provider = sanitizeProviderToken(route.provider) || "unknown";
+  const tool = sanitizeToolToken(route.tool);
+  const singleHead = tool ? `route ${provider}/${tool}` : `route ${provider}`;
+  const quality = typeof auto?.quality === "string" ? sanitizeSegmentToken(auto.quality) : undefined;
+  const preset = auto ? formatPresetSegment(auto) : undefined;
+
   if (auto?.batch && typeof auto.batch === "object") {
     const batch = auto.batch as { total?: number; succeeded?: number; partial?: string[]; failed?: unknown[] };
     segments.push("route batch");
-    if (typeof auto.mode === "string") segments.push(auto.mode);
-    if (typeof auto.quality === "string" && auto.quality !== "balanced") segments.push(auto.quality);
-    const total = Number(batch.total ?? 0);
-    const ok = Number(batch.succeeded ?? 0);
+    const mode = typeof auto.mode === "string" ? sanitizeSegmentToken(auto.mode) : undefined;
+    if (mode && mode !== "fetch" && mode !== "general") {
+      segments.push(auto.modeInferred === true ? `${mode}(inferred)` : mode);
+    }
+    if (quality && quality !== "balanced") segments.push(quality);
+    if (preset) segments.push(preset);
+    const total = Math.max(0, Math.floor(Number(batch.total ?? 0) || 0));
+    const ok = Math.max(0, Math.floor(Number(batch.succeeded ?? 0) || 0));
     const errCount = Array.isArray(batch.failed) ? batch.failed.length : 0;
     const partialCount = Array.isArray(batch.partial) ? batch.partial.length : 0;
     const parts = [`${ok}/${total} readable`];
@@ -151,39 +200,100 @@ export function formatCompactRouteLine(route: Route, auto?: Record<string, unkno
     if (errCount) parts.push(`${errCount} error`);
     segments.push(parts.join(", "));
   } else if (auto?.crossCheck && typeof auto.crossCheck === "object") {
-    const cc = auto.crossCheck as { routes?: Array<{ provider?: string }>; status?: string; corroborated?: number };
-    const providers = (cc.routes ?? []).map((r) => r.provider).filter(Boolean);
-    const head = providers.length >= 2 ? `route ${providers.join("+")}` : `route ${route.provider}/${route.tool}`;
-    segments.push(head);
-    if (typeof auto.mode === "string") {
-      segments.push(auto.modeInferred === true && auto.mode !== "general" ? `${auto.mode}(inferred)` : auto.mode);
+    const cc = auto.crossCheck as {
+      routes?: Array<{ provider?: string }>;
+      providers?: string[];
+      status?: string;
+      corroborated?: number;
+      failed?: unknown[];
+      empty?: unknown[];
+    };
+    const providers = Array.isArray(cc.routes)
+      ? cc.routes.map((r) => (typeof r?.provider === "string" ? sanitizeProviderToken(r.provider) : "")).filter(Boolean)
+      : Array.isArray(cc.providers)
+        ? cc.providers.map((p) => (typeof p === "string" ? sanitizeProviderToken(p) : "")).filter(Boolean)
+        : [];
+    segments.push(providers.length >= 2 ? `route ${providers.join("+")}` : singleHead);
+    const mode = formatModeSegment(auto, true);
+    if (mode) segments.push(mode);
+    if (quality && quality !== "balanced") segments.push(quality);
+    if (preset) segments.push(preset);
+    if (typeof auto.freshness === "string") {
+      const freshness = sanitizeSegmentToken(auto.freshness);
+      if (freshness) segments.push(`freshness=${freshness}`);
     }
-    if (typeof auto.quality === "string" && auto.quality !== "balanced") segments.push(auto.quality);
-    if (typeof auto.freshness === "string") segments.push(`freshness=${auto.freshness}`);
-    segments.push(`cross-check ${cc.status ?? "partial"} (${Number(cc.corroborated ?? 0)} corroborated)`);
+    const status = typeof cc.status === "string" ? sanitizeSegmentToken(cc.status) || "partial" : "partial";
+    const corroborated = Math.max(0, Math.floor(Number(cc.corroborated ?? 0) || 0));
+    const ccDetails = [`${corroborated} corroborated`];
+    const ccFailed = Array.isArray(cc.failed)
+      ? cc.failed.map((item) => (typeof item === "string" ? sanitizeProviderToken(item) : "")).filter(Boolean)
+      : [];
+    const ccEmpty = Array.isArray(cc.empty)
+      ? cc.empty.map((item) => (typeof item === "string" ? sanitizeProviderToken(item) : "")).filter(Boolean)
+      : [];
+    if (ccFailed.length) ccDetails.push(`failed=${ccFailed.join(",")}`);
+    if (ccEmpty.length) ccDetails.push(`empty=${ccEmpty.join(",")}`);
+    segments.push(`cross-check ${status} (${ccDetails.join("; ")})`);
   } else {
-    segments.push(`route ${route.provider}/${route.tool}`);
-    if (typeof auto?.mode === "string") {
-      segments.push(auto.modeInferred === true && auto.mode !== "general" ? `${auto.mode}(inferred)` : auto.mode);
-    }
-    if (typeof auto?.quality === "string" && auto.quality !== "balanced") segments.push(auto.quality);
-    if (typeof auto?.freshness === "string") segments.push(`freshness=${auto.freshness}`);
-    if (typeof auto?.view === "string" && auto.view !== "content") segments.push(auto.view);
-    if (typeof auto?.find === "string" && auto.find) segments.push(`find="${auto.find.slice(0, 40)}"`);
-    if (auto?.page && typeof auto.page === "object") {
-      const page = auto.page as { status?: string; nextOffset?: number };
-      if (page.status && page.status !== "readable") segments.push(page.status);
+    segments.push(singleHead);
+    if (auto) {
+      const mode = formatModeSegment(auto, false);
+      if (mode) segments.push(mode);
+      if (quality && quality !== "balanced") segments.push(quality);
+      if (preset) segments.push(preset);
+      if (typeof auto.freshness === "string") {
+        const freshness = sanitizeSegmentToken(auto.freshness);
+        if (freshness) segments.push(`freshness=${freshness}`);
+      }
+      if (typeof auto.view === "string" && auto.view !== "content") {
+        const view = sanitizeSegmentToken(auto.view);
+        if (view) segments.push(view);
+      }
+      if (typeof auto.find === "string" && auto.find) {
+        const find = sanitizeHeaderText(auto.find, 40).replace(/"/g, "'");
+        if (find) segments.push(`find="${find}"`);
+      }
+      if (auto.page && typeof auto.page === "object") {
+        const page = auto.page as { status?: unknown; nextOffset?: unknown };
+        if (typeof page.status === "string" && page.status && page.status !== "readable") {
+          const pageStatus = sanitizeSegmentToken(page.status);
+          if (pageStatus) segments.push(pageStatus);
+        }
+        if (typeof page.nextOffset === "number" && Number.isFinite(page.nextOffset) && page.nextOffset > 0) {
+          segments.push(`next offset=${Math.floor(page.nextOffset)}`);
+        }
+      }
     }
   }
-  if (typeof auto?.summaryNote === "string" && auto.summaryNote) segments.push(auto.summaryNote);
+
+  if (typeof auto?.selection === "string" && auto.selection) {
+    if (auto.selection === "renewable-allowance") segments.push("allowance");
+    else {
+      const sel = sanitizeSegmentToken(auto.selection);
+      if (sel) segments.push(sel);
+    }
+  }
+  if (typeof auto?.summaryNote === "string" && auto.summaryNote) {
+    const note = sanitizeHeaderText(auto.summaryNote, 160);
+    if (note) segments.push(note);
+  }
   if (typeof auto?.cached === "string" && auto.cached) {
-    segments.push(auto.stale === true ? `stale cached ${auto.cached}` : `cached ${auto.cached}`);
+    const age = sanitizeSegmentToken(auto.cached);
+    if (age) segments.push(auto.stale === true ? `stale cached ${age}` : `cached ${age}`);
   }
   if (Array.isArray(auto?.attempts)) {
     const failed = (auto.attempts as Array<{ provider?: string; tool?: string; outcome?: string; status?: number }>)
-      .filter((a) => a.outcome && a.outcome !== "success" && a.outcome !== "skipped" && a.outcome !== "cancelled");
+      .filter((a) => a && typeof a === "object" && a.outcome && a.outcome !== "success" && a.outcome !== "skipped" && a.outcome !== "cancelled")
+      .map((a) => {
+        const label = sanitizeToolToken(a.provider || a.tool || "");
+        const detail = typeof a.status === "number" && Number.isFinite(a.status)
+          ? String(Math.floor(a.status))
+          : sanitizeSegmentToken(a.outcome ?? "");
+        return label && detail ? `${label}:${detail}` : "";
+      })
+      .filter(Boolean);
     if (failed.length) {
-      segments.push(`tried ${failed.map((a) => `${a.provider ?? a.tool}:${a.status ?? a.outcome}`).join(",")}`);
+      segments.push(`tried ${failed.join(",")}`);
     }
   }
   return `[${segments.join(" | ")}]`;
@@ -214,54 +324,11 @@ export function parseRouteHeader(text: string): { provider: string; tool?: strin
 
 /**
  * The single leading text block that tells the model which route answered.
- * It carries only what the model can act on; the full route and attempt
- * details stay in structuredContent and _meta.
+ * It carries only what the model can act on as a compact single line; the full
+ * route and attempt details stay in structuredContent and _meta.
  */
 export function routeBlock(route: Route, auto?: Record<string, unknown>): { type: "text"; text: string } {
-  const visible: Record<string, unknown> = { searchToolkitRoute: { provider: route.provider, tool: route.tool } };
-  if (auto) visible.searchToolkitAuto = modelVisibleAuto(auto);
-  return { type: "text", text: JSON.stringify(visible) };
-}
-
-function modelVisibleAuto(auto: Record<string, unknown>): Record<string, unknown> {
-  const { candidateRank: _rank, providerAttempt: _attempt, attempts, crossCheck, batch, ...rest } = auto;
-  const visible: Record<string, unknown> = { ...rest };
-  if (Array.isArray(attempts)) {
-    const list = (attempts as Array<{ tool?: string; outcome?: string; status?: number }>)
-      .filter((attempt) => attempt.outcome !== "skipped");
-    // A first-try success (ignoring zero-cost optional probes) says nothing the route does not already say.
-    const summarized = crossCheck && auto.providerAttempt === undefined;
-    if (!summarized && (list.length > 1 || list.some((attempt) => attempt.outcome !== "success"))) {
-      visible.attempts = list.map((attempt) => `${attempt.tool}:${attempt.status ?? attempt.outcome}`);
-    }
-  }
-  if (crossCheck && typeof crossCheck === "object") {
-    const check = crossCheck as {
-      routes?: Array<{ provider?: string }>; failed?: unknown; empty?: unknown; status?: unknown; corroborated?: unknown;
-    };
-    visible.crossCheck = {
-      providers: (check.routes ?? []).map((item) => item.provider),
-      ...(Array.isArray(check.failed) && check.failed.length ? { failed: check.failed } : {}),
-      ...(Array.isArray(check.empty) && check.empty.length ? { empty: check.empty } : {}),
-      status: check.status,
-      corroborated: check.corroborated,
-    };
-  }
-  if (batch && typeof batch === "object") {
-    const summary = batch as {
-      total?: number; succeeded?: number; partial?: string[]; failed?: Array<{ url?: string }>;
-      pages?: Array<{ url: string; status: string }>;
-    };
-    const notices = summary.pages?.filter(({ status }) => status !== "readable" && status !== "partial");
-    visible.batch = {
-      total: summary.total,
-      succeeded: summary.succeeded,
-      ...(summary.partial?.length ? { partial: summary.partial } : {}),
-      ...(notices?.length ? { notices } : {}),
-      ...(summary.failed?.length ? { failed: summary.failed.map((item) => item.url) } : {}),
-    };
-  }
-  return visible;
+  return { type: "text", text: formatCompactRouteLine(route, auto) };
 }
 
 /** Update the same route metadata in the text, structured result, and MCP _meta. */
