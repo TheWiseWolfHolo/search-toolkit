@@ -1,14 +1,16 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { HttpError } from "../../errors.js";
+import { HttpError, InvalidRequestError } from "../../errors.js";
 import { redact } from "../../provenance.js";
 import type { ProviderConfig } from "../../types.js";
 import {
-  baseUrlOf, cleanHosts, postJson, searchTool, timeoutOf,
+  baseUrlOf, cleanHosts, searchTool, timeoutOf,
   type RestAdapter, type RestAdapterContext,
 } from "../base.js";
+import { postProviderJson } from "../http.js";
 import {
   arrayArg, DEFAULT_ITEM_TEXT_CHARS, formatEpochDate, intArg, normalizeItem, objectRecord, objectValue, optionalIntArg, stringArg,
 } from "../normalize.js";
+import { requireNonBlankQuery } from "../schema.js";
 
 const NEED_CONTENT_MAX_CHARS = 32_000;
 const MAX_RESULTS = 50;
@@ -28,6 +30,29 @@ const DOUBAO_CODE_STATUS: Record<number, number> = {
   700901: 401,
   700902: 401,
 };
+
+function checkDoubaoBusinessError(data: Record<string, unknown>): Error | undefined {
+  const metaError = objectRecord(objectRecord(data.ResponseMetadata).Error);
+  if (!metaError.Code && !metaError.CodeN && !metaError.Message) return undefined;
+  const codeN = typeof metaError.CodeN === "number" ? metaError.CodeN : Number(metaError.CodeN);
+  const code = String(metaError.Code ?? "").trim();
+  const rawMessage = String(metaError.Message ?? code ?? "Doubao error");
+  const safeMessage = redact(rawMessage).slice(0, 500);
+  const combined = `${code} ${safeMessage}`;
+  const mapped = Number.isInteger(codeN) ? DOUBAO_CODE_STATUS[codeN] : undefined;
+  const status = mapped !== undefined
+    ? mapped
+    : /balance|quota|arrears|insufficient|renew|reactivate|余额不足|欠费|配额/i.test(combined)
+      ? 402
+      : /rate[\s_-]?limit|qps|throttl|too[\s_-]?many[\s_-]?requests|concurrency|限流|并发|频率/i.test(combined)
+        ? 429
+        : /auth|token|signature|forbidden|invalid[\s_-]?api[\s_-]?key|access[\s_-]?denied|unauthorized|鉴权|密钥无效/i.test(combined)
+          ? 401
+          : /invalid[\s_-]?param(?:eter)?|missing[\s_-]?param(?:eter)?|bad[\s_-]?request|参数(?:错误|无效|缺失)/i.test(combined)
+            ? 422
+            : 502;
+  return new HttpError(`HTTP ${status}: ${safeMessage}${code ? ` (${code})` : ""}`, status);
+}
 
 export class DoubaoAdapter implements RestAdapter {
   tools(): Tool[] {
@@ -53,12 +78,16 @@ export class DoubaoAdapter implements RestAdapter {
   }
 
   async call(
-    _tool: string,
+    tool: string,
     args: Record<string, unknown>,
     key: string,
     config?: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
+    if (tool !== "doubao_search") {
+      throw new InvalidRequestError(`Unsupported Doubao tool: ${tool}`);
+    }
+    const query = requireNonBlankQuery(args, "query", "doubao_search");
     const filter: Record<string, unknown> = { NeedUrl: true };
     const sites = cleanHosts(arrayArg(args, "sites")).slice(0, 20);
     const blockHosts = cleanHosts(arrayArg(args, "blockHosts")).slice(0, 5);
@@ -71,7 +100,7 @@ export class DoubaoAdapter implements RestAdapter {
 
     const limit = intArg(args, "limit", 6, 1, MAX_RESULTS);
     const body: Record<string, unknown> = {
-      Query: stringArg(args, "query"),
+      Query: query,
       SearchType: "web",
       Count: limit,
       Filter: filter,
@@ -89,32 +118,17 @@ export class DoubaoAdapter implements RestAdapter {
     if (maxWaitTime !== undefined) body.MaxWaitTime = maxWaitTime;
 
     const defaultTimeoutMs = enableWaiting ? 15_000 + (maxWaitTime ?? 5_000) : 15_000;
-    const data = await postJson(baseUrlOf(config, "https://open.feedcoopapi.com/search_api/web_search"),
-      { Authorization: `Bearer ${key}`, "Content-Type": "application/json; charset=utf-8" }, body, {
-      timeoutMs: timeoutOf(config, defaultTimeoutMs),
-      signal: context?.signal,
-    });
-    const metaError = objectRecord(objectRecord(data.ResponseMetadata).Error);
-    if (metaError.Code || metaError.CodeN || metaError.Message) {
-      const codeN = typeof metaError.CodeN === "number" ? metaError.CodeN : Number(metaError.CodeN);
-      const code = String(metaError.Code ?? "").trim();
-      const rawMessage = String(metaError.Message ?? code ?? "Doubao error");
-      const safeMessage = redact(rawMessage).slice(0, 500);
-      const combined = `${code} ${safeMessage}`;
-      const mapped = Number.isInteger(codeN) ? DOUBAO_CODE_STATUS[codeN] : undefined;
-      const status = mapped !== undefined
-        ? mapped
-        : /balance|quota|arrears|insufficient|renew|reactivate|余额不足|欠费|配额/i.test(combined)
-          ? 402
-          : /rate[\s_-]?limit|qps|throttl|too[\s_-]?many[\s_-]?requests|concurrency|限流|并发|频率/i.test(combined)
-            ? 429
-            : /auth|token|signature|forbidden|invalid[\s_-]?api[\s_-]?key|access[\s_-]?denied|unauthorized|鉴权|密钥无效/i.test(combined)
-              ? 401
-              : /invalid[\s_-]?param(?:eter)?|missing[\s_-]?param(?:eter)?|bad[\s_-]?request|参数(?:错误|无效|缺失)/i.test(combined)
-                ? 422
-                : 502;
-      throw new HttpError(`HTTP ${status}: ${safeMessage}${code ? ` (${code})` : ""}`, status);
-    }
+    const data = await postProviderJson(
+      baseUrlOf(config, "https://open.feedcoopapi.com/search_api/web_search"),
+      { Authorization: `Bearer ${key}`, "Content-Type": "application/json; charset=utf-8" },
+      body,
+      {
+        timeoutMs: timeoutOf(config, defaultTimeoutMs),
+        signal: context?.signal,
+        providerLabel: "Doubao",
+        checkBusinessError: checkDoubaoBusinessError,
+      },
+    );
     const result = data.Result as Record<string, unknown> | undefined;
     const rows = result?.WebResults;
     const maxChars = preferContent ? NEED_CONTENT_MAX_CHARS : DEFAULT_ITEM_TEXT_CHARS;

@@ -1,15 +1,31 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { InvalidRequestError, TargetPageError } from "../../errors.js";
+import { InvalidRequestError } from "../../errors.js";
 import { redact } from "../../provenance.js";
-import type { NormalizedFetchPage, NormalizedFetchPageError, ProviderConfig } from "../../types.js";
+import type { FetchCoverageKind, NormalizedFetchPage, NormalizedFetchPageError, ProviderConfig } from "../../types.js";
 import {
-  cleanDomains, collectValidatedUrls, endpointOf, formatExtractedLink, formatExtractedPage, READ_ONLY_OPEN,
-  requestJson, searchTool, timeoutOf, type RestAdapter, type RestAdapterContext,
+  cleanDomains, collectValidatedUrls, formatExtractedLink, formatExtractedPage, READ_ONLY_OPEN,
+  searchTool, timeoutOf, type RestAdapter, type RestAdapterContext,
 } from "../base.js";
+import { createRequestedUrlMatcher, finalizeBatchFetch } from "../batch-fetch.js";
+import { postProviderJson, resolveProviderEndpoint } from "../http.js";
 import {
   arrayArg, DEFAULT_ITEM_TEXT_CHARS, normalizeParallelImage, normalizeParallelItem, numberArg, objectRecord,
-  stringArg, stringValue,
+  pickDate, stringArg, stringValue,
 } from "../normalize.js";
+import {
+  ISO_DATE_PROP, requireNonBlankQuery, validateIsoCalendarDate, validateRfc3339,
+} from "../schema.js";
+
+const PARALLEL_ROOT = "https://api.parallel.ai";
+const PARALLEL_KNOWN_SUFFIXES = [
+  "/v1/search",
+  "/v1/extract",
+  "/v1/images/search",
+  "/search",
+  "/extract",
+  "/images/search",
+  "/v1",
+] as const;
 
 function formatParallelWarning(entry: unknown): string {
   if (typeof entry === "string") return entry.trim();
@@ -50,7 +66,9 @@ function parallelFetchPolicy(args: Record<string, unknown>): Record<string, stri
   const asOf = stringArg(args, "asOf").trim();
   if (asOf) {
     if (args.maxAgeSeconds !== undefined) throw new InvalidRequestError("asOf and maxAgeSeconds cannot be combined");
-    policy.as_of = asOf;
+    policy.as_of = /^\d{4}-\d{2}-\d{2}$/.test(asOf)
+      ? validateIsoCalendarDate(asOf, "asOf")
+      : validateRfc3339(asOf, "asOf");
   } else if (typeof args.maxAgeSeconds === "number" && Number.isFinite(args.maxAgeSeconds)) {
     policy.max_age_seconds = Math.max(600, Math.round(args.maxAgeSeconds));
   }
@@ -83,7 +101,7 @@ function parallelSourcePolicy(
   if (exclude.length) sourcePolicy.exclude_domains = exclude;
   if (options.allowAfterDate) {
     const afterDate = stringArg(args, "afterDate").trim();
-    if (afterDate) sourcePolicy.after_date = afterDate;
+    if (afterDate) sourcePolicy.after_date = validateIsoCalendarDate(afterDate, "afterDate");
   }
   const hasPathPrefix = [...include, ...exclude].some((entry) => entry.includes("/"));
   return {
@@ -145,7 +163,7 @@ export class ParallelAdapter implements RestAdapter {
         maxCharsPerResult: { type: "integer", minimum: 1, description: "Approximate per-result budget; mapped to max_chars_total when maxCharsTotal is unset" },
         includeDomains: { type: "array", items: { type: "string" } },
         excludeDomains: { type: "array", items: { type: "string" } },
-        afterDate: { type: "string", format: "date", description: "Only include content published on or after this YYYY-MM-DD date" },
+        afterDate: { ...ISO_DATE_PROP("Only include content published on or after this YYYY-MM-DD date"), format: "date" },
         maxAgeSeconds: { type: "integer", minimum: 600, description: "Max cached page age in seconds before a live fetch (not a publish-date filter; use afterDate)" },
         timeoutSeconds: { type: "number", exclusiveMinimum: 0, description: "Timeout in seconds for live fetch when content is unavailable in cache" },
         disableCacheFallback: { type: "boolean", description: "When true, fail instead of falling back to stale cached content if live fetch fails or times out" },
@@ -257,7 +275,7 @@ export class ParallelAdapter implements RestAdapter {
     config: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
-    const query = stringArg(args, "query");
+    const query = requireNonBlankQuery(args, "query", "parallel_search");
     const searches = arrayArg(args, "searchQueries");
     const localWarnings: string[] = [];
     const body: Record<string, unknown> = {
@@ -301,14 +319,16 @@ export class ParallelAdapter implements RestAdapter {
     const defaultTimeoutMs = fetchTimeoutSeconds !== undefined
       ? Math.max(60_000, Math.round(fetchTimeoutSeconds * 1000) + 15_000)
       : 60_000;
-    const data = await requestJson(endpointOf(config, "https://api.parallel.ai", "/v1/search"), {
-      method: "POST",
-      headers: { "x-api-key": key, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs: timeoutOf(config, defaultTimeoutMs),
-      ...(context?.signal ? { signal: context.signal } : {}),
-    });
+    const data = await postProviderJson(
+      resolveProviderEndpoint(config, PARALLEL_ROOT, "/v1/search", PARALLEL_KNOWN_SUFFIXES),
+      { "x-api-key": key },
+      body,
+      {
+        timeoutMs: timeoutOf(config, defaultTimeoutMs),
+        signal: context?.signal,
+        providerLabel: "Parallel",
+      },
+    );
     const maxCharsTotalNum = typeof body.max_chars_total === "number" && Number.isFinite(body.max_chars_total)
       ? Math.min(32_000, Math.max(1, Math.round(body.max_chars_total)))
       : 0;
@@ -368,6 +388,8 @@ export class ParallelAdapter implements RestAdapter {
     const maxCharsPerResult = typeof args.maxCharsPerResult === "number" && Number.isFinite(args.maxCharsPerResult)
       ? args.maxCharsPerResult
       : undefined;
+    const hasLengthCap = maxCharsPerResult !== undefined
+      || (typeof args.maxCharsTotal === "number" && Number.isFinite(args.maxCharsTotal));
     if (fullContent) {
       advanced.full_content = maxCharsPerResult !== undefined ? { max_chars_per_result: maxCharsPerResult } : true;
     } else if (maxCharsPerResult !== undefined) {
@@ -381,82 +403,56 @@ export class ParallelAdapter implements RestAdapter {
     const defaultTimeoutMs = mode === "advanced"
       ? (fetchTimeoutSeconds !== undefined ? Math.max(60_000, Math.round(fetchTimeoutSeconds * 1000) + 20_000) : 180_000)
       : (fetchTimeoutSeconds !== undefined ? Math.max(60_000, Math.round(fetchTimeoutSeconds * 1000) + 15_000) : 60_000);
-    const data = await requestJson(endpointOf(config, "https://api.parallel.ai", "/v1/extract"), {
-      method: "POST",
-      headers: { "x-api-key": key, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs: timeoutOf(config, defaultTimeoutMs, mode === "advanced" ? { maxMs: 600_000 } : undefined),
-      ...(context?.signal ? { signal: context.signal } : {}),
-    });
+    const data = await postProviderJson(
+      resolveProviderEndpoint(config, PARALLEL_ROOT, "/v1/extract", PARALLEL_KNOWN_SUFFIXES),
+      { "x-api-key": key },
+      body,
+      {
+        timeoutMs: timeoutOf(config, defaultTimeoutMs, mode === "advanced" ? { maxMs: 600_000 } : undefined),
+        signal: context?.signal,
+        providerLabel: "Parallel",
+      },
+    );
     const results = Array.isArray(data.results) ? data.results.map(objectRecord) : [];
     const errors = Array.isArray(data.errors) ? data.errors.map(objectRecord) : [];
-    const matchRequestedUrl = buildParallelUrlMatcher(urls);
-    const seenErrorUrls = new Set<string>();
-    const pageErrors: NormalizedFetchPageError[] = errors
-      .map((entry): NormalizedFetchPageError | undefined => {
-        const rawErrUrl = stringValue(entry.url)?.trim();
-        const errUrl = matchRequestedUrl(rawErrUrl) ?? rawErrUrl;
-        if (!errUrl || seenErrorUrls.has(errUrl)) return undefined;
-        seenErrorUrls.add(errUrl);
-        const status = typeof entry.http_status_code === "number"
-          && Number.isInteger(entry.http_status_code)
-          && entry.http_status_code >= 400
-          && entry.http_status_code <= 599
-          ? entry.http_status_code
-          : undefined;
-        const rawDetail = stringValue(entry.content)?.trim() || stringValue(entry.error_type)?.trim() || "fetch_error";
-        const detail = redact(rawDetail).slice(0, 500);
-        return {
-          url: errUrl,
-          error: `Parallel extract failed${status ? ` (page answered ${status})` : ""}: ${detail}`,
-          ...(status !== undefined ? { status } : {}),
-        };
-      })
-      .filter((item): item is NormalizedFetchPageError => item !== undefined);
-    if (results.length === 0 && errors.length > 0) {
-      const firstErr = errors[0] ?? {};
-      const firstStatus = typeof firstErr.http_status_code === "number"
-        && Number.isInteger(firstErr.http_status_code)
-        && firstErr.http_status_code >= 400
-        && firstErr.http_status_code <= 599
-        ? firstErr.http_status_code
-        : undefined;
-      const rawDetail = stringValue(firstErr.content)?.trim() || stringValue(firstErr.error_type)?.trim() || "fetch_error";
-      const detail = redact(rawDetail).slice(0, 500);
-      for (const reqUrl of urls) {
-        if (!seenErrorUrls.has(reqUrl)) {
-          seenErrorUrls.add(reqUrl);
-          pageErrors.push({
-            url: reqUrl,
-            error: "Parallel extract omitted target page from response",
-          });
-        }
-      }
-      const sharedStatus = pageErrors.length > 0 && pageErrors.every((entry) => entry.status === pageErrors[0]!.status)
-        ? pageErrors[0]!.status
-        : undefined;
-      throw new TargetPageError(
-        `Parallel extract failed${firstStatus ? ` (page answered ${firstStatus})` : ""}: ${detail}`,
-        sharedStatus,
-        pageErrors.length ? pageErrors : undefined,
-      );
-    }
-    const batchPages: NormalizedFetchPage[] = [];
-    const batchErrors: NormalizedFetchPageError[] = [...pageErrors];
+    const matcher = createRequestedUrlMatcher(urls);
+
     const seenPageUrls = new Set<string>();
-    const sections: string[] = [];
+    const seenErrorUrls = new Set<string>();
+    const batchPages: NormalizedFetchPage[] = [];
+    const batchErrors: NormalizedFetchPageError[] = [];
+    const acquiredByUrl = new Map<string, string>();
+
+    for (const entry of errors) {
+      const rawErrUrl = stringValue(entry.url)?.trim();
+      const errUrl = (errors.length === 1 ? matcher.matchOrSingle(rawErrUrl) : matcher.match(rawErrUrl)) ?? rawErrUrl;
+      if (!errUrl || seenErrorUrls.has(errUrl)) continue;
+      seenErrorUrls.add(errUrl);
+      const status = typeof entry.http_status_code === "number"
+        && Number.isInteger(entry.http_status_code)
+        && entry.http_status_code >= 400
+        && entry.http_status_code <= 599
+        ? entry.http_status_code
+        : undefined;
+      const rawDetail = stringValue(entry.content)?.trim() || stringValue(entry.error_type)?.trim() || "fetch_error";
+      const detail = redact(rawDetail).slice(0, 500);
+      batchErrors.push({
+        url: errUrl,
+        error: `Parallel extract failed${status ? ` (page answered ${status})` : ""}: ${detail}`,
+        ...(status !== undefined ? { status } : {}),
+      });
+    }
+
+    const unmatchedPages: Array<{ page: NormalizedFetchPage; displayUrl: string; acquiredAt?: string }> = [];
     for (const entry of results) {
       const title = stringValue(entry.title)?.trim();
       const requestedUrl = stringValue(entry.url)?.trim();
       const finalUrl = stringValue(entry.final_url)?.trim();
-      const displayUrl = finalUrl || requestedUrl;
-      const canonicalUrl = matchRequestedUrl(requestedUrl)
-        ?? matchRequestedUrl(finalUrl)
-        ?? (results.length === 1 && urls.length === 1 ? urls[0] : undefined)
-        ?? requestedUrl
-        ?? displayUrl;
-      const date = stringValue(entry.publish_date)?.trim();
+      const displayUrl = finalUrl || requestedUrl || "";
+      const matchedUrl = results.length === 1
+        ? matcher.matchOrSingle(requestedUrl, finalUrl)
+        : matcher.match(requestedUrl, finalUrl);
+      const date = pickDate(entry, ["publish_date", "published_date", "publishedAt", "published_at", "date"]);
       const acquiredAt = stringValue(entry.acquired_at)?.trim();
       const full = stringValue(entry.full_content)?.trim();
       const excerpts = Array.isArray(entry.excerpts)
@@ -467,58 +463,90 @@ export class ParallelAdapter implements RestAdapter {
         ? entry.links.slice(0, 50).map(formatExtractedLink).filter(Boolean)
         : [];
       if (!bodyText && !links.length) {
-        if (canonicalUrl && !seenPageUrls.has(canonicalUrl) && !seenErrorUrls.has(canonicalUrl)) {
-          seenErrorUrls.add(canonicalUrl);
-          batchErrors.push({ url: canonicalUrl, error: "Parallel extract returned no content for the page" });
+        const emptyTarget = matchedUrl ?? requestedUrl ?? displayUrl;
+        if (emptyTarget && !seenPageUrls.has(emptyTarget) && !seenErrorUrls.has(emptyTarget)) {
+          seenErrorUrls.add(emptyTarget);
+          batchErrors.push({ url: emptyTarget, error: "Parallel extract returned no content for the page" });
         }
         continue;
       }
-      if (canonicalUrl && !seenPageUrls.has(canonicalUrl)) {
-        seenPageUrls.add(canonicalUrl);
-        const excerptOnly = !full && Boolean(excerpts);
-        batchPages.push({
-          url: canonicalUrl,
-          ...(finalUrl && finalUrl !== canonicalUrl ? { finalUrl } : {}),
-          ...(title ? { title } : {}),
-          ...(date ? { date } : {}),
-          text: bodyText,
-          ...(links.length ? { links } : {}),
-          ...(excerptOnly ? { excerptOnly: true } : {}),
-        });
-      }
-      sections.push(formatParallelExtractedSection({
+      const excerptOnly = !full && Boolean(excerpts);
+      const coverage: FetchCoverageKind = excerptOnly ? "excerpt" : hasLengthCap ? "prefix" : "full";
+      const page: NormalizedFetchPage = {
+        url: matchedUrl ?? requestedUrl ?? displayUrl,
+        ...(finalUrl && finalUrl !== (matchedUrl ?? requestedUrl) ? { finalUrl } : {}),
         ...(title ? { title } : {}),
-        ...(displayUrl ? { url: displayUrl } : {}),
         ...(date ? { date } : {}),
-        ...(acquiredAt ? { acquiredAt } : {}),
-        body: bodyText,
+        text: bodyText,
         ...(links.length ? { links } : {}),
-      }));
-    }
-    for (const reqUrl of urls) {
-      if (!seenPageUrls.has(reqUrl) && !seenErrorUrls.has(reqUrl)) {
-        seenErrorUrls.add(reqUrl);
-        batchErrors.push({ url: reqUrl, error: "Parallel extract omitted target page from response" });
+        ...(excerptOnly ? { excerptOnly: true } : {}),
+        coverage,
+      };
+      if (matchedUrl) {
+        if (!seenPageUrls.has(matchedUrl)) {
+          seenPageUrls.add(matchedUrl);
+          batchPages.push(page);
+          if (acquiredAt) acquiredByUrl.set(matchedUrl, acquiredAt);
+        }
+      } else if (displayUrl) {
+        unmatchedPages.push({ page, displayUrl, ...(acquiredAt ? { acquiredAt } : {}) });
       }
     }
-    if (!sections.length) {
-      throw new TargetPageError(
-        "Parallel extract returned no content for the page",
-        undefined,
-        batchErrors.length ? batchErrors : undefined,
-      );
+
+    const missingRequested = urls.filter((u) => !seenPageUrls.has(u) && !seenErrorUrls.has(u));
+    if (unmatchedPages.length === 1 && missingRequested.length === 1) {
+      const only = unmatchedPages[0]!;
+      const targetReq = missingRequested[0]!;
+      seenPageUrls.add(targetReq);
+      batchPages.push({
+        ...only.page,
+        url: targetReq,
+        ...(only.displayUrl !== targetReq ? { finalUrl: only.displayUrl } : {}),
+      });
+      if (only.acquiredAt) acquiredByUrl.set(targetReq, only.acquiredAt);
+    } else {
+      for (const item of unmatchedPages) {
+        if (!item.page.url || seenPageUrls.has(item.page.url)) continue;
+        seenPageUrls.add(item.page.url);
+        batchPages.push(item.page);
+        if (item.acquiredAt) acquiredByUrl.set(item.page.url, item.acquiredAt);
+      }
     }
-    return {
-      text: sections.join("\n\n---\n\n"),
-      results,
-      errors,
-      batchPages,
-      batchErrors,
-      extractId: data.extract_id,
-      sessionId: data.session_id,
+
+    const finalized = finalizeBatchFetch({
+      label: "Parallel extract",
+      requestedUrls: urls,
+      pages: batchPages,
+      errors: batchErrors,
       warnings: mergeWarnings(data.warnings),
-      usage: data.usage,
-    };
+      omittedMessage: results.length === 0 && errors.length === 0
+        ? "Parallel extract returned no content for the page"
+        : "Parallel extract omitted target page from response",
+      extra: {
+        results,
+        errors,
+        extractId: data.extract_id,
+        sessionId: data.session_id,
+        usage: data.usage,
+      },
+    });
+
+    if (acquiredByUrl.size > 0) {
+      const sections = batchPages.map((page) => {
+        const acquiredAt = acquiredByUrl.get(page.url);
+        return formatParallelExtractedSection({
+          ...(page.title ? { title: page.title } : {}),
+          url: page.finalUrl ?? page.url,
+          ...(page.date ? { date: page.date } : {}),
+          ...(acquiredAt ? { acquiredAt } : {}),
+          body: page.text,
+          ...(page.links?.length ? { links: page.links } : {}),
+        });
+      });
+      return { ...finalized, text: sections.join("\n\n---\n\n") };
+    }
+
+    return finalized;
   }
 
   private async callImageSearch(
@@ -527,7 +555,7 @@ export class ParallelAdapter implements RestAdapter {
     config: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
-    const query = stringArg(args, "query");
+    const query = requireNonBlankQuery(args, "query", "parallel_image_search");
     const searches = arrayArg(args, "searchQueries");
     const limit = Math.min(20, Math.max(1, Math.round(numberArg(args, "limit", 10))));
     const body: Record<string, unknown> = {
@@ -547,59 +575,24 @@ export class ParallelAdapter implements RestAdapter {
     if (sourcePolicy) advanced.source_policy = sourcePolicy;
     if (stringArg(args, "location").trim()) advanced.location = stringArg(args, "location").trim().toLowerCase();
     body.advanced_settings = advanced;
-    const data = await requestJson(endpointOf(config, "https://api.parallel.ai", "/v1/images/search"), {
-      method: "POST",
-      headers: { "x-api-key": key, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs: timeoutOf(config, 30_000),
-      ...(context?.signal ? { signal: context.signal } : {}),
-    });
+    const data = await postProviderJson(
+      resolveProviderEndpoint(config, PARALLEL_ROOT, "/v1/images/search", PARALLEL_KNOWN_SUFFIXES),
+      { "x-api-key": key },
+      body,
+      {
+        timeoutMs: timeoutOf(config, 30_000),
+        signal: context?.signal,
+        providerLabel: "Parallel",
+      },
+    );
     return {
-      items: Array.isArray(data.results) ? data.results.slice(0, limit).map(normalizeParallelImage) : [],
+      items: Array.isArray(data.results)
+        ? data.results.map(normalizeParallelImage).filter((item) => Boolean(item.imageUrl)).slice(0, limit)
+        : [],
       searchId: data.search_id,
       sessionId: data.session_id,
       warnings: mergeWarnings(data.warnings),
       usage: data.usage,
     };
   }
-}
-
-function stripTrailingSlashForMatch(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.pathname.length > 1 && parsed.pathname.endsWith("/")) {
-      parsed.pathname = parsed.pathname.replace(/\/+$/, "");
-    }
-    return parsed.toString();
-  } catch {
-    return rawUrl.replace(/\/+$/, "");
-  }
-}
-
-function buildParallelUrlMatcher(urls: readonly string[]): (candidate: string | undefined) => string | undefined {
-  const byExact = new Set(urls);
-  const byCanonical = new Map<string, string>();
-  const byNoSlash = new Map<string, string | null>();
-  for (const reqUrl of urls) {
-    try {
-      byCanonical.set(new URL(reqUrl).toString(), reqUrl);
-    } catch {
-      byCanonical.set(reqUrl, reqUrl);
-    }
-    const noSlash = stripTrailingSlashForMatch(reqUrl);
-    byNoSlash.set(noSlash, byNoSlash.has(noSlash) ? null : reqUrl);
-  }
-  return (candidate: string | undefined): string | undefined => {
-    if (!candidate) return undefined;
-    if (byExact.has(candidate)) return candidate;
-    try {
-      const hit = byCanonical.get(new URL(candidate).toString());
-      if (hit) return hit;
-    } catch {
-      // Fall through to slash-stripped matching.
-    }
-    const noSlashHit = byNoSlash.get(stripTrailingSlashForMatch(candidate));
-    return noSlashHit ?? undefined;
-  };
 }

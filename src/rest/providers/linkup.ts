@@ -3,24 +3,32 @@ import { HttpError, InvalidRequestError, PlanLimitError, ProviderFaultError, Tar
 import { redact } from "../../provenance.js";
 import type { ImageSearchItem, ProviderConfig, SearchItem } from "../../types.js";
 import {
-  cleanHosts, DEFAULT_MAX_JSON_BYTES, endpointOf, formatExtractedPage, parseRateLimitResetMs, READ_ONLY_OPEN,
-  readLimitedText, searchTool, timeoutOf, validateFetchTargetUrl,
+  ACTION_OPEN, boundedJsonBlock, formatJobStarted, formatJobStatus, validateJobId,
+} from "../async-job.js";
+import {
+  cleanHosts, formatExtractedPage, searchTool, timeoutOf, validateFetchTargetUrl,
   type RestAdapter, type RestAdapterContext,
 } from "../base.js";
 import {
-  arrayArg, intArg, normalizeItem, objectRecord, optionalIntArg, stringArg, stringValue,
+  getProviderJson, postProviderJson, resolveProviderEndpoint, type HttpErrorContext,
+} from "../http.js";
+import {
+  arrayArg, intArg, normalizeItem, objectRecord, optionalIntArg, pickDate, stringArg, stringValue,
 } from "../normalize.js";
+import {
+  assertDateRange, ISO_DATE_PROP, jobStatusTool, READ_ONLY_OPEN, requireNonBlankQuery, validateIsoCalendarDate,
+} from "../schema.js";
 
 const LINKUP_ROOT = "https://api.linkup.so";
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const SAFE_TASK_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
-
-const ACTION_OPEN = {
-  readOnlyHint: false,
-  destructiveHint: false,
-  idempotentHint: false,
-  openWorldHint: true,
-} as const;
+const LINKUP_KNOWN_SUFFIXES = [
+  "/v1/search",
+  "/v1/fetch",
+  "/v1/research",
+  "/search",
+  "/fetch",
+  "/research",
+  "/v1",
+] as const;
 
 const LINKUP_FETCH_TARGET_CODES = new Set([
   "FETCH_ERROR",
@@ -35,13 +43,8 @@ const SCHEMA_ARG = {
   description: "JSON Schema object (or JSON string) with root type 'object'",
 };
 
-interface LinkupRequestOptions {
-  timeoutMs: number;
-  signal?: AbortSignal | undefined;
-  treatNoResultAsEmpty?: boolean;
-}
-
-const NO_RESULT_SENTINEL = Symbol("linkup_no_result");
+/** Identity sentinel returned via classifyHttpError({ okValue }) for Linkup 400 SEARCH_QUERY_NO_RESULT. */
+const NO_RESULT_VALUE: Record<string, unknown> = Object.freeze({});
 
 export class LinkupAdapter implements RestAdapter {
   tools(): Tool[] {
@@ -75,8 +78,8 @@ export class LinkupAdapter implements RestAdapter {
         },
         includeDomains: { type: "array", maxItems: 100, items: { type: "string" }, description: "Hostnames to include" },
         excludeDomains: { type: "array", items: { type: "string" }, description: "Hostnames to exclude" },
-        fromDate: { type: "string", format: "date", description: "Earliest publication date YYYY-MM-DD (excludes undated pages)" },
-        toDate: { type: "string", format: "date", description: "Latest publication date YYYY-MM-DD" },
+        fromDate: { ...ISO_DATE_PROP("Earliest publication date YYYY-MM-DD (excludes undated pages)"), format: "date" },
+        toDate: { ...ISO_DATE_PROP("Latest publication date YYYY-MM-DD"), format: "date" },
         includeImages: { type: "boolean", default: false },
         includeInlineCitations: { type: "boolean", default: false, description: "Inline citations for outputType=sourcedAnswer" },
         structuredOutputSchema: SCHEMA_ARG,
@@ -137,8 +140,8 @@ export class LinkupAdapter implements RestAdapter {
           structuredOutputSchema: SCHEMA_ARG,
           includeDomains: { type: "array", maxItems: 100, items: { type: "string" } },
           excludeDomains: { type: "array", items: { type: "string" } },
-          fromDate: { type: "string", format: "date", description: "Earliest publication date YYYY-MM-DD" },
-          toDate: { type: "string", format: "date", description: "Latest publication date YYYY-MM-DD" },
+          fromDate: { ...ISO_DATE_PROP("Earliest publication date YYYY-MM-DD"), format: "date" },
+          toDate: { ...ISO_DATE_PROP("Latest publication date YYYY-MM-DD"), format: "date" },
         },
         required: ["query"],
         additionalProperties: false,
@@ -146,20 +149,12 @@ export class LinkupAdapter implements RestAdapter {
       annotations: ACTION_OPEN,
     };
 
-    const researchStatus: Tool = {
-      name: "linkup_research_status",
-      title: "Linkup Research Status",
-      description: "Poll a Linkup v1 async research task by id (max 1 request/second).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          id: { type: "string", minLength: 1, description: "Research task ID" },
-        },
-        required: ["id"],
-        additionalProperties: false,
-      },
-      annotations: READ_ONLY_OPEN,
-    };
+    const researchStatus = jobStatusTool(
+      "linkup_research_status",
+      "Linkup Research Status",
+      "Poll a Linkup v1 async research task by id (max 1 request/second).",
+      "id",
+    );
 
     return [search, fetchTool, research, researchStatus];
   }
@@ -187,9 +182,7 @@ export class LinkupAdapter implements RestAdapter {
     config: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
-    const query = stringArg(args, "query").trim();
-    if (!query) throw new InvalidRequestError("linkup_search requires a non-empty query");
-
+    const query = requireNonBlankQuery(args, "query", "linkup_search");
     const depth = stringArg(args, "depth", "fast").trim();
     const outputType = stringArg(args, "outputType", "searchResults").trim();
     const limit = intArg(args, "limit", 10, 1, 20);
@@ -209,13 +202,11 @@ export class LinkupAdapter implements RestAdapter {
     if (includeDomains.length) body.includeDomains = includeDomains;
     if (excludeDomains.length) body.excludeDomains = excludeDomains;
 
-    const fromDate = stringArg(args, "fromDate").trim();
-    const toDate = stringArg(args, "toDate").trim();
-    if (fromDate) validateIsoDate(fromDate, "linkup_search", "fromDate");
-    if (toDate) validateIsoDate(toDate, "linkup_search", "toDate");
-    if (fromDate && toDate && fromDate > toDate) {
-      throw new InvalidRequestError("linkup_search fromDate must be <= toDate");
-    }
+    const rawFromDate = stringArg(args, "fromDate").trim();
+    const rawToDate = stringArg(args, "toDate").trim();
+    const fromDate = rawFromDate ? validateIsoCalendarDate(rawFromDate, "fromDate") : undefined;
+    const toDate = rawToDate ? validateIsoCalendarDate(rawToDate, "toDate") : undefined;
+    assertDateRange(fromDate, toDate, "fromDate", "toDate");
     if (fromDate) body.fromDate = fromDate;
     if (toDate) body.toDate = toDate;
 
@@ -233,19 +224,26 @@ export class LinkupAdapter implements RestAdapter {
       throw new InvalidRequestError("linkup_search structuredOutputSchema requires outputType='structured'");
     }
 
-    const res = await linkupPost(
-      endpointOf(config, LINKUP_ROOT, "/v1/search"),
-      key,
+    const res = await postProviderJson(
+      resolveProviderEndpoint(config, LINKUP_ROOT, "/v1/search", LINKUP_KNOWN_SUFFIXES),
+      { Authorization: `Bearer ${key}` },
       body,
       {
         timeoutMs: timeoutOf(config, depth === "deep" ? 90_000 : 30_000),
         signal: context?.signal,
-        treatNoResultAsEmpty: true,
+        providerLabel: "Linkup",
+        classifyHttpError: (ctx) => mapLinkupHttpError(ctx, true),
       },
     );
 
-    if (res === NO_RESULT_SENTINEL) {
-      return outputType === "structured" ? { data: null } : { items: [] };
+    if (res === NO_RESULT_VALUE) {
+      if (outputType === "sourcedAnswer") {
+        return { text: "No sourced answer found for this query.", citations: [] };
+      }
+      if (outputType === "structured") {
+        return { data: null };
+      }
+      return { items: [] };
     }
 
     if (outputType === "sourcedAnswer") {
@@ -334,19 +332,23 @@ export class LinkupAdapter implements RestAdapter {
       body.instructions = instructions;
     }
 
-    const res = await linkupPost(
-      endpointOf(config, LINKUP_ROOT, "/v1/fetch"),
-      key,
+    const res = await postProviderJson(
+      resolveProviderEndpoint(config, LINKUP_ROOT, "/v1/fetch", LINKUP_KNOWN_SUFFIXES),
+      { Authorization: `Bearer ${key}` },
       body,
       {
         timeoutMs: timeoutOf(config, renderJs || mode === "pro" ? 60_000 : 30_000),
         signal: context?.signal,
+        providerLabel: "Linkup",
+        classifyHttpError: (ctx) => mapLinkupHttpError(ctx, false),
       },
     );
-    if (res === NO_RESULT_SENTINEL) {
-      throw new TargetPageError("Linkup fetch returned no content for the page");
-    }
 
+    const meta = objectRecord(res.metadata);
+    const title = stringValue(res.title)?.trim()
+      || stringValue(res.name)?.trim()
+      || stringValue(meta.title)?.trim();
+    const date = pickDate(res) ?? pickDate(meta);
     const markdown = stringValue(res.markdown)?.trim() ?? "";
     const favicon = stringValue(res.favicon);
     const rawContent = stringValue(res.rawContent) ?? stringValue(res.rawHtml);
@@ -366,7 +368,7 @@ export class LinkupAdapter implements RestAdapter {
     const bodyParts: string[] = [];
     if (markdown) bodyParts.push(markdown);
     if (extractedData !== undefined) {
-      bodyParts.push(`## Extracted Data\n\`\`\`json\n${JSON.stringify(extractedData, null, 2)}\n\`\`\``);
+      bodyParts.push(`## Extracted Data\n\`\`\`json\n${boundedJsonBlock(extractedData)}\n\`\`\``);
     }
     if (!bodyParts.length && rawContent?.trim()) {
       bodyParts.push(rawContent.trim());
@@ -380,12 +382,16 @@ export class LinkupAdapter implements RestAdapter {
     }
 
     const text = formatExtractedPage({
+      ...(title ? { title } : {}),
       url,
+      ...(date ? { date } : {}),
       body: bodyParts.join("\n\n"),
     });
 
     return {
       text,
+      ...(title ? { title } : {}),
+      ...(date ? { date } : {}),
       ...(markdown ? { markdown } : {}),
       ...(favicon ? { favicon } : {}),
       ...(extractedData !== undefined ? { data: extractedData } : {}),
@@ -401,9 +407,7 @@ export class LinkupAdapter implements RestAdapter {
     config: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
-    const query = stringArg(args, "query").trim();
-    if (!query) throw new InvalidRequestError("linkup_research requires a non-empty query");
-
+    const query = requireNonBlankQuery(args, "query", "linkup_research");
     const outputType = stringArg(args, "outputType", "sourcedAnswer").trim();
     const body: Record<string, unknown> = {
       q: query,
@@ -429,34 +433,40 @@ export class LinkupAdapter implements RestAdapter {
     if (includeDomains.length) body.includeDomains = includeDomains;
     if (excludeDomains.length) body.excludeDomains = excludeDomains;
 
-    const fromDate = stringArg(args, "fromDate").trim();
-    const toDate = stringArg(args, "toDate").trim();
-    if (fromDate) validateIsoDate(fromDate, "linkup_research", "fromDate");
-    if (toDate) validateIsoDate(toDate, "linkup_research", "toDate");
-    if (fromDate && toDate && fromDate > toDate) {
-      throw new InvalidRequestError("linkup_research fromDate must be <= toDate");
-    }
+    const rawFromDate = stringArg(args, "fromDate").trim();
+    const rawToDate = stringArg(args, "toDate").trim();
+    const fromDate = rawFromDate ? validateIsoCalendarDate(rawFromDate, "fromDate") : undefined;
+    const toDate = rawToDate ? validateIsoCalendarDate(rawToDate, "toDate") : undefined;
+    assertDateRange(fromDate, toDate, "fromDate", "toDate");
     if (fromDate) body.fromDate = fromDate;
     if (toDate) body.toDate = toDate;
 
-    const res = await linkupPost(
-      endpointOf(config, LINKUP_ROOT, "/v1/research"),
-      key,
+    const res = await postProviderJson(
+      resolveProviderEndpoint(config, LINKUP_ROOT, "/v1/research", LINKUP_KNOWN_SUFFIXES),
+      { Authorization: `Bearer ${key}` },
       body,
-      { timeoutMs: timeoutOf(config, 30_000), signal: context?.signal },
+      {
+        timeoutMs: timeoutOf(config, 30_000),
+        signal: context?.signal,
+        providerLabel: "Linkup",
+        guardNetworkDropAsUnknownAcceptance: true,
+        classifyHttpError: (ctx) => mapLinkupHttpError(ctx, false),
+      },
     );
-    if (res === NO_RESULT_SENTINEL) {
-      throw new HttpError("HTTP 502: unexpected empty response from Linkup research", 502);
-    }
 
     const id = stringValue(res.id) ?? "";
     const status = stringValue(res.status) ?? "pending";
-    const lines = [
-      `Linkup research task created${id ? ` (id: ${id})` : ""} with status "${status}".`,
-      ...(id ? [`Poll with linkup_research_status using id="${id}" (max 1 request/second).`] : []),
-    ];
+    const text = id
+      ? formatJobStarted({
+          label: "Linkup research task",
+          id,
+          statusTool: "linkup_research_status",
+          status,
+          extraLines: ["Poll at most once per second."],
+        })
+      : `Linkup research task started with status "${status}".`;
     return {
-      text: lines.join("\n"),
+      text,
       ...res,
     };
   }
@@ -467,15 +477,17 @@ export class LinkupAdapter implements RestAdapter {
     config: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
-    const id = validateTaskId(stringArg(args, "id"), "linkup_research_status");
-    const res = await linkupGet(
-      endpointOf(config, LINKUP_ROOT, `/v1/research/${encodeURIComponent(id)}`),
-      key,
-      { timeoutMs: timeoutOf(config, 30_000), signal: context?.signal },
+    const id = validateJobId(args.id, "id");
+    const res = await getProviderJson(
+      resolveProviderEndpoint(config, LINKUP_ROOT, `/v1/research/${encodeURIComponent(id)}`, LINKUP_KNOWN_SUFFIXES),
+      { Authorization: `Bearer ${key}` },
+      {
+        timeoutMs: timeoutOf(config, 30_000),
+        signal: context?.signal,
+        providerLabel: "Linkup",
+        classifyHttpError: (ctx) => mapLinkupHttpError(ctx, false),
+      },
     );
-    if (res === NO_RESULT_SENTINEL) {
-      throw new HttpError("HTTP 502: unexpected empty response from Linkup research status", 502);
-    }
 
     const status = stringValue(res.status) ?? "unknown";
     const updatedAt = stringValue(res.updatedAt);
@@ -496,7 +508,7 @@ export class LinkupAdapter implements RestAdapter {
         }
         return {
           ...res,
-          text: `Linkup research ${id}: completed\n\n\`\`\`json\n${JSON.stringify(output, null, 2)}\n\`\`\``,
+          text: formatJobStatus({ label: "Linkup research", id, status, data: output }),
         };
       }
       if (typeof res.output === "string" && res.output.trim()) {
@@ -505,99 +517,45 @@ export class LinkupAdapter implements RestAdapter {
       if (res.output !== undefined && res.output !== null) {
         return {
           ...res,
-          text: `Linkup research ${id}: completed\n\n\`\`\`json\n${JSON.stringify(res.output, null, 2)}\n\`\`\``,
+          text: formatJobStatus({ label: "Linkup research", id, status, data: res.output }),
         };
       }
-      return { ...res, text: `Linkup research ${id}: completed (no output payload)` };
+      return {
+        ...res,
+        text: formatJobStatus({ label: "Linkup research", id, status, summary: "(no output payload)" }),
+      };
     }
 
     if (status === "failed") {
       return {
         ...res,
-        text: `Linkup research ${id}: failed${errorMsg ? ` — ${redact(errorMsg)}` : ""}`,
+        text: formatJobStatus({
+          label: "Linkup research",
+          id,
+          status,
+          ...(errorMsg ? { error: redact(errorMsg) } : {}),
+        }),
       };
     }
 
     return {
       ...res,
-      text: `Linkup research ${id}: ${status}${updatedAt ? ` (updated ${updatedAt})` : ""}. Poll at most once per second.`,
+      text: formatJobStatus({
+        label: "Linkup research",
+        id,
+        status,
+        ...(updatedAt ? { progress: `updated ${updatedAt}` } : {}),
+        summary: "Poll at most once per second.",
+      }),
     };
   }
 }
 
-async function linkupPost(
-  url: string,
-  key: string,
-  body: unknown,
-  options: LinkupRequestOptions,
-): Promise<Record<string, unknown> | typeof NO_RESULT_SENTINEL> {
-  return linkupRequest(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${key}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(body),
-  }, options);
-}
-
-async function linkupGet(
-  url: string,
-  key: string,
-  options: LinkupRequestOptions,
-): Promise<Record<string, unknown> | typeof NO_RESULT_SENTINEL> {
-  return linkupRequest(url, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${key}`,
-    },
-  }, options);
-}
-
-async function linkupRequest(
-  url: string,
-  init: RequestInit,
-  options: LinkupRequestOptions,
-): Promise<Record<string, unknown> | typeof NO_RESULT_SENTINEL> {
-  const timeoutSignal = AbortSignal.timeout(options.timeoutMs);
-  const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
-  const response = await fetch(url, { ...init, redirect: "error", signal });
-  const text = await readLimitedText(response, DEFAULT_MAX_JSON_BYTES, { throwOnLimit: response.ok });
-
-  let parsed: Record<string, unknown> | undefined;
-  try {
-    const raw = JSON.parse(text) as unknown;
-    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-      parsed = raw as Record<string, unknown>;
-    }
-  } catch {
-    // Handled below based on response.ok.
-  }
-
-  if (!response.ok) {
-    const mapped = mapLinkupHttpError(response.status, response.headers, text, parsed, options.treatNoResultAsEmpty === true);
-    if (mapped === NO_RESULT_SENTINEL) return NO_RESULT_SENTINEL;
-    throw mapped;
-  }
-
-  if (!parsed) {
-    throw new HttpError(
-      `HTTP 502: non-JSON response (${redact(text).replace(/\s+/g, " ").slice(0, 120)})`,
-      502,
-      undefined,
-      { noKeyRetry: true },
-    );
-  }
-  return parsed;
-}
-
 function mapLinkupHttpError(
-  status: number,
-  headers: Headers,
-  rawText: string,
-  parsed: Record<string, unknown> | undefined,
+  ctx: HttpErrorContext,
   treatNoResultAsEmpty: boolean,
-): Error | typeof NO_RESULT_SENTINEL {
+): Error | { okValue: Record<string, unknown> } {
+  const { status, rawText, parsed, retryAfterMs } = ctx;
   const errObj = parsed?.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)
     ? parsed.error as Record<string, unknown>
     : undefined;
@@ -610,11 +568,10 @@ function mapLinkupHttpError(
   const details = formatLinkupDetails(errObj?.details);
   const combinedMessage = [baseMessage, details].filter(Boolean).join(": ");
   const safeMsg = redact(combinedMessage || rawText).slice(0, 500);
-  const retryAfterMs = parseRateLimitResetMs(headers);
 
   if (status === 400) {
     if (codeUpper === "SEARCH_QUERY_NO_RESULT" && treatNoResultAsEmpty) {
-      return NO_RESULT_SENTINEL;
+      return { okValue: NO_RESULT_VALUE };
     }
     if (codeUpper === "FETCH_TARGET_NOT_FOUND") {
       return new TargetPageError(safeMsg || "FETCH_TARGET_NOT_FOUND", 404);
@@ -634,13 +591,15 @@ function mapLinkupHttpError(
       return new HttpError(`insufficient credits: ${safeMsg}`, 402);
     }
     if (codeUpper === "EXCEED_BUDGET_LIMIT") {
-      // Stop spinning sibling keys in the same workspace while still permitting cross-provider failover.
+      // Bench sibling keys sharing the same account while still permitting cross-provider failover.
       return new ProviderFaultError(
         `HTTP 429 (EXCEED_BUDGET_LIMIT): ${safeMsg}`,
         {
           scope: "workspace",
           acceptance: "not_accepted",
           status: 402,
+          benchScope: "account",
+          accountScoped: true,
           ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
           stopProviderFailover: false,
         },
@@ -717,18 +676,4 @@ function parseSchemaObject(value: unknown, toolName: string, field: string): Rec
 function serializeSchemaString(value: unknown, toolName: string, field: string): string {
   const parsed = parseSchemaObject(value, toolName, field);
   return JSON.stringify(parsed);
-}
-
-function validateIsoDate(value: string, toolName: string, field: string): void {
-  if (!ISO_DATE_RE.test(value)) {
-    throw new InvalidRequestError(`${toolName} ${field} must be formatted as YYYY-MM-DD`);
-  }
-}
-
-function validateTaskId(raw: string, toolName: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed || !SAFE_TASK_ID_RE.test(trimmed) || trimmed.includes("..")) {
-    throw new InvalidRequestError(`${toolName} requires a valid id`);
-  }
-  return trimmed;
 }

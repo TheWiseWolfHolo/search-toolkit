@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { InvalidRequestError, TargetPageError } from "../src/errors.js";
+import { InvalidRequestError, isTerminalPageError, TargetPageError } from "../src/errors.js";
 import { RestProvider } from "../src/rest/base.js";
 import { TavilyKeylessAdapter } from "../src/rest/providers/tavily-keyless.js";
 import { RotationStore } from "../src/rotation.js";
@@ -190,5 +190,45 @@ test("TavilyKeylessAdapter guards unknown tools and executes keyless through Res
     globalThis.fetch = originalFetch;
     rotation.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("TavilyKeylessAdapter rejects blank queries, preserves proxy prefix, and classifies long 403 unsupported URL responses as non-terminal TargetPageError", async () => {
+  const adapter = new TavilyKeylessAdapter();
+  await assert.rejects(
+    adapter.call("tavily_keyless_search", { query: "   " }, "", keylessConfig()),
+    InvalidRequestError,
+  );
+
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = "";
+  let capturedAuth: string | null = null;
+  globalThis.fetch = async (input, init) => {
+    capturedUrl = String(input);
+    capturedAuth = new Headers(init?.headers).get("Authorization");
+    if (capturedUrl.endsWith("/extract")) {
+      return new Response(
+        JSON.stringify({ padding: "x".repeat(600), detail: { error: "URL is not supported" } }),
+        { status: 403, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return Response.json({ results: [{ title: "Proxy Hit", url: "https://example.com/p", content: "ok" }] });
+  };
+  try {
+    const proxyCfg = keylessConfig("https://proxy.example/tavily/search");
+    const res = await adapter.call("tavily_keyless_search", { query: "proxy check" }, "", proxyCfg) as {
+      items: Array<{ title: string }>;
+    };
+    assert.equal(capturedUrl, "https://proxy.example/tavily/search");
+    assert.equal(capturedAuth, null);
+    assert.equal(res.items[0]?.title, "Proxy Hit");
+
+    await assert.rejects(
+      adapter.call("tavily_keyless_fetch", { url: "https://blocked.example/app" }, "", proxyCfg),
+      (err: unknown) => err instanceof TargetPageError && !isTerminalPageError(err),
+    );
+    assert.equal(capturedUrl, "https://proxy.example/tavily/extract");
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });

@@ -2,12 +2,18 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { abortError, HttpError, InvalidRequestError } from "../../errors.js";
 import type { ProviderConfig } from "../../types.js";
 import {
-  baseUrlOf, cleanHosts, READ_ONLY_OPEN, requestJson, timeoutOf, validateFetchTargetUrl,
+  baseUrlOf, cleanHosts, timeoutOf, validateFetchTargetUrl,
   type RestAdapter, type RestAdapterContext,
 } from "../base.js";
+import { requestProviderJson, resolveProviderEndpoint } from "../http.js";
 import { arrayArg, collectCitations, extractResponseText, numberArg, objectRecord, stringArg, stringValue } from "../normalize.js";
+import {
+  assertDateRange, ISO_DATE_PROP, READ_ONLY_OPEN, requireNonBlankQuery, validateIsoCalendarDate,
+} from "../schema.js";
 
+const GROK_ROOT = "https://api.x.ai";
 const DEFAULT_BASE_URL = "https://api.x.ai/v1/responses";
+const GROK_KNOWN_SUFFIXES = ["/v1/responses", "/v1/chat/completions", "/v1"] as const;
 const OFFICIAL_XAI_HOST = /^(?:(?:[a-z0-9-]+\.)?api\.x\.ai|(?:[a-z0-9-]+\.)?api\.grok\.com)$/i;
 // Runs both native search tools on this non-reasoning model in 3-10 s; its reasoning and multi-agent
 // siblings take 45-65 s and cost 10-40x more for the same answer.
@@ -59,15 +65,15 @@ async function postResponses(
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   const busy = (error: unknown) => error instanceof HttpError && error.status === 429 && /并发|concurrency/i.test(error.message);
-  const reqOpts = { timeoutMs, ...(signal ? { signal } : {}) };
+  const reqOpts = { timeoutMs, ...(signal ? { signal } : {}), providerLabel: "Grok" };
   try {
-    return await requestJson(url, init, reqOpts);
+    return await requestProviderJson(url, init, reqOpts);
   } catch (error) {
     if (!busy(error)) throw error;
   }
   await sleepAbortable(CONCURRENCY_RETRY_MS, signal);
   try {
-    return await requestJson(url, init, reqOpts);
+    return await requestProviderJson(url, init, reqOpts);
   } catch (error) {
     if (busy(error)) {
       const retryMs = error instanceof HttpError && error.retryAfterMs !== undefined
@@ -79,14 +85,15 @@ async function postResponses(
   }
 }
 
+/** Resolve Grok's /v1/responses endpoint while preserving any reverse-proxy path prefix. */
 function normalizeGrokEndpoint(raw: string): string {
-  const parsed = new URL(raw);
-  const path = parsed.pathname.replace(/\/+$/, "");
-  if (path === "" || path === "/v1") {
-    parsed.pathname = "/v1/responses";
-    return parsed.toString();
-  }
-  return raw.replace(/\/+$/, "");
+  const synthetic: ProviderConfig = {
+    enabled: true,
+    auto: [],
+    keys: [],
+    integration: { kind: "rest", adapter: "grok", baseUrl: raw },
+  };
+  return resolveProviderEndpoint(synthetic, GROK_ROOT, "/v1/responses", GROK_KNOWN_SUFFIXES);
 }
 
 function resolveGrokUrl(config: ProviderConfig): string {
@@ -254,8 +261,8 @@ export class GrokAdapter implements RestAdapter {
     const xProps = {
       allowedXHandles: { type: "array", maxItems: 20, items: { type: "string" } },
       excludedXHandles: { type: "array", maxItems: 20, items: { type: "string" } },
-      fromDate: { type: "string", format: "date", description: "Inclusive start date (YYYY-MM-DD, 00:00 UTC)" },
-      toDate: { type: "string", format: "date", description: "Exclusive end date (YYYY-MM-DD, 00:00 UTC; posts up to but not including toDate; for a single day pass the next day)" },
+      fromDate: { ...ISO_DATE_PROP("Inclusive start date (YYYY-MM-DD, 00:00 UTC)"), format: "date" },
+      toDate: { ...ISO_DATE_PROP("Exclusive end date (YYYY-MM-DD, 00:00 UTC; posts up to but not including toDate; for a single day pass the next day)"), format: "date" },
       enableImageUnderstanding: { type: "boolean", default: false, description: "Allow Grok to inspect images in X posts" },
       enableVideoUnderstanding: { type: "boolean", default: false, description: "Allow Grok to inspect videos in X posts" },
     };
@@ -286,6 +293,7 @@ export class GrokAdapter implements RestAdapter {
     if (!GROK_TOOLS.has(tool)) {
       throw new InvalidRequestError(`Unsupported Grok tool: ${tool}`);
     }
+    const query = requireNonBlankQuery(args, "query", tool);
     const options = config.options ?? {};
     const base = resolveGrokUrl(config);
     const warnings: string[] = [];
@@ -345,8 +353,13 @@ export class GrokAdapter implements RestAdapter {
       } else if (excludedXHandles.length) {
         x.excluded_x_handles = excludedXHandles;
       }
-      if (stringArg(args, "fromDate")) x.from_date = stringArg(args, "fromDate");
-      if (stringArg(args, "toDate")) x.to_date = stringArg(args, "toDate");
+      const rawFromDate = stringArg(args, "fromDate").trim();
+      const rawToDate = stringArg(args, "toDate").trim();
+      const fromDate = rawFromDate ? validateIsoCalendarDate(rawFromDate, "fromDate") : undefined;
+      const toDate = rawToDate ? validateIsoCalendarDate(rawToDate, "toDate") : undefined;
+      assertDateRange(fromDate, toDate, "fromDate", "toDate");
+      if (fromDate) x.from_date = fromDate;
+      if (toDate) x.to_date = toDate;
       if (args.enableImageUnderstanding === true) x.enable_image_understanding = true;
       if (args.enableVideoUnderstanding === true) x.enable_video_understanding = true;
       tools.push(x);
@@ -372,7 +385,7 @@ export class GrokAdapter implements RestAdapter {
       instructions: systemPrompt,
       input: [{
         role: "user",
-        content: stringArg(args, "query")
+        content: query
           + filterHints(
             allowedDomains,
             excludedDomains,

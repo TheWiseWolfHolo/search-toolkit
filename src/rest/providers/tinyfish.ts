@@ -1,19 +1,25 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { HttpError, InvalidRequestError, TargetPageError } from "../../errors.js";
+import { InvalidRequestError } from "../../errors.js";
 import { redact } from "../../provenance.js";
 import type { NormalizedFetchPage, NormalizedFetchPageError, ProviderConfig } from "../../types.js";
 import {
-  cleanHosts, collectValidatedUrls, formatExtractedLink, formatExtractedPage, READ_ONLY_OPEN, requestJson,
-  searchTool, timeoutOf, validateFetchTargetUrl, type RestAdapter, type RestAdapterContext,
+  cleanHosts, collectValidatedUrls, formatExtractedLink, formatExtractedPage, searchTool, timeoutOf,
+  validateFetchTargetUrl, type RestAdapter, type RestAdapterContext,
 } from "../base.js";
+import { createRequestedUrlMatcher, finalizeBatchFetch } from "../batch-fetch.js";
+import { getProviderJson, postProviderJson } from "../http.js";
 import {
-  arrayArg, DEFAULT_ITEM_TEXT_CHARS, normalizeItem, numberArg, objectRecord, stringArg, stringValue,
+  arrayArg, DEFAULT_ITEM_TEXT_CHARS, normalizeItem, numberArg, objectRecord, pickDate, stringArg, stringValue,
 } from "../normalize.js";
+import {
+  assertDateRange, ISO_DATE_PROP, READ_ONLY_OPEN, requireNonBlankQuery, validateIsoCalendarDate,
+} from "../schema.js";
 
 const SEARCH_ENDPOINT = "https://api.search.tinyfish.ai";
 const FETCH_ENDPOINT = "https://api.fetch.tinyfish.ai";
 const INLINE_FETCH_MAX_CHARS = 32_000;
 const INLINE_FETCH_FORMATS = new Set(["markdown", "html"]);
+const NOT_MODIFIED_304_VALUE: Record<string, unknown> = Object.freeze({});
 
 const FETCH_TOOL: Tool = {
   name: "tinyfish_fetch",
@@ -83,8 +89,8 @@ export class TinyfishAdapter implements RestAdapter {
         domainType: { type: "string", enum: ["web", "news", "research_paper"], description: "Vertical filter: web, news, or research_paper" },
         page: { type: "integer", minimum: 0, maximum: 10, description: "Zero-based pagination page (0-10)" },
         recencyMinutes: { type: "integer", minimum: 1, maximum: 5_256_000, description: "Only return results from the past N minutes (not for research_paper or with afterDate/beforeDate)" },
-        afterDate: { type: "string", format: "date", description: "Only include results published on or after YYYY-MM-DD (not for research_paper)" },
-        beforeDate: { type: "string", format: "date", description: "Only include results published on or before YYYY-MM-DD (not for research_paper)" },
+        afterDate: { ...ISO_DATE_PROP("Only include results published on or after YYYY-MM-DD (not for research_paper)"), format: "date" },
+        beforeDate: { ...ISO_DATE_PROP("Only include results published on or before YYYY-MM-DD (not for research_paper)"), format: "date" },
         pubYearMin: { type: "integer", minimum: 0, maximum: 9999, description: "Lower publication-year bound (inclusive); only for domainType=research_paper" },
         pubYearMax: { type: "integer", minimum: 0, maximum: 9999, description: "Upper publication-year bound (inclusive); only for domainType=research_paper" },
         includeDomains: { type: "array", items: { type: "string" } },
@@ -113,10 +119,13 @@ export class TinyfishAdapter implements RestAdapter {
     if (tool !== "tinyfish_search") {
       throw new InvalidRequestError(`Unsupported TinyFish tool: ${tool}`);
     }
+    const query = requireNonBlankQuery(args, "query", "tinyfish_search");
     const limit = Math.min(20, Math.max(1, Math.round(numberArg(args, "limit", 6))));
     const domainType = stringArg(args, "domainType").trim();
-    const afterDate = stringArg(args, "afterDate").trim();
-    const beforeDate = stringArg(args, "beforeDate").trim();
+    const rawAfterDate = stringArg(args, "afterDate").trim();
+    const rawBeforeDate = stringArg(args, "beforeDate").trim();
+    const afterDate = rawAfterDate ? validateIsoCalendarDate(rawAfterDate, "afterDate") : undefined;
+    const beforeDate = rawBeforeDate ? validateIsoCalendarDate(rawBeforeDate, "beforeDate") : undefined;
     const hasRecency = typeof args.recencyMinutes === "number" && Number.isFinite(args.recencyMinutes);
     const pubYearMin = typeof args.pubYearMin === "number" && Number.isFinite(args.pubYearMin)
       ? Math.round(args.pubYearMin)
@@ -136,22 +145,20 @@ export class TinyfishAdapter implements RestAdapter {
     if (pubYearMin !== undefined && pubYearMax !== undefined && pubYearMin > pubYearMax) {
       throw new InvalidRequestError("TinyFish Search pubYearMin must be <= pubYearMax");
     }
-    if (afterDate && beforeDate && afterDate > beforeDate) {
-      throw new InvalidRequestError("TinyFish Search afterDate must be <= beforeDate");
-    }
+    assertDateRange(afterDate, beforeDate, "afterDate", "beforeDate");
     const url = new URL(resolveTinyfishUrl(config, "search"));
-    url.searchParams.set("query", stringArg(args, "query"));
+    url.searchParams.set("query", query);
     for (const [source, target] of [
       ["location", "location"],
       ["language", "language"],
       ["purpose", "purpose"],
       ["domainType", "domain_type"],
-      ["afterDate", "after_date"],
-      ["beforeDate", "before_date"],
     ] as const) {
       const value = stringArg(args, source).trim();
       if (value) url.searchParams.set(target, value);
     }
+    if (afterDate) url.searchParams.set("after_date", afterDate);
+    if (beforeDate) url.searchParams.set("before_date", beforeDate);
     if (typeof args.page === "number" && Number.isFinite(args.page)) {
       url.searchParams.set("page", String(Math.min(10, Math.max(0, Math.round(args.page)))));
     }
@@ -184,12 +191,15 @@ export class TinyfishAdapter implements RestAdapter {
       }
       url.searchParams.set("fetch", encoded);
     }
-    const data = await requestJson(url.toString(), {
-      headers: { "X-API-Key": key },
-    }, {
-      timeoutMs: timeoutOf(config, wantsInlineFetch ? 60_000 : 15_000),
-      ...(context?.signal ? { signal: context.signal } : {}),
-    });
+    const data = await getProviderJson(
+      url.toString(),
+      { "X-API-Key": key },
+      {
+        timeoutMs: timeoutOf(config, wantsInlineFetch ? 60_000 : 15_000),
+        signal: context?.signal,
+        providerLabel: "TinyFish",
+      },
+    );
     const sliced = Array.isArray(data.results) ? data.results.slice(0, limit) : [];
     const warnings: string[] = [];
     const items = sliced.map((row) => {
@@ -250,36 +260,38 @@ export class TinyfishAdapter implements RestAdapter {
       : Math.max(60_000, perUrlTimeoutMs + 15_000);
     let responseEtag: string | undefined;
     let responseLastModified: string | undefined;
-    let data: Record<string, unknown>;
-    try {
-      data = await requestJson(fetchUrl, {
-        method: "POST",
-        headers: { "X-API-Key": key, "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }, {
+    const data = await postProviderJson(
+      fetchUrl,
+      { "X-API-Key": key },
+      body,
+      {
         timeoutMs: timeoutOf(config, defaultClientTimeoutMs),
-        ...(context?.signal ? { signal: context.signal } : {}),
+        signal: context?.signal,
+        providerLabel: "TinyFish",
         onHeaders: (headers) => {
           responseEtag = headers.get("etag")?.trim() || undefined;
           responseLastModified = headers.get("last-modified")?.trim() || undefined;
         },
-      });
-    } catch (error) {
-      if (hasConditional && error instanceof HttpError && error.status === 304) {
-        const validator = {
-          url: urls[0] as string,
-          ...(responseEtag ? { etag: responseEtag } : {}),
-          ...(responseLastModified ? { lastModified: responseLastModified } : {}),
-          notModified: true,
-        };
-        const validators = [validator];
-        return { text: `Not modified\n\nCache validators\n${JSON.stringify(validators)}`, validators };
-      }
-      throw error;
+        classifyHttpError: (ctx) => {
+          if (hasConditional && ctx.status === 304) return { okValue: NOT_MODIFIED_304_VALUE };
+          return undefined;
+        },
+      },
+    );
+
+    if (data === NOT_MODIFIED_304_VALUE) {
+      const validators = [{
+        url: urls[0] as string,
+        ...(responseEtag ? { etag: responseEtag } : {}),
+        ...(responseLastModified ? { lastModified: responseLastModified } : {}),
+        notModified: true,
+      }];
+      return { text: `Not modified\n\nCache validators\n${JSON.stringify(validators)}`, validators };
     }
+
     const results = Array.isArray(data.results) ? data.results.map(objectRecord) : [];
     const errors = Array.isArray(data.errors) ? data.errors.map(objectRecord) : [];
-    const matchRequestedUrl = buildRequestedUrlMatcher(urls);
+    const matcher = createRequestedUrlMatcher(urls);
     const readable = results.filter((page) => readableText(page.text));
     const validators = results.flatMap((page) => {
       const url = stringValue(page.final_url) ?? stringValue(page.url) ?? (results.length === 1 ? urls[0] : undefined);
@@ -299,20 +311,24 @@ export class TinyfishAdapter implements RestAdapter {
       const notModifiedSuffix = validators.length ? `\n\nCache validators\n${JSON.stringify(validators)}` : "";
       return { text: `Not modified${notModifiedSuffix}`, validators };
     }
+
     const warnings: string[] = [];
     const batchPages: NormalizedFetchPage[] = [];
     const batchErrors: NormalizedFetchPageError[] = [];
     const seenPageUrls = new Set<string>();
     const seenErrorUrls = new Set<string>();
-    const formattedSections = readable.map((page) => {
+    const extraBlocksByUrl = new Map<string, string[]>();
+    const unmatchedPages: Array<{ page: NormalizedFetchPage; displayUrl: string; extras: string[] }> = [];
+
+    for (const page of readable) {
       const title = stringValue(page.title);
       const origUrl = stringValue(page.url);
       const finalUrl = stringValue(page.final_url);
-      const url = finalUrl ?? origUrl;
-      const canonicalUrl = matchRequestedUrl(origUrl)
-        ?? matchRequestedUrl(finalUrl)
-        ?? (results.length === 1 && urls.length === 1 ? urls[0] : undefined);
-      const date = stringValue(page.published_date);
+      const displayUrl = finalUrl ?? origUrl ?? "";
+      const matchedUrl = results.length === 1
+        ? matcher.matchOrSingle(origUrl, finalUrl)
+        : matcher.match(origUrl, finalUrl);
+      const date = pickDate(page);
       const bodyText = readableText(page.text);
       const links = args.links === true && Array.isArray(page.links)
         ? page.links.slice(0, 50).map(formatExtractedLink).filter(Boolean)
@@ -324,35 +340,38 @@ export class TinyfishAdapter implements RestAdapter {
         ? page.iframe_links.slice(0, 50).map(formatExtractedLink).filter(Boolean)
         : [];
       if (Array.isArray(page.unmatched_selectors) && page.unmatched_selectors.length) {
-        warnings.push(`unmatched selectors${url ? ` on ${url}` : ""}: ${page.unmatched_selectors.map(String).join(", ")}`);
+        warnings.push(`unmatched selectors${displayUrl ? ` on ${displayUrl}` : ""}: ${page.unmatched_selectors.map(String).join(", ")}`);
       }
-      if (canonicalUrl && !seenPageUrls.has(canonicalUrl)) {
-        seenPageUrls.add(canonicalUrl);
-        batchPages.push({
-          url: canonicalUrl,
-          ...(finalUrl && finalUrl !== canonicalUrl ? { finalUrl } : {}),
-          ...(title ? { title } : {}),
-          ...(date ? { date } : {}),
-          text: bodyText,
-          ...(links.length ? { links } : {}),
-        });
-      }
-      const extras = [
-        imageLinks.length ? `Image links:\n${imageLinks.join("\n")}` : "",
-        iframeLinks.length ? `Iframe links:\n${iframeLinks.join("\n")}` : "",
-      ].filter(Boolean);
-      const formattedPage = formatExtractedPage({
+      const extras = format === "markdown"
+        ? [
+            imageLinks.length ? `Image links:\n${imageLinks.join("\n")}` : "",
+            iframeLinks.length ? `Iframe links:\n${iframeLinks.join("\n")}` : "",
+          ].filter(Boolean)
+        : [];
+
+      const normalizedPage: NormalizedFetchPage = {
+        url: matchedUrl ?? origUrl ?? displayUrl,
+        ...(finalUrl && finalUrl !== (matchedUrl ?? origUrl) ? { finalUrl } : {}),
         ...(title ? { title } : {}),
-        ...(url ? { url } : {}),
         ...(date ? { date } : {}),
-        body: bodyText,
+        text: bodyText,
         ...(links.length ? { links } : {}),
-      });
-      return extras.length && format === "markdown" ? `${formattedPage}\n\n${extras.join("\n\n")}` : formattedPage;
-    });
+      };
+      if (matchedUrl) {
+        if (!seenPageUrls.has(matchedUrl)) {
+          seenPageUrls.add(matchedUrl);
+          batchPages.push(normalizedPage);
+          if (extras.length) extraBlocksByUrl.set(matchedUrl, extras);
+        }
+      } else if (displayUrl) {
+        unmatchedPages.push({ page: normalizedPage, displayUrl, extras });
+      }
+    }
+
     for (const err of errors) {
-      const errUrl = matchRequestedUrl(stringValue(err.url))
-        ?? (errors.length === 1 && urls.length === 1 ? urls[0] : undefined);
+      const errUrl = errors.length === 1
+        ? matcher.matchOrSingle(stringValue(err.url))
+        : matcher.match(stringValue(err.url));
       if (!errUrl || seenPageUrls.has(errUrl) || seenErrorUrls.has(errUrl)) continue;
       seenErrorUrls.add(errUrl);
       const code = redact(stringValue(err.error) ?? "fetch_error").slice(0, 200);
@@ -364,11 +383,12 @@ export class TinyfishAdapter implements RestAdapter {
         ...(status !== undefined ? { status } : {}),
       });
     }
+
     for (const page of results) {
       if (readableText(page.text) || page.not_modified === true) continue;
-      const emptyUrl = matchRequestedUrl(stringValue(page.url))
-        ?? matchRequestedUrl(stringValue(page.final_url))
-        ?? (results.length === 1 && urls.length === 1 ? urls[0] : undefined);
+      const emptyUrl = results.length === 1
+        ? matcher.matchOrSingle(stringValue(page.url), stringValue(page.final_url))
+        : matcher.match(stringValue(page.url), stringValue(page.final_url));
       if (!emptyUrl || seenPageUrls.has(emptyUrl) || seenErrorUrls.has(emptyUrl)) continue;
       seenErrorUrls.add(emptyUrl);
       batchErrors.push({
@@ -376,49 +396,59 @@ export class TinyfishAdapter implements RestAdapter {
         error: "TinyFish fetch failed: empty_content",
       });
     }
-    if (!readable.length) {
-      // Per-URL failures are about the page (bot_blocked, page_not_found, timeout), not the key.
-      const first = errors[0] ?? {};
-      const code = redact(stringValue(first.error) ?? (results.length ? "empty_content" : "fetch_error")).slice(0, 200);
-      const firstStatus = tinyfishErrorStatus(first, code);
-      const selectorDetails = code === "selector_not_matched" ? formatSelectorHints(first) : "";
-      const message = `TinyFish fetch failed: ${code}${firstStatus ? ` (page answered ${firstStatus})` : ""}${selectorDetails}`;
-      for (const reqUrl of urls) {
-        if (!seenErrorUrls.has(reqUrl)) {
-          seenErrorUrls.add(reqUrl);
-          batchErrors.push({
-            url: reqUrl,
-            error: "TinyFish fetch omitted target page from response",
-          });
-        }
+
+    // Pair an unambiguous single redirected page with the lone remaining requested URL.
+    const missingRequested = urls.filter((u) => !seenPageUrls.has(u) && !seenErrorUrls.has(u));
+    if (unmatchedPages.length === 1 && missingRequested.length === 1) {
+      const only = unmatchedPages[0]!;
+      const targetReq = missingRequested[0]!;
+      seenPageUrls.add(targetReq);
+      batchPages.push({
+        ...only.page,
+        url: targetReq,
+        ...(only.displayUrl !== targetReq ? { finalUrl: only.displayUrl } : {}),
+      });
+      if (only.extras.length) extraBlocksByUrl.set(targetReq, only.extras);
+    } else {
+      for (const item of unmatchedPages) {
+        if (!item.page.url || seenPageUrls.has(item.page.url)) continue;
+        seenPageUrls.add(item.page.url);
+        batchPages.push(item.page);
+        if (item.extras.length) extraBlocksByUrl.set(item.page.url, item.extras);
       }
-      const sharedStatus = batchErrors.length > 0 && batchErrors.every((entry) => entry.status === batchErrors[0]!.status)
-        ? batchErrors[0]!.status
-        : undefined;
-      throw new TargetPageError(
-        message,
-        sharedStatus,
-        batchErrors.length ? batchErrors : undefined,
-      );
     }
-    for (const reqUrl of urls) {
-      if (!seenPageUrls.has(reqUrl) && !seenErrorUrls.has(reqUrl)) {
-        seenErrorUrls.add(reqUrl);
-        batchErrors.push({
-          url: reqUrl,
-          error: "TinyFish fetch omitted target page from response",
+
+    const finalized = finalizeBatchFetch({
+      label: "TinyFish fetch",
+      requestedUrls: urls,
+      pages: batchPages,
+      errors: batchErrors,
+      warnings,
+      omittedMessage: "TinyFish fetch omitted target page from response",
+      extra: {
+        ...(validators.length ? { validators } : {}),
+        ...(errors.length ? { errors } : {}),
+      },
+    });
+
+    if (extraBlocksByUrl.size > 0) {
+      const sections = batchPages.map((page) => {
+        const rendered = formatExtractedPage({
+          url: page.finalUrl ?? page.url,
+          body: page.text,
+          ...(page.title ? { title: page.title } : {}),
+          ...(page.date ? { date: page.date } : {}),
+          ...(page.links?.length ? { links: page.links } : {}),
         });
-      }
+        const extras = extraBlocksByUrl.get(page.url);
+        return extras?.length ? `${rendered}\n\n${extras.join("\n\n")}` : rendered;
+      });
+      return { ...finalized, text: sections.join("\n\n---\n\n") + validatorText };
     }
-    const text = formattedSections.join("\n\n---\n\n");
-    return {
-      text: text + validatorText,
-      batchPages,
-      batchErrors,
-      ...(validators.length ? { validators } : {}),
-      ...(warnings.length ? { warnings } : {}),
-      ...(errors.length ? { errors } : {}),
-    };
+
+    return validatorText
+      ? { ...finalized, text: String(finalized.text ?? "") + validatorText }
+      : finalized;
   }
 }
 
@@ -430,33 +460,13 @@ function tinyfishErrorStatus(error: Record<string, unknown>, code: string): numb
   return undefined;
 }
 
-function buildRequestedUrlMatcher(urls: readonly string[]): (candidate: string | undefined) => string | undefined {
-  const byCanonical = new Map<string, string>();
-  for (const reqUrl of urls) {
-    try {
-      byCanonical.set(new URL(reqUrl).toString(), reqUrl);
-    } catch {
-      byCanonical.set(reqUrl, reqUrl);
-    }
-  }
-  return (candidate: string | undefined): string | undefined => {
-    if (!candidate) return undefined;
-    if (urls.includes(candidate)) return candidate;
-    try {
-      return byCanonical.get(new URL(candidate).toString()) ?? candidate;
-    } catch {
-      return candidate;
-    }
-  };
-}
-
 function normalizeTinyfishItem(row: unknown, wantsInlineFetch = false) {
   const item = objectRecord(row);
   const fetched = wantsInlineFetch && item.fetch && typeof item.fetch === "object"
     ? objectRecord(item.fetch)
     : undefined;
   const fetchedText = fetched ? readableText(fetched.text) : "";
-  const fetchedDate = fetched ? stringValue(fetched.published_date) : undefined;
+  const fetchedDate = fetched ? pickDate(fetched) : undefined;
   const normalizedInput = fetchedText
     ? {
         ...item,

@@ -1,15 +1,28 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { HttpError, InvalidRequestError, keyFaultStatusFromToolText, TargetPageError } from "../../errors.js";
+import { HttpError, InvalidRequestError, keyFaultStatusFromToolText } from "../../errors.js";
 import { extractPageStatus } from "../../fetching.js";
 import { redact } from "../../provenance.js";
-import type { NormalizedFetchPage, NormalizedFetchPageError, ProviderConfig } from "../../types.js";
+import type { NormalizedFetchPage, NormalizedFetchPageError, ProviderConfig, SearchItem } from "../../types.js";
 import {
-  cleanHosts, collectValidatedUrls, endpointOf, formatExtractedPage, READ_ONLY_OPEN, requestJson, searchTool, timeoutOf,
+  cleanHosts, collectValidatedUrls, searchTool, timeoutOf,
   type RestAdapter, type RestAdapterContext,
 } from "../base.js";
+import { createRequestedUrlMatcher, finalizeBatchFetch, type RequestedUrlMatcher } from "../batch-fetch.js";
+import { postProviderJson, resolveProviderEndpoint } from "../http.js";
 import {
-  arrayArg, DEFAULT_ITEM_TEXT_CHARS, normalizeItem, numberArg, objectRecord, stringArg, stringValue,
+  arrayArg, DEFAULT_ITEM_TEXT_CHARS, normalizeItem, numberArg, numberValue, objectRecord, pickDate, stringArg,
+  stringValue,
 } from "../normalize.js";
+import { READ_ONLY_OPEN, requireNonBlankQuery } from "../schema.js";
+
+const QUERIT_ROOT = "https://api.querit.ai";
+const QUERIT_KNOWN_SUFFIXES = [
+  "/v1/search",
+  "/v1/contents",
+  "/search",
+  "/contents",
+  "/v1",
+] as const;
 
 // Querit's filters.timeRange.date takes d1/w1/m1/y1; the toolkit's freshness words map onto them.
 const QUERIT_TIME: Record<string, string> = { day: "d1", week: "w1", month: "m1", year: "y1" };
@@ -17,6 +30,18 @@ const NEED_CONTENT_MAX_CHARS = 32_000;
 const CONTENTS_FORMATS = new Set(["markdown", "text", "html"]);
 const RESOURCE_TAGS = new Set(["github", "qa"]);
 const RANK_PREFERENCES = new Set(["relevance", "freshness"]);
+const QUERIT_DATE_KEYS = [
+  "publishTime",
+  "publish_time",
+  "published_at",
+  "publishedAt",
+  "published_date",
+  "publish_date",
+  "page_time",
+  "page_age",
+  "published",
+  "date",
+] as const;
 
 export interface QueritCost {
   currency: string;
@@ -127,8 +152,9 @@ export class QueritAdapter implements RestAdapter {
     if (tool !== "querit_search") {
       throw new InvalidRequestError(`Unsupported Querit tool: ${tool}`);
     }
+    const query = requireNonBlankQuery(args, "query", "querit_search");
     const limit = Math.min(20, Math.max(1, Math.round(numberArg(args, "limit", 6))));
-    const body: Record<string, unknown> = { query: stringArg(args, "query"), count: limit };
+    const body: Record<string, unknown> = { query, count: limit };
     const filters: Record<string, unknown> = {};
     const include = cleanHosts(arrayArg(args, "sitesInclude"));
     const exclude = cleanHosts(arrayArg(args, "sitesExclude"));
@@ -178,37 +204,51 @@ export class QueritAdapter implements RestAdapter {
       body.chunksPerDoc = Math.round(args.chunksPerDoc);
     }
 
-    const data = checkedQuerit(await requestJson(endpointOf(config, "https://api.querit.ai", "/v1/search"), {
-      method: "POST",
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs: timeoutOf(config, needContent || highlights !== undefined ? 30_000 : 15_000),
-      ...(context?.signal ? { signal: context.signal } : {}),
-    }));
+    const data = await postProviderJson(
+      resolveProviderEndpoint(config, QUERIT_ROOT, "/v1/search", QUERIT_KNOWN_SUFFIXES),
+      { Authorization: `Bearer ${key}` },
+      body,
+      {
+        timeoutMs: timeoutOf(config, needContent || highlights !== undefined ? 30_000 : 15_000),
+        signal: context?.signal,
+        providerLabel: "Querit",
+        checkBusinessError: checkQueritBusinessError,
+      },
+    );
     const results = (data.results as Record<string, unknown> | undefined)?.result;
     const maxChars = needContent || highlights !== undefined ? NEED_CONTENT_MAX_CHARS : DEFAULT_ITEM_TEXT_CHARS;
     const cost = parseQueritCost(data.cost);
+    const items: SearchItem[] = Array.isArray(results)
+      ? results.slice(0, limit).map((row) => {
+          const rec = objectRecord(row);
+          const meta = objectRecord(rec.extrasMeta);
+          const contentMarkdown = stringValue(rec.content_markdown)?.trim() ?? "";
+          const sentenceText = joinStringList(rec.sentence, " ");
+          const highlightsText = joinStringList(rec.highlights, "\n\n");
+          const snippetMarkdown = joinStringList(rec.snippet_markdown, "\n\n");
+          const chunkText = joinStringList(rec.chunks, "\n\n");
+          const preferredText = needContent
+            ? (contentMarkdown || sentenceText || chunkText || highlightsText || snippetMarkdown)
+            : highlights !== undefined
+              ? (highlightsText || snippetMarkdown || chunkText || contentMarkdown || sentenceText)
+              : (snippetMarkdown || chunkText || highlightsText);
+          const base = preferredText
+            ? normalizeItem({ ...rec, text: preferredText }, { dateKeys: QUERIT_DATE_KEYS, maxChars })
+            : normalizeItem(row, { dateKeys: QUERIT_DATE_KEYS, maxChars });
+          const score = numberValue(rec.score) ?? numberValue(rec.relevance_score) ?? numberValue(rec.rerank_score);
+          const siteName = stringValue(rec.siteName)?.trim()
+            ?? stringValue(rec.site_name)?.trim()
+            ?? stringValue(meta.siteName)?.trim()
+            ?? stringValue(rec.source)?.trim();
+          return {
+            ...base,
+            ...(score !== undefined ? { score } : {}),
+            ...(siteName ? { siteName } : {}),
+          };
+        })
+      : [];
     return {
-      items: Array.isArray(results)
-        ? results.slice(0, limit).map((row) => {
-            const rec = objectRecord(row);
-            const contentMarkdown = stringValue(rec.content_markdown)?.trim() ?? "";
-            const sentenceText = joinStringList(rec.sentence, " ");
-            const highlightsText = joinStringList(rec.highlights, "\n\n");
-            const snippetMarkdown = joinStringList(rec.snippet_markdown, "\n\n");
-            const chunkText = joinStringList(rec.chunks, "\n\n");
-            const preferredText = needContent
-              ? (contentMarkdown || sentenceText || chunkText || highlightsText || snippetMarkdown)
-              : highlights !== undefined
-                ? (highlightsText || snippetMarkdown || chunkText || contentMarkdown || sentenceText)
-                : (snippetMarkdown || chunkText || highlightsText);
-            if (preferredText) {
-              return normalizeItem({ ...rec, text: preferredText }, { dateKeys: ["page_time", "page_age", "published", "date"], maxChars });
-            }
-            return normalizeItem(row, { dateKeys: ["page_time", "page_age", "published", "date"], maxChars });
-          })
-        : [],
+      items,
       ...(cost ? { cost } : {}),
     };
   }
@@ -242,94 +282,105 @@ export class QueritAdapter implements RestAdapter {
     if (highlights !== undefined) body.highlights = highlights;
 
     const defaultTimeoutMs = Math.max(30_000, ((crawlTimeout ?? 10) + 15) * 1_000);
-    const data = checkedQuerit(await requestJson(endpointOf(config, "https://api.querit.ai", "/v1/contents"), {
-      method: "POST",
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs: timeoutOf(config, defaultTimeoutMs),
-      ...(context?.signal ? { signal: context.signal } : {}),
-    }));
+    const data = await postProviderJson(
+      resolveProviderEndpoint(config, QUERIT_ROOT, "/v1/contents", QUERIT_KNOWN_SUFFIXES),
+      { Authorization: `Bearer ${key}` },
+      body,
+      {
+        timeoutMs: timeoutOf(config, defaultTimeoutMs),
+        signal: context?.signal,
+        providerLabel: "Querit",
+        checkBusinessError: checkQueritBusinessError,
+      },
+    );
     const rawResults = (data.results as Record<string, unknown> | undefined)?.result ?? data.results ?? data.data;
     const pages = Array.isArray(rawResults) ? rawResults.map(objectRecord) : [];
     const statuses = Array.isArray(data.statuses) ? data.statuses : undefined;
-    const matchRequestedUrl = buildRequestedUrlMatcher(urls);
-    const statusErrorsByUrl = parseQueritStatusErrors(statuses, urls, matchRequestedUrl);
+    const matcher = createRequestedUrlMatcher(urls);
+    const statusErrorsByUrl = parseQueritStatusErrors(statuses, matcher);
     const batchPages: NormalizedFetchPage[] = [];
     const batchErrors: NormalizedFetchPageError[] = [];
     const seenPageUrls = new Set<string>();
     const seenErrorUrls = new Set<string>();
-    const formatted: string[] = [];
+    const unmatchedPages: Array<{ page: NormalizedFetchPage; displayUrl: string }> = [];
+
     for (const page of pages) {
       const meta = objectRecord(page.extrasMeta);
       const title = stringValue(meta.title) ?? stringValue(page.title);
       const rawUrl = stringValue(page.url) ?? stringValue(meta.url);
       const finalUrl = stringValue(page.finalUrl) ?? stringValue(page.final_url) ?? stringValue(meta.finalUrl);
-      const canonicalUrl = matchRequestedUrl(rawUrl)
-        ?? matchRequestedUrl(finalUrl)
-        ?? (pages.length === 1 && urls.length === 1 ? urls[0] : undefined);
-      const date = stringValue(meta.publishTime) ?? stringValue(page.publishTime);
+      const displayUrl = finalUrl ?? rawUrl ?? "";
+      const matchedUrl = pages.length === 1
+        ? matcher.matchOrSingle(rawUrl, finalUrl)
+        : matcher.match(rawUrl, finalUrl);
+      const date = pickDate(meta, QUERIT_DATE_KEYS) ?? pickDate(page, QUERIT_DATE_KEYS);
       const content = stringValue(page.content) ?? stringValue(page.markdown) ?? stringValue(page.text) ?? "";
       const highlightBody = joinStringList(page.highlights, "\n\n");
-      const pageBody = content.trim() ? content : highlightBody;
-      if (!pageBody.trim()) {
-        if (canonicalUrl && !seenPageUrls.has(canonicalUrl) && !seenErrorUrls.has(canonicalUrl)) {
-          seenErrorUrls.add(canonicalUrl);
-          batchErrors.push(statusErrorsByUrl.get(canonicalUrl) ?? {
-            url: canonicalUrl,
+      const pageBody = content.trim() ? content.trim() : highlightBody;
+      if (!pageBody) {
+        if (matchedUrl && !seenPageUrls.has(matchedUrl) && !seenErrorUrls.has(matchedUrl)) {
+          seenErrorUrls.add(matchedUrl);
+          batchErrors.push(statusErrorsByUrl.get(matchedUrl) ?? {
+            url: matchedUrl,
             error: "Querit returned no content for the page",
           });
         }
         continue;
       }
-      if (canonicalUrl && !seenPageUrls.has(canonicalUrl)) {
-        seenPageUrls.add(canonicalUrl);
-        batchPages.push({
-          url: canonicalUrl,
-          ...(finalUrl && finalUrl !== canonicalUrl ? { finalUrl } : {}),
-          ...(title ? { title } : {}),
-          ...(date ? { date } : {}),
-          text: pageBody.trim(),
-        });
-      }
-      formatted.push(formatExtractedPage({
+      const normalizedPage: NormalizedFetchPage = {
+        url: matchedUrl ?? rawUrl ?? displayUrl,
+        ...(finalUrl && finalUrl !== (matchedUrl ?? rawUrl) ? { finalUrl } : {}),
         ...(title ? { title } : {}),
-        ...(rawUrl ? { url: rawUrl } : canonicalUrl ? { url: canonicalUrl } : {}),
         ...(date ? { date } : {}),
-        body: pageBody,
-      }));
+        text: pageBody,
+      };
+      if (matchedUrl) {
+        if (!seenPageUrls.has(matchedUrl)) {
+          seenPageUrls.add(matchedUrl);
+          batchPages.push(normalizedPage);
+        }
+      } else if (displayUrl) {
+        unmatchedPages.push({ page: normalizedPage, displayUrl });
+      }
     }
+
     for (const [errUrl, err] of statusErrorsByUrl) {
       if (seenPageUrls.has(errUrl) || seenErrorUrls.has(errUrl)) continue;
       seenErrorUrls.add(errUrl);
       batchErrors.push(err);
     }
-    if (!formatted.length) {
-      for (const reqUrl of urls) {
-        if (!seenErrorUrls.has(reqUrl)) {
-          seenErrorUrls.add(reqUrl);
-          batchErrors.push({
-            url: reqUrl,
-            error: "Querit returned no content for the page",
-          });
-        }
+
+    const missingRequested = urls.filter((u) => !seenPageUrls.has(u) && !seenErrorUrls.has(u));
+    if (unmatchedPages.length === 1 && missingRequested.length === 1) {
+      const only = unmatchedPages[0]!;
+      const targetReq = missingRequested[0]!;
+      seenPageUrls.add(targetReq);
+      batchPages.push({
+        ...only.page,
+        url: targetReq,
+        ...(only.displayUrl !== targetReq ? { finalUrl: only.displayUrl } : {}),
+      });
+    } else {
+      for (const item of unmatchedPages) {
+        if (!item.page.url || seenPageUrls.has(item.page.url)) continue;
+        seenPageUrls.add(item.page.url);
+        batchPages.push(item.page);
       }
-      const firstErr = batchErrors[0];
-      throw new TargetPageError(
-        firstErr?.error ?? "Querit returned no content for the page",
-        firstErr?.status,
-        batchErrors.length ? batchErrors : undefined,
-      );
     }
+
     const cost = parseQueritCost(data.cost);
-    return {
-      text: formatted.join("\n\n---\n\n"),
-      pages,
-      batchPages,
-      batchErrors,
-      ...(statuses ? { statuses } : {}),
-      ...(cost ? { cost } : {}),
-    };
+    return finalizeBatchFetch({
+      label: "Querit contents",
+      requestedUrls: urls,
+      pages: batchPages,
+      errors: batchErrors,
+      omittedMessage: "Querit contents omitted target page from response",
+      extra: {
+        pages,
+        ...(statuses ? { statuses } : {}),
+        ...(cost ? { cost } : {}),
+      },
+    });
   }
 }
 
@@ -337,30 +388,9 @@ function validQueritPageStatus(value: unknown): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599 ? value : undefined;
 }
 
-function buildRequestedUrlMatcher(urls: readonly string[]): (candidate: string | undefined) => string | undefined {
-  const byCanonical = new Map<string, string>();
-  for (const reqUrl of urls) {
-    try {
-      byCanonical.set(new URL(reqUrl).toString(), reqUrl);
-    } catch {
-      byCanonical.set(reqUrl, reqUrl);
-    }
-  }
-  return (candidate: string | undefined): string | undefined => {
-    if (!candidate) return undefined;
-    if (urls.includes(candidate)) return candidate;
-    try {
-      return byCanonical.get(new URL(candidate).toString()) ?? candidate;
-    } catch {
-      return candidate;
-    }
-  };
-}
-
 function parseQueritStatusErrors(
   statuses: readonly unknown[] | undefined,
-  urls: readonly string[],
-  matchRequestedUrl: (candidate: string | undefined) => string | undefined,
+  matcher: RequestedUrlMatcher,
 ): Map<string, NormalizedFetchPageError> {
   const errors = new Map<string, NormalizedFetchPageError>();
   if (!statuses) return errors;
@@ -370,8 +400,9 @@ function parseQueritStatusErrors(
     const errVal = rec.error;
     const isOk = (statusStr === "ok" || statusStr === "success" || statusStr === "succeeded") && !errVal;
     if (isOk) continue;
-    const url = matchRequestedUrl(stringValue(rec.url))
-      ?? (statuses.length === 1 && urls.length === 1 ? urls[0] : undefined);
+    const url = statuses.length === 1
+      ? matcher.matchOrSingle(stringValue(rec.url))
+      : matcher.match(stringValue(rec.url));
     if (!url || errors.has(url)) continue;
     const errRec = errVal && typeof errVal === "object" ? objectRecord(errVal) : {};
     const rawMsg = typeof errVal === "string" && errVal.trim()
@@ -397,7 +428,7 @@ function parseQueritStatusErrors(
   return errors;
 }
 
-function checkedQuerit(data: Record<string, unknown>): Record<string, unknown> {
+function checkQueritBusinessError(data: Record<string, unknown>): Error | undefined {
   // Querit reports some failures in a 200 body: 0 and 2xx indicate success.
   const rawCode = data.error_code;
   const errorCode = typeof rawCode === "number"
@@ -405,30 +436,30 @@ function checkedQuerit(data: Record<string, unknown>): Record<string, unknown> {
     : typeof rawCode === "string" && /^\d+$/.test(rawCode.trim())
       ? Number(rawCode.trim())
       : undefined;
-  if (errorCode !== undefined && errorCode !== 0 && (errorCode < 200 || errorCode >= 300)) {
-    const safeMsg = redact(String(data.error_msg ?? "Querit error")).slice(0, 500);
-    let status: number | undefined;
-    if (errorCode >= 400 && errorCode < 600) {
-      status = errorCode;
-    } else {
-      // Check semantic text faults before prefix-slicing 5-digit error codes so quota/rate errors map accurately.
-      status = keyFaultStatusFromToolText(safeMsg, "search")
-        ?? (/balance|quota|insufficient|credit/i.test(safeMsg)
-          ? 402
-          : /rate[\s_-]?limit|too[\s_-]?many|qps|throttl/i.test(safeMsg)
-            ? 429
-            : /auth|api[\s_-]?key|unauthorized|forbidden|invalid[\s_-]?token/i.test(safeMsg)
-              ? 401
-              : /invalid[\s_-]?param|missing[\s_-]?param|bad[\s_-]?request/i.test(safeMsg)
-                ? 422
-                : undefined);
-      if (status === undefined && errorCode >= 4_000) {
-        const prefix = Number(String(errorCode).slice(0, 3));
-        if (prefix >= 400 && prefix < 600) status = prefix;
-      }
-      status ??= 502;
-    }
-    throw new HttpError(`HTTP ${status}: ${safeMsg} (error_code ${errorCode})`, status);
+  if (errorCode === undefined || errorCode === 0 || (errorCode >= 200 && errorCode < 300)) {
+    return undefined;
   }
-  return data;
+  const safeMsg = redact(String(data.error_msg ?? "Querit error")).slice(0, 500);
+  let status: number | undefined;
+  if (errorCode >= 400 && errorCode < 600) {
+    status = errorCode;
+  } else {
+    // Check semantic text faults before prefix-slicing 5-digit error codes so quota/rate errors map accurately.
+    status = keyFaultStatusFromToolText(safeMsg, "search")
+      ?? (/balance|quota|insufficient|credit/i.test(safeMsg)
+        ? 402
+        : /rate[\s_-]?limit|too[\s_-]?many|qps|throttl/i.test(safeMsg)
+          ? 429
+          : /auth|api[\s_-]?key|unauthorized|forbidden|invalid[\s_-]?token/i.test(safeMsg)
+            ? 401
+            : /invalid[\s_-]?param|missing[\s_-]?param|bad[\s_-]?request/i.test(safeMsg)
+              ? 422
+              : undefined);
+    if (status === undefined && errorCode >= 4_000) {
+      const prefix = Number(String(errorCode).slice(0, 3));
+      if (prefix >= 400 && prefix < 600) status = prefix;
+    }
+    status ??= 502;
+  }
+  return new HttpError(`HTTP ${status}: ${safeMsg} (error_code ${errorCode})`, status);
 }

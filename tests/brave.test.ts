@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { HttpError } from "../src/errors.js";
+import { classifyFailure, HttpError, InvalidRequestError } from "../src/errors.js";
 import { BraveAdapter } from "../src/rest/adapters.js";
 import { parseRateLimitResetMs, RestProvider } from "../src/rest/base.js";
 import { cleanHighlightText } from "../src/rest/normalize.js";
@@ -294,5 +294,174 @@ test("Brave recordMonthlyRequestQuota swallows DB write errors on live HTTP 200 
     globalThis.fetch = originalFetch;
     rotation.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Brave SSE answer classifies chunk.error for key rotation and strips inline <citation> tags from prose", async () => {
+  const originalFetch = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-brave-sse-"));
+  const rotation = new RotationStore(join(dir, "state.db"));
+  const config = {
+    enabled: true,
+    auto: ["search"] as Array<"search">,
+    keys: ["brave-key-1-exhausted", "brave-key-2-healthy"],
+    integration: { kind: "rest" as const, adapter: "brave" as const },
+  };
+  let attempt = 0;
+  globalThis.fetch = async (_input, init) => {
+    attempt += 1;
+    const token = new Headers(init?.headers).get("X-Subscription-Token");
+    if (token === "brave-key-1-exhausted") {
+      const errSse = [
+        `data: ${JSON.stringify({ error: { code: "QUOTA_LIMITED", message: "Monthly quota exceeded", status: 429 } })}`,
+        "",
+      ].join("\n\n");
+      return new Response(errSse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    const okSse = [
+      `data: ${JSON.stringify({ model: "brave", choices: [{ delta: { content: 'Rust 1.90 ships today <citation>{"url":"https://blog.rust-lang.org/1","title":"Rust Blog"}</citation> with faster builds.' } }] })}`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: ' See notes <citation>{"url":"https://releases.rs/1.90","title":"Notes"}</citation>.' } }] })}`,
+      "data: [DONE]",
+      "",
+    ].join("\n\n");
+    return new Response(okSse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+  };
+  try {
+    const provider = new RestProvider("brave", config, rotation, new BraveAdapter());
+    const answer = provider.bindings().find((b) => b.upstreamName === "brave_answer");
+    assert.ok(answer);
+    const out = await answer.call({ query: "Rust 1.90 release", enableCitations: true }) as {
+      structuredContent: { data: { text: string; citations?: Array<{ url: string; title?: string }> } };
+    };
+    assert.equal(attempt, 2, "mid-stream SSE chunk.error must rotate to healthy key 2");
+    assert.equal(rotation.status("brave", config.keys).keys[0]?.status.status, "exhausted");
+    const data = out.structuredContent.data;
+    assert.equal(data.text, "Rust 1.90 ships today with faster builds. See notes.");
+    assert.equal(data.text.includes("<citation>"), false);
+    assert.deepEqual(data.citations, [
+      { url: "https://blog.rust-lang.org/1", title: "Rust Blog" },
+      { url: "https://releases.rs/1.90", title: "Notes" },
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    rotation.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Brave classifies monthly-exhausted 429 headers as 402 quota_exhausted and parses >500-char JSON error codes before truncation", async () => {
+  const originalFetch = globalThis.fetch;
+  let nextResponse: () => Response = () => new Response("", { status: 500 });
+  globalThis.fetch = async () => nextResponse();
+  const adapter = new BraveAdapter();
+  try {
+    // 1. 429 with monthly header limit > 0 && remaining === 0 (without QUOTA_LIMITED code) -> 402 quota_exhausted.
+    nextResponse = () => new Response(JSON.stringify({ error: { message: "Rate limit exceeded" } }), {
+      status: 429,
+      headers: {
+        "Content-Type": "application/json",
+        "X-RateLimit-Limit": "1, 2000",
+        "X-RateLimit-Remaining": "1, 0",
+        "X-RateLimit-Reset": "1, 86400",
+      },
+    });
+    await assert.rejects(
+      adapter.call("brave_web_search", { query: "monthly cap" }, "k"),
+      (err: unknown) => err instanceof HttpError && err.status === 402 && classifyFailure(err).kind === "quota_exhausted",
+    );
+
+    // 2. Per-second QPS 429 (monthly remaining > 0) remains transient 429 rate_limit.
+    nextResponse = () => new Response(JSON.stringify({ error: { message: "Too fast" } }), {
+      status: 429,
+      headers: {
+        "Content-Type": "application/json",
+        "X-RateLimit-Limit": "1, 2000",
+        "X-RateLimit-Remaining": "0, 1500",
+        "X-RateLimit-Reset": "1, 86400",
+      },
+    });
+    await assert.rejects(
+      adapter.call("brave_web_search", { query: "qps limit" }, "k"),
+      (err: unknown) => err instanceof HttpError && err.status === 429 && classifyFailure(err).kind === "rate_limit",
+    );
+
+    // 3. Long (>600 char) JSON error body with QUOTA_LIMITED / SUBSCRIPTION_TOKEN_INVALID past char 500.
+    const padding = "x".repeat(600);
+    nextResponse = () => new Response(JSON.stringify({ detail: padding, error: { code: "QUOTA_LIMITED", message: "Out of quota" } }), {
+      status: 429,
+      headers: { "Content-Type": "application/json" },
+    });
+    await assert.rejects(
+      adapter.call("brave_web_search", { query: "long quota body" }, "k"),
+      (err: unknown) => err instanceof HttpError && err.status === 402,
+    );
+
+    nextResponse = () => new Response(JSON.stringify({ detail: padding, error: { code: "SUBSCRIPTION_TOKEN_INVALID", message: "Bad key" } }), {
+      status: 422,
+      headers: { "Content-Type": "application/json" },
+    });
+    await assert.rejects(
+      adapter.call("brave_web_search", { query: "long auth body" }, "k"),
+      (err: unknown) => err instanceof HttpError && err.status === 401,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Brave extracts profile.long_name + infobox/faq, filters empty imageUrl, and rejects blank queries", async () => {
+  const adapter = new BraveAdapter();
+  for (const tool of ["brave_web_search", "brave_news_search", "brave_image_search", "brave_video_search", "brave_llm_context", "brave_answer"]) {
+    await assert.rejects(
+      adapter.call(tool, { query: "   \t\n  " }, "k"),
+      InvalidRequestError,
+      `${tool} must reject whitespace-only queries`,
+    );
+  }
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("/images/search")) {
+      return Response.json({
+        results: [
+          { title: "Missing image", url: "https://a.example/page", properties: { url: "" }, thumbnail: { src: "https://thumb.example/1.jpg" } },
+          { title: "Valid image", url: "https://b.example/page", properties: { url: "https://cdn.example/valid.jpg", width: 800, height: 600 } },
+        ],
+      });
+    }
+    return Response.json({
+      infobox: {
+        results: [{ title: "Node.js", long_desc: "JavaScript runtime built on V8.", attributes: [["License", "MIT"]] }],
+      },
+      faq: {
+        results: [{ question: "What is Node.js?", answer: "A cross-platform JS runtime." }],
+      },
+      web: {
+        results: [{
+          title: "Node.js Docs",
+          url: "https://nodejs.org/docs",
+          description: "Official docs",
+          profile: { long_name: "Node.js Foundation" },
+        }],
+      },
+    });
+  };
+  try {
+    const web = await adapter.call("brave_web_search", { query: "nodejs", limit: 5 }, "k") as {
+      items: Array<{ siteName?: string }>;
+      answer?: string;
+    };
+    assert.equal(web.items[0]?.siteName, "Node.js Foundation");
+    assert.match(web.answer ?? "", /Node\.js\nJavaScript runtime built on V8\./);
+    assert.match(web.answer ?? "", /Q: What is Node\.js\?/);
+
+    const images = await adapter.call("brave_image_search", { query: "diagram", limit: 1 }, "k") as {
+      items: Array<{ imageUrl: string; title: string }>;
+    };
+    assert.equal(images.items.length, 1);
+    assert.equal(images.items[0]?.imageUrl, "https://cdn.example/valid.jpg");
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });

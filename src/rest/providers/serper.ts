@@ -1,16 +1,45 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { HttpError, InvalidRequestError, TargetPageError } from "../../errors.js";
+import { InvalidRequestError, TargetPageError } from "../../errors.js";
+import { extractPageStatus } from "../../fetching.js";
+import { redact } from "../../provenance.js";
 import type { ProviderConfig, SearchItem } from "../../types.js";
 import {
-  endpointOf, formatExtractedPage, READ_ONLY_OPEN, requestJson, searchTool, timeoutOf, validateFetchTargetUrl,
+  formatExtractedPage, READ_ONLY_OPEN, searchTool, timeoutOf, validateFetchTargetUrl,
   type RestAdapter, type RestAdapterContext,
 } from "../base.js";
+import { postProviderJson, resolveProviderEndpoint, type HttpErrorContext } from "../http.js";
 import {
-  intArg, normalizeItem, normalizeSerperImage, numberValue, objectRecord, stringArg, stringValue,
+  intArg, normalizeItem, normalizeSerperImage, numberValue, objectRecord, pickDate, stringArg, stringValue,
 } from "../normalize.js";
+import { requireNonBlankQuery } from "../schema.js";
 
 const SERPER_SEARCH_HOST = "https://google.serper.dev";
 const SERPER_SCRAPE_HOST = "https://scrape.serper.dev";
+const SERPER_SEARCH_SUFFIXES = [
+  "/search",
+  "/news",
+  "/images",
+  "/scholar",
+  "/videos",
+  "/places",
+  "/patents",
+  "/lens",
+] as const;
+
+const SERPER_SCRAPE_DATE_KEYS = [
+  "publishedTime",
+  "article:published_time",
+  "og:article:published_time",
+  "publish_date",
+  "published_date",
+  "publishedDate",
+  "publishedAt",
+  "published_at",
+  "datePublished",
+  "date",
+] as const;
+
+const SERPER_SCRAPE_PAGE_ERR_RE = /failed to scrape|unable to scrape|cannot scrape|blocked|unreachable|could not load|timed?\s*out|not found|invalid url|status code\s+[45]\d\d/i;
 
 type SerperSearchKind = "search" | "news" | "images" | "scholar" | "videos" | "places" | "patents";
 
@@ -70,10 +99,10 @@ function resolveSerperSearchUrl(config: ProviderConfig | undefined, path: string
         return `${SERPER_SEARCH_HOST}${path}`;
       }
     } catch {
-      // Fall through to endpointOf validation.
+      // Fall through to resolveProviderEndpoint.
     }
   }
-  return endpointOf(config, SERPER_SEARCH_HOST, path);
+  return resolveProviderEndpoint(config, SERPER_SEARCH_HOST, path, SERPER_SEARCH_SUFFIXES);
 }
 
 function resolveSerperScrapeUrl(config: ProviderConfig | undefined): string {
@@ -149,6 +178,64 @@ function allowedStringParamsFor(kind: SerperSearchKind): readonly string[] {
     case "videos":
       return ["gl", "hl", "tbs"];
   }
+}
+
+function extractSerperAnswer(data: Record<string, unknown>): string | undefined {
+  const sections: string[] = [];
+
+  if (data.answerBox && typeof data.answerBox === "object" && !Array.isArray(data.answerBox)) {
+    const box = objectRecord(data.answerBox);
+    const title = stringValue(box.title)?.trim();
+    const highlighted = Array.isArray(box.snippetHighlighted)
+      ? box.snippetHighlighted.map((part) => (typeof part === "string" ? part.trim() : "")).filter(Boolean).join(" ")
+      : "";
+    const body = stringValue(box.answer)?.trim() || stringValue(box.snippet)?.trim() || highlighted;
+    if (body) {
+      sections.push(title && !body.toLowerCase().startsWith(title.toLowerCase()) ? `${title}: ${body}` : body);
+    }
+  }
+
+  if (data.knowledgeGraph && typeof data.knowledgeGraph === "object" && !Array.isArray(data.knowledgeGraph)) {
+    const kg = objectRecord(data.knowledgeGraph);
+    const title = stringValue(kg.title)?.trim();
+    const type = stringValue(kg.type)?.trim();
+    const desc = stringValue(kg.description)?.trim();
+    const attrsObj = kg.attributes && typeof kg.attributes === "object" && !Array.isArray(kg.attributes)
+      ? kg.attributes as Record<string, unknown>
+      : undefined;
+    const attrs = attrsObj
+      ? Object.entries(attrsObj)
+          .slice(0, 5)
+          .map(([k, v]) => (typeof v === "string" || typeof v === "number" ? `${k}: ${String(v).trim()}` : ""))
+          .filter(Boolean)
+      : [];
+    if (desc || attrs.length) {
+      const header = title ? (type ? `${title} (${type})` : title) : "";
+      sections.push([header, desc, attrs.join(" · ")].filter(Boolean).join("\n"));
+    }
+  }
+
+  return sections.length ? sections.join("\n\n") : undefined;
+}
+
+/**
+ * Classify Serper scrape failures on the full untrimmed body without letting numbers inside
+ * scraped URL paths (e.g. `/error-404-guide`) masquerade as a terminal HTTP 404 status.
+ */
+function classifySerperScrapeHttpError(ctx: HttpErrorContext): Error | undefined {
+  if (ctx.status !== 400 && ctx.status !== 422 && ctx.status !== 500 && ctx.status !== 502 && ctx.status !== 504) {
+    return undefined;
+  }
+  const rawMessage = stringValue(ctx.parsed?.message)
+    ?? (typeof ctx.parsed?.error === "string" ? ctx.parsed.error : undefined)
+    ?? ctx.rawText;
+  const messageWithoutUrls = rawMessage.replace(/https?:\/\/\S+/gi, " ");
+  if (!SERPER_SCRAPE_PAGE_ERR_RE.test(messageWithoutUrls)) {
+    return undefined;
+  }
+  const safe = redact(rawMessage).slice(0, 500);
+  const pageStatus = extractPageStatus(undefined, messageWithoutUrls);
+  return new TargetPageError(`Serper scrape could not read the page: HTTP ${ctx.status}: ${safe}`, pageStatus);
 }
 
 function normalizeSerperVideo(row: unknown): SearchItem {
@@ -239,8 +326,9 @@ export class SerperAdapter implements RestAdapter {
       throw new InvalidRequestError(`Unsupported Serper tool: ${tool}`);
     }
     const searchKind = kind as SerperSearchKind;
+    const query = requireNonBlankQuery(args, "query", tool);
     const limit = intArg(args, "limit", 6, 1, 20);
-    const body: Record<string, unknown> = { q: stringArg(args, "query"), num: limit };
+    const body: Record<string, unknown> = { q: query, num: limit };
     // Scholar, places, and patents omit unsupported filters such as tbs so Serper does not empty results.
     for (const name of allowedStringParamsFor(searchKind)) {
       const value = stringArg(args, name).trim();
@@ -248,29 +336,40 @@ export class SerperAdapter implements RestAdapter {
     }
     if (typeof args.page === "number" && Number.isFinite(args.page)) body.page = args.page;
     if (searchKind !== "patents" && typeof args.autocorrect === "boolean") body.autocorrect = args.autocorrect;
-    const data = await requestJson(resolveSerperSearchUrl(config, `/${searchKind}`), {
-      method: "POST",
-      headers: { "X-API-KEY": key, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs: timeoutOf(config, 15_000),
-      ...(context?.signal ? { signal: context.signal } : {}),
-    });
+    const data = await postProviderJson(
+      resolveSerperSearchUrl(config, `/${searchKind}`),
+      { "X-API-KEY": key },
+      body,
+      {
+        timeoutMs: timeoutOf(config, 15_000),
+        signal: context?.signal,
+        providerLabel: "Serper",
+      },
+    );
     const source = searchKind === "search" || searchKind === "scholar" || searchKind === "patents"
       ? data.organic
       : data[searchKind];
-    const normalize = searchKind === "images"
-      ? normalizeSerperImage
-      : searchKind === "videos"
-        ? normalizeSerperVideo
-        : searchKind === "places"
-          ? normalizeSerperPlace
-          : searchKind === "patents"
-            ? normalizeSerperPatent
-            : searchKind === "scholar"
-              ? (row: unknown) => normalizeItem(row, { dateKeys: ["year", "date"] })
-              : (row: unknown) => normalizeItem(row, { dateKeys: ["date"] });
-    return { items: Array.isArray(source) ? source.slice(0, limit).map(normalize) : [] };
+    if (searchKind === "images") {
+      const items = Array.isArray(source)
+        ? source.map(normalizeSerperImage).filter((item) => Boolean(item.imageUrl)).slice(0, limit)
+        : [];
+      return { items };
+    }
+    const normalize = searchKind === "videos"
+      ? normalizeSerperVideo
+      : searchKind === "places"
+        ? normalizeSerperPlace
+        : searchKind === "patents"
+          ? normalizeSerperPatent
+          : searchKind === "scholar"
+            ? (row: unknown) => normalizeItem(row, { dateKeys: ["year", "date"] })
+            : (row: unknown) => normalizeItem(row, { dateKeys: ["date"] });
+    const items = Array.isArray(source) ? source.slice(0, limit).map(normalize) : [];
+    const answer = searchKind === "search" ? extractSerperAnswer(data) : undefined;
+    return {
+      items,
+      ...(answer ? { answer } : {}),
+    };
   }
 
   private async lens(
@@ -284,14 +383,16 @@ export class SerperAdapter implements RestAdapter {
     const limit = intArg(args, "limit", 10, 1, 50);
     const body: Record<string, unknown> = { url: rawUrl };
     for (const name of ["gl", "hl"]) if (stringArg(args, name)) body[name] = stringArg(args, name);
-    const data = await requestJson(resolveSerperSearchUrl(config, "/lens"), {
-      method: "POST",
-      headers: { "X-API-KEY": key, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs: timeoutOf(config, 30_000),
-      ...(context?.signal ? { signal: context.signal } : {}),
-    });
+    const data = await postProviderJson(
+      resolveSerperSearchUrl(config, "/lens"),
+      { "X-API-KEY": key },
+      body,
+      {
+        timeoutMs: timeoutOf(config, 30_000),
+        signal: context?.signal,
+        providerLabel: "Serper",
+      },
+    );
     const rows = Array.isArray(data.organic) ? data.organic.slice(0, limit) : [];
     // Lens sometimes names the matched image with an internal x-raw-image:// reference; the thumbnail is the usable copy.
     const items = rows.map((row) => {
@@ -310,26 +411,17 @@ export class SerperAdapter implements RestAdapter {
     const rawUrl = stringArg(args, "url").trim();
     validateFetchTargetUrl(rawUrl, "serper_scrape");
     const includeMarkdown = args.includeMarkdown !== false;
-    let data: Record<string, unknown>;
-    try {
-      data = await requestJson(resolveSerperScrapeUrl(config), {
-        method: "POST",
-        headers: { "X-API-KEY": key, "Content-Type": "application/json" },
-        body: JSON.stringify({ url: rawUrl, includeMarkdown }),
-      }, {
+    const data = await postProviderJson(
+      resolveSerperScrapeUrl(config),
+      { "X-API-KEY": key },
+      { url: rawUrl, includeMarkdown },
+      {
         timeoutMs: timeoutOf(config, 30_000),
-        ...(context?.signal ? { signal: context.signal } : {}),
-      });
-    } catch (error) {
-      if (error instanceof HttpError
-        && (error.status === 400 || error.status === 422 || error.status === 500 || error.status === 502 || error.status === 504)
-        && /failed to scrape|unable to scrape|cannot scrape|blocked|unreachable|could not load|timed?\s*out|not found|invalid url|status code\s+[45]\d\d/i.test(error.message)) {
-        const pageMatch = error.message.match(/\b(401|403|404|410|451)\b/);
-        const pageStatus = pageMatch ? Number(pageMatch[1]) : undefined;
-        throw new TargetPageError(`Serper scrape could not read the page: ${error.message}`, pageStatus);
-      }
-      throw error;
-    }
+        signal: context?.signal,
+        providerLabel: "Serper",
+        classifyHttpError: classifySerperScrapeHttpError,
+      },
+    );
     const markdown = stringValue(data.markdown)?.trim() ?? "";
     const plain = stringValue(data.text)?.trim() ?? "";
     const pageBody = includeMarkdown ? (markdown || plain) : (plain || markdown);
@@ -340,9 +432,8 @@ export class SerperAdapter implements RestAdapter {
       ? data.metadata as Record<string, unknown>
       : undefined;
     const title = stringValue(metadata?.title)?.trim() || stringValue(metadata?.["og:title"])?.trim();
-    const date = stringValue(metadata?.publishedTime)?.trim()
-      || stringValue(metadata?.["article:published_time"])?.trim()
-      || stringValue(metadata?.date)?.trim();
+    const date = (metadata ? pickDate(metadata, SERPER_SCRAPE_DATE_KEYS) : undefined)
+      ?? pickDate(data, SERPER_SCRAPE_DATE_KEYS);
     const credits = numberValue(data.credits);
     const text = formatExtractedPage({
       ...(title ? { title } : {}),
@@ -352,6 +443,8 @@ export class SerperAdapter implements RestAdapter {
     });
     return {
       text,
+      ...(title ? { title } : {}),
+      ...(date ? { date } : {}),
       ...(metadata ? { metadata } : {}),
       ...(data.jsonld !== undefined ? { jsonld: data.jsonld } : {}),
       ...(credits !== undefined ? { credits } : {}),
