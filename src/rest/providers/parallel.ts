@@ -471,7 +471,7 @@ export class ParallelAdapter implements RestAdapter {
         continue;
       }
       const excerptOnly = !full && Boolean(excerpts);
-      const coverage: FetchCoverageKind = excerptOnly ? "excerpt" : hasLengthCap ? "prefix" : "full";
+      const coverage: FetchCoverageKind | undefined = excerptOnly ? "excerpt" : hasLengthCap ? undefined : "full";
       const page: NormalizedFetchPage = {
         url: matchedUrl ?? requestedUrl ?? displayUrl,
         ...(finalUrl && finalUrl !== (matchedUrl ?? requestedUrl) ? { finalUrl } : {}),
@@ -480,7 +480,7 @@ export class ParallelAdapter implements RestAdapter {
         text: bodyText,
         ...(links.length ? { links } : {}),
         ...(excerptOnly ? { excerptOnly: true } : {}),
-        coverage,
+        ...(coverage ? { coverage } : {}),
       };
       if (matchedUrl) {
         if (!seenPageUrls.has(matchedUrl)) {

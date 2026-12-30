@@ -135,7 +135,7 @@ test("search_auto context mode routes to Brave LLM Context", async () => {
     const mode = (auto?.inputSchema as { properties?: Record<string, { enum?: string[] }> }).properties?.mode;
     assert.ok(mode?.enum?.includes("context"));
     const tokenBudget = (auto?.inputSchema as { properties?: Record<string, Record<string, unknown>> }).properties?.maximumNumberOfTokens;
-    assert.equal(tokenBudget?.default, 4096);
+    assert.equal(tokenBudget?.default, undefined);
     const output = await toolkit.callTool("search_auto", {
       query: "ground this answer",
       mode: "context",
