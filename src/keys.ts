@@ -76,7 +76,13 @@ export async function callWithRotation<T>(
     if (eligible && !eligible.includes(call.pin)) {
       throw new CapabilityGateError(`${provider} key slot ${call.pin} is not allowed to call ${call.tools[0] ?? "this tool"}`);
     }
-    return attempt(attachAccount(rotation.select(provider, keys, { pin: call.pin }), config));
+    const pinned = attachAccount(rotation.select(provider, keys, { pin: call.pin, keyRefs: config.keyRefs,
+      ...(call.allowExhausted ? { allowExhausted: true } : {}) }), config);
+    try {
+      return await attempt(pinned);
+    } finally {
+      rotation.releaseProbeLease(pinned);
+    }
   }
   const def = providerDefinitionFor(provider, config);
   const strategy = def?.pool?.forcedStrategy ?? config.strategy ?? def?.pool?.defaultStrategy ?? "round_robin";
@@ -92,16 +98,17 @@ export async function callWithRotation<T>(
     const filtered = baseEligible.filter((slot) => {
       if (notFree && slotTier(config, slot) === "free") return false;
       const acct = config.keyMeta?.[slot]?.account;
-      if (acct && exhaustedAccounts.has(acct)) return false;
+      if (exhaustedAccounts.size && (!acct || exhaustedAccounts.has(acct))) return false;
       return true;
     });
     const allowed = notFree || exhaustedAccounts.size > 0 ? filtered : eligible;
     let selection: KeySelection;
     try {
       selection = attachAccount(rotation.select(provider, keys, {
-        strategy,
+        strategy, keyRefs: config.keyRefs, keyMeta: config.keyMeta,
+        idempotent: exhaustedAccounts.size ? false : call.idempotent,
         ...(allowed ? { eligible: allowed } : {}),
-        ...(call.allowExhausted ? { allowExhausted: true } : {}),
+        ...(call.allowExhausted && !exhaustedAccounts.size ? { allowExhausted: true } : {}),
         exclude: tried,
       }), config);
     } catch (selectError) {
@@ -121,33 +128,23 @@ export async function callWithRotation<T>(
         }
         throw error;
       }
-      // Workspace/organization-scoped 402/429 (e.g. Exa TEAM_BUDGET_EXCEEDED or Keenable org QPS):
-      // skip sibling slots in the same account and try a key from a DIFFERENT configured account if one exists.
-      const workspaceCrossAccount = error instanceof ProviderFaultError
-        && !error.stopProviderFailover
-        && error.scope === "workspace"
-        && (error.status === 402 || error.status === 429)
-        && Boolean(selection.account)
-        && baseEligible.some((slot) => {
-          if (tried.has(slot)) return false;
-          const acct = config.keyMeta?.[slot]?.account;
-          return acct !== selection.account && (!acct || !exhaustedAccounts.has(acct));
-        });
-      if (workspaceCrossAccount && selection.account) {
+      const structured = error instanceof ProviderFaultError;
+      const workspace = structured && error.scope === "workspace" && (error.status === 402 || error.status === 429);
+      const accountFault = workspace || failure.kind === "account_exhausted"
+        || (selection.account && failure.kind === "quota_exhausted" && (structured ? error.accountScoped : def?.quota?.accountScopedBalance));
+      if (accountFault) {
+        // Unknown ownership cannot establish a distinct account. Never replay an ambiguous submission.
+        if (!selection.account || index + 1 >= maxAttempts
+          || (structured && (error.benchScope === "none" || error.stopProviderFailover || error.acceptance !== "not_accepted"))
+          || (!structured && (def?.pool?.retryOnlyStructuredKeyFaults || (call.idempotent === false && !failure.retryNextKey)))) {
+          throw error;
+        }
         exhaustedAccounts.add(selection.account);
-        if (index + 1 >= maxAttempts) throw error;
         continue;
       }
       // An unclassified adapter failure cannot prove a strict gateway rejected the run.
       if (!failure.retryNextKey || (def?.pool?.retryOnlyStructuredKeyFaults && !(error instanceof ProviderFaultError))) {
         throw error;
-      }
-      // Only skip sibling slots in the same account when the fault is account-scoped
-      // (never skip siblings for an explicit single-key fault like Exa API_KEY_BUDGET_EXCEEDED).
-      const isAccountScoped = (error instanceof ProviderFaultError && error.accountScoped === true)
-        || (!(error instanceof ProviderFaultError) && def?.quota?.accountScopedBalance === true);
-      if (failure.kind === "quota_exhausted" && selection.account && isAccountScoped) {
-        exhaustedAccounts.add(selection.account);
       }
       if (failure.kind === "plan_limit") {
         const planError = error instanceof PlanLimitError ? error : new PlanLimitError(error);

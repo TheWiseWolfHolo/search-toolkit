@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { observationTime } from "./rotation.js";
 import type { IntegrationConfig } from "./types.js";
 
 /** Cached upstream catalogs older than this are refreshed in the background. */
@@ -32,6 +33,7 @@ export class ToolCatalogCache {
   private readonly setStatement: StatementSync;
   private readonly insertIgnoreStatement: StatementSync;
   private readonly deleteStatement: StatementSync;
+  private readonly discoveries = new Map<string, { fingerprint: string; startedAt: number }>();
   private migratedLegacy = false;
   private closed = false;
 
@@ -68,15 +70,18 @@ export class ToolCatalogCache {
         fingerprint = excluded.fingerprint,
         fetched_at = excluded.fetched_at,
         tools = excluded.tools
+      WHERE excluded.fetched_at > tool_catalog.fetched_at
+        OR (excluded.fetched_at = tool_catalog.fetched_at AND excluded.fingerprint = tool_catalog.fingerprint)
     `);
     this.insertIgnoreStatement = this.db.prepare(`
       INSERT OR IGNORE INTO tool_catalog(provider, fingerprint, fetched_at, tools) VALUES (?, ?, ?, ?)
     `);
-    this.deleteStatement = this.db.prepare("DELETE FROM tool_catalog WHERE provider = ?");
+    this.deleteStatement = this.db.prepare("DELETE FROM tool_catalog WHERE provider = ? AND fingerprint = ? AND fetched_at = ? AND tools = ?");
   }
 
   get(provider: string, fingerprint: string): { tools: Tool[]; stale: boolean } | undefined {
     if (this.closed) return undefined;
+    this.discoveries.set(provider, { fingerprint, startedAt: observationTime() });
     let row = this.readRow(provider);
     if (!row && !this.migratedLegacy && this.legacyJsonPath) {
       this.migrateLegacyJson();
@@ -85,11 +90,11 @@ export class ToolCatalogCache {
     if (!row || row.fingerprint !== fingerprint) return undefined;
     try {
       const tools = JSON.parse(row.tools) as unknown;
-      if (!Array.isArray(tools)) return undefined;
+      if (!Array.isArray(tools)) throw new Error("Invalid catalog snapshot");
       return { tools: tools as Tool[], stale: Date.now() - row.fetched_at > CATALOG_REFRESH_MS };
     } catch {
       try {
-        this.deleteStatement.run(provider);
+        this.deleteStatement.run(provider, row.fingerprint, row.fetched_at, row.tools);
       } catch {
         // ignore read-only / busy state
       }
@@ -97,10 +102,13 @@ export class ToolCatalogCache {
     }
   }
 
-  set(provider: string, fingerprint: string, tools: Tool[]): void {
+  set(provider: string, fingerprint: string, tools: Tool[], discoveryStartedAt?: number): void {
     if (this.closed) return;
+    const discovery = this.discoveries.get(provider);
+    if (discovery && discovery.fingerprint !== fingerprint) return;
+    const startedAt = discoveryStartedAt ?? discovery?.startedAt ?? observationTime();
     try {
-      this.setStatement.run(provider, fingerprint, Date.now(), JSON.stringify(tools));
+      this.setStatement.run(provider, fingerprint, startedAt, JSON.stringify(tools));
     } catch {
       // The cache is an optimisation; a read-only or busy state file must not break startup.
     }
@@ -109,6 +117,7 @@ export class ToolCatalogCache {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.discoveries.clear();
     if (this.ownsDb) this.db.close();
   }
 

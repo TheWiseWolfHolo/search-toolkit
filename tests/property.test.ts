@@ -180,10 +180,11 @@ type Slot = {
   health_version: number;
   health_changed_at: number | null;
   quota_checked_at: number | null;
+  last_success_at: number | null;
 };
 const healthySlot = (): Slot => ({
   status: "healthy", cooldown_until: null, strikes: 0, last_penalty_at: null, probe_until: null,
-  health_version: 0, health_changed_at: null, quota_checked_at: null,
+  health_version: 0, health_changed_at: null, quota_checked_at: null, last_success_at: null,
 });
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -199,7 +200,7 @@ property("rotation agrees with a seeded state machine across all strategies", (t
   const store = new RotationStore(":memory:");
   t.after(() => store.close());
   const read = store.database().prepare(
-    "SELECT status, cooldown_until, strikes, last_penalty_at, probe_until, health_version, health_changed_at, quota_checked_at FROM key_state WHERE provider = ? AND fp = ?",
+    "SELECT status, cooldown_until, strikes, last_penalty_at, probe_until, health_version, health_changed_at, quota_checked_at, last_success_at FROM key_state WHERE provider = ? AND fp = ?",
   );
   function changeHealth(row: Slot, status: Slot["status"]) {
     row.health_version += 1;
@@ -257,7 +258,7 @@ property("rotation agrees with a seeded state machine across all strategies", (t
           assert.equal(chosen.slot, expected);
           assert.ok((selected.cooldown_until ?? 0) <= now || (allowExhausted && selected.status === "exhausted"));
           const recovering = selected.status !== "healthy" && !(allowExhausted && selected.status === "exhausted");
-          const lease = recovering && candidates.length > 1 ? now + 30_000 : undefined;
+          const lease = recovering ? now + 30_000 : undefined;
           assert.equal(chosen.probeUntil, lease);
           if (recovering && candidates.length === 1) coverage.onlyRecovering += 1;
           if (lease !== undefined) {
@@ -283,16 +284,20 @@ property("rotation agrees with a seeded state machine across all strategies", (t
         if (op === "quotaAuth") store.recordQuotaAuthError(provider, selection.key, status, "advisory billing error");
         else store.record(selection, { ok, latencyMs: 1, httpStatus: status, planLimit, nonKeyError, preserveExhausted: kind === "preserveExhausted" });
 
+        if (ok) state.last_success_at = now;
         if (!nonKeyError && now - (state.last_penalty_at ?? now) > 24 * HOUR) state.strikes = 0;
         if (ok && !(kind === "preserveExhausted" && before.status === "exhausted")) {
           if (before.status !== "healthy") changeHealth(state, "healthy");
         } else if (status !== 500) {
           const penalty = testPenalties[status];
           const until = now + penalty.windows[Math.min(state.strikes, 2)]!;
-          changeHealth(state, penalty.status);
-          state.strikes += 1;
-          state.cooldown_until = op === "quotaAuth" ? Math.max(before.cooldown_until ?? 0, until) : until;
-          state.last_penalty_at = now;
+          const severity = { healthy: 0, cooldown: 1, exhausted: 2, disabled: 3 };
+          if ((before.cooldown_until ?? 0) <= now || severity[penalty.status] >= severity[before.status]) {
+            changeHealth(state, penalty.status);
+            state.strikes += 1;
+            state.cooldown_until = Math.max(before.cooldown_until ?? 0, until);
+            state.last_penalty_at = now;
+          }
         }
       } else if (op === "quota") {
         const remaining = step === 1 ? 1 : random.coin() ? 0 : random.int(50) + 1;
@@ -304,7 +309,7 @@ property("rotation agrees with a seeded state machine across all strategies", (t
         const checkedAt = Math.min(readStartedAt, now);
         const current = checkedAt >= Math.max(before.health_changed_at ?? 0, before.quota_checked_at ?? 0);
         state.quota_checked_at = Math.max(before.quota_checked_at ?? 0, checkedAt);
-        if (remaining === 0 && exhaustOnZero && current && (before.status === "healthy" || before.status === "exhausted")) {
+        if (remaining === 0 && exhaustOnZero && current && checkedAt >= (before.last_success_at ?? 0) && (before.status === "healthy" || before.status === "exhausted")) {
           changeHealth(state, "exhausted");
           state.cooldown_until = Math.max(before.cooldown_until ?? 0, now + 6 * HOUR);
           state.last_penalty_at = now;
