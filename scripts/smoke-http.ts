@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { parseRouteHeader } from "../src/provenance.js";
+import { PACKAGE_VERSION } from "../src/version.js";
 
 const GROK_CANDIDATES = ["grok_web_search", "grok_x_search", "grok_web_x_search"] as const;
 const LINKUP_CANDIDATES = ["linkup_search", "linkup_linkup_search"] as const;
@@ -32,7 +33,7 @@ const token = readFileSync(tokenPath, "utf8").replace(/^\uFEFF/, "").trim();
 if (!token) throw new Error("HTTP MCP token file is empty");
 
 const TIMEOUT_MS = 30_000;
-const client = new Client({ name: "search-toolkit-http-smoke", version: "0.5.0" });
+const client = new Client({ name: "search-toolkit-http-smoke", version: PACKAGE_VERSION });
 const transport = new StreamableHTTPClientTransport(new URL(endpoint), {
   requestInit: { headers: { Authorization: `Bearer ${token}` } },
 });

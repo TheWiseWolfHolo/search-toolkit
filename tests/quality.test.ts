@@ -1011,7 +1011,7 @@ test("result-postprocess tolerates UTC+8 same-day dates, checks highlight arrays
   assert.equal(highlightCheck.structuredContent.data.items[0]?.quoteMatch, "matched");
   assert.equal(highlightCheck.structuredContent.data.items[1]?.quoteMatch, "unverified");
 
-  // 3. capSearchOutput trims grounding payloads to limit and maxCharsPerItem.
+  // 3. capSearchOutput preserves grounding items (up to 20, ignoring search_auto's default limit) while trimming oversized snippets.
   const cappedGrounding = capSearchOutput({
     content: [
       { type: "text", text: JSON.stringify({ searchToolkitRoute: { provider: "brave", tool: "brave_llm_context" } }) },
@@ -1022,7 +1022,7 @@ test("result-postprocess tolerates UTC+8 same-day dates, checks highlight arrays
         grounding: {
           generic: [
             { url: "https://a.example/1", title: "One", snippets: [`${"Intro. ".repeat(15)}WAL checkpoint tuning.${" Tail.".repeat(15)}`] },
-            { url: "https://b.example/2", title: "Two", snippets: ["Should be dropped"] },
+            { url: "https://b.example/2", title: "Two", snippets: ["Second grounding source preserved"] },
           ],
         },
         sources: {
@@ -1035,11 +1035,11 @@ test("result-postprocess tolerates UTC+8 same-day dates, checks highlight arrays
     content: Array<{ text: string }>;
     structuredContent: { data: { grounding: { generic: unknown[] }; sources: Record<string, unknown> } };
   };
-  assert.equal(cappedGrounding.structuredContent.data.grounding.generic.length, 1);
-  assert.deepEqual(Object.keys(cappedGrounding.structuredContent.data.sources), ["https://a.example/1"]);
+  assert.equal(cappedGrounding.structuredContent.data.grounding.generic.length, 2);
+  assert.deepEqual(Object.keys(cappedGrounding.structuredContent.data.sources), ["https://a.example/1", "https://b.example/2"]);
   assert.match(cappedGrounding.content[1]?.text ?? "", /1\. One/);
   assert.match(cappedGrounding.content[1]?.text ?? "", /WAL checkpoint/);
-  assert.doesNotMatch(cappedGrounding.content[1]?.text ?? "", /Two/);
+  assert.match(cappedGrounding.content[1]?.text ?? "", /2\. Two/);
 
   // 4. assessSearchQuality classifies good, thin_fallback, and unusable accurately.
   assert.equal(

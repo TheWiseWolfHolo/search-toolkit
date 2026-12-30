@@ -374,11 +374,21 @@ export class SearchToolkit {
     const input = (name === AUTO_TOOL.name || name === IMAGES_TOOL.name) && typeof arguments_?.query === "string"
       ? { ...arguments_, query: arguments_.query.trim() }
       : arguments_;
-    if (name === FETCH_TOOL.name && (input.url === undefined) === (input.urls === undefined)) {
-      throw new InvalidRequestError("fetch_auto accepts either url or urls, not both");
+    if (name === FETCH_TOOL.name) {
+      if (input.url === undefined && input.urls === undefined) {
+        throw new InvalidRequestError("fetch_auto requires either url or urls");
+      }
+      if (input.url !== undefined && input.urls !== undefined) {
+        throw new InvalidRequestError("fetch_auto accepts either url or urls, not both");
+      }
     }
-    if (name === IMAGES_TOOL.name && (input.query === undefined) === (input.imageUrl === undefined)) {
-      throw new InvalidRequestError("Invalid arguments for search_images: provide either query or imageUrl, not both");
+    if (name === IMAGES_TOOL.name) {
+      if (input.query === undefined && input.imageUrl === undefined) {
+        throw new InvalidRequestError("Invalid arguments for search_images: provide either query or imageUrl");
+      }
+      if (input.query !== undefined && input.imageUrl !== undefined) {
+        throw new InvalidRequestError("Invalid arguments for search_images: provide either query or imageUrl, not both");
+      }
     }
     const args = this.validateArguments(binding.exposed, input);
     if (name === AUTO_TOOL.name) return this.callAuto(args, callOptions);

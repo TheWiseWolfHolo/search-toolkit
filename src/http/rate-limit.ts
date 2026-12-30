@@ -156,13 +156,17 @@ export class ConcurrencyBulkhead {
 
   constructor(private readonly maxGlobal: number) {}
 
-  tryAcquire(tokenKey: string, tokenLimit: number): ConcurrencyAcquireResult {
+  tryAcquire(tokenKey: string, tokenLimit: number, isOwner = false): ConcurrencyAcquireResult {
     const currentToken = this.perTokenActive.get(tokenKey) ?? 0;
     if (currentToken >= tokenLimit) {
       return { ok: false, scope: "token", limit: tokenLimit, current: currentToken };
     }
-    if (this.globalActive >= this.maxGlobal) {
-      return { ok: false, scope: "global", limit: this.maxGlobal, current: this.globalActive };
+    const ownerReserve = this.maxGlobal >= 4
+      ? Math.min(Math.max(1, Math.floor(this.maxGlobal / 4)), this.maxGlobal - 1)
+      : 0;
+    const effectiveGlobal = isOwner ? this.maxGlobal : this.maxGlobal - ownerReserve;
+    if (this.globalActive >= effectiveGlobal) {
+      return { ok: false, scope: "global", limit: effectiveGlobal, current: this.globalActive };
     }
     this.globalActive += 1;
     this.perTokenActive.set(tokenKey, currentToken + 1);

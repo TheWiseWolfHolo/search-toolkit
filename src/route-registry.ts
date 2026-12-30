@@ -1,6 +1,15 @@
 import type { KeylessPolicy } from "./config.js";
 import { PROVIDER_DEFINITIONS, type QueryLimitSpec } from "./providers/definitions.js";
-import type { AutoCandidate, AutoFreshness, AutoMode, AutoQuality, ChineseScript, LangProfile } from "./routes.js";
+import {
+  toBraveCountry,
+  toBraveSearchLang,
+  type AutoCandidate,
+  type AutoFreshness,
+  type AutoMode,
+  type AutoQuality,
+  type ChineseScript,
+  type LangProfile,
+} from "./routes.js";
 
 export interface ExplicitLanguage {
   raw: string;
@@ -89,9 +98,11 @@ function braveLangFor(intent: NormalizedSearchIntent): Record<string, unknown> {
   if (intent.script === "zh-hant") return { searchLang: "zh-hant", country: intent.zhRegion };
   if (intent.script === "zh-hans") return { searchLang: "zh-hans", country: intent.zhRegion };
   if (intent.explicitLanguage) {
+    const searchLang = toBraveSearchLang(intent.explicitLanguage);
+    const country = toBraveCountry(intent.explicitLanguage.region);
     return {
-      searchLang: intent.explicitLanguage.base,
-      ...(intent.explicitLanguage.region ? { country: intent.explicitLanguage.region } : {}),
+      ...(searchLang ? { searchLang } : {}),
+      ...(country ? { country } : {}),
     };
   }
   return {};

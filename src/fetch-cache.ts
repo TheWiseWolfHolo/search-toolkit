@@ -167,10 +167,17 @@ export class FetchCoordinator {
     return truncateBody(output, budget, options, readable ? "readable" : "partial", {
       url, isBatch, previous, fullDocument, prefixOnly, readerCapped,
       ...(cursors && auth && route ? {
-        issueCursor: (nextOffset, revision) => cursors.issue({
-          ...auth, url, nextOffset, revision, fullDocument, provider: route.provider, tool: route.tool,
-          section: options.section, findQuery: options.find,
-        }),
+        issueCursor: (nextOffset, revision) => {
+          try {
+            return cursors.issue({
+              ...auth, url, nextOffset, revision, fullDocument, provider: route.provider, tool: route.tool,
+              section: options.section, findQuery: options.find,
+            });
+          } catch {
+            // Cursor persistence is best-effort; never discard an already-fetched page on SQLite lock/readonly errors.
+            return undefined;
+          }
+        },
       } : {}),
     });
   }

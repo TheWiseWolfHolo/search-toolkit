@@ -436,7 +436,8 @@ export function capSearchOutput(output: unknown, maxCharsPerItem: number | undef
 
   const payload = payloadRecordOf(output);
   if (payload?.grounding && typeof payload.grounding === "object") {
-    const cappedData = capGroundingPayload(payload, limit);
+    // Grounding responses (e.g. Brave LLM Context) are token-budgeted and keep all up to 20 sources rather than slicing to search_auto's default limit=6.
+    const cappedData = capGroundingPayload(payload, 0);
     const updated = replaceStructuredData(output, cappedData) as Record<string, unknown>;
     return {
       ...updated,
@@ -446,7 +447,6 @@ export function capSearchOutput(output: unknown, maxCharsPerItem: number | undef
           type: "text",
           text: renderPayload(cappedData, {
             ...(maxCharsPerItem !== undefined ? { maxCharsPerItem } : {}),
-            ...(limit > 0 ? { limit } : {}),
             query,
           }),
         },

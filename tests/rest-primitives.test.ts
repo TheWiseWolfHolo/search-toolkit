@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   CallerAbortError, classifyFailure, HttpError, InvalidRequestError, isTerminalPageError,
-  PlanLimitError, ProviderFaultError, TargetPageError,
+  PlanLimitError, ProviderFaultError, ProviderRejectedError, TargetPageError,
 } from "../src/errors.js";
 import { clearKnownSecretsForTest, registerKnownSecrets } from "../src/provenance.js";
 import { assessSearchScope } from "../src/result-postprocess.js";
@@ -579,4 +579,24 @@ test("base.ts: RestProvider fixes workspace 402/429 & benchScope accounting, for
   } finally {
     cleanup();
   }
+});
+
+test("requestProviderJson maps upstream unknown/deprecated field 400/422 to ProviderRejectedError while keeping user input 400 as HttpError", async () => {
+  await withMockFetch(async () => new Response(JSON.stringify({
+    detail: "Unknown field 'legacy_mode': extra inputs are not permitted",
+  }), { status: 422, headers: { "Content-Type": "application/json" } }), async () => {
+    await assert.rejects(
+      postProviderJson("https://api.example/v1/search", {}, { query: "hi" }, { providerLabel: "Example" }),
+      (err: unknown) => err instanceof ProviderRejectedError && err.code === "adapter_contract" && err.status === 422,
+    );
+  });
+
+  await withMockFetch(async () => new Response(JSON.stringify({
+    error: "invalid_url: unsupported parameter value for url",
+  }), { status: 400, headers: { "Content-Type": "application/json" } }), async () => {
+    await assert.rejects(
+      postProviderJson("https://api.example/v1/extract", {}, { url: "https://bad.example" }, { providerLabel: "Example" }),
+      (err: unknown) => err instanceof HttpError && !(err instanceof ProviderRejectedError) && err.status === 400,
+    );
+  });
 });

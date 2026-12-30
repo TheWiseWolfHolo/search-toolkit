@@ -894,3 +894,27 @@ test("imageCandidates respects keylessPolicy ordering, safesearch/language place
   assert.equal(safeOnly.includes("parallel_mcp_image_search"), false);
 });
 
+test("Brave explicit language mapping translates ja->jp, pt-BR->pt-br, no->nb and omits unsupported languages/countries", () => {
+  const jaBrave = autoCandidates("exact", "balanced", { query: "test", language: "ja" })
+    .find((c) => c.name === "brave_web_search")?.nativeArguments;
+  assert.equal(jaBrave?.searchLang, "jp");
+  assert.equal(jaBrave?.country, undefined);
+
+  const ptBrBrave = autoCandidates("general", "balanced", { query: "test", language: "pt-BR" })
+    .find((c) => c.name === "brave_web_search")?.nativeArguments;
+  assert.equal(ptBrBrave?.searchLang, "pt-br");
+  assert.equal(ptBrBrave?.country, "BR");
+
+  const filBrave = autoCandidates("general", "balanced", { query: "test", language: "fil-SG" })
+    .find((c) => c.name === "brave_web_search")?.nativeArguments;
+  assert.equal(filBrave?.searchLang, undefined);
+  assert.equal(filBrave?.country, undefined);
+
+  const jaImg = imageCandidates({ query: "kyoto", language: "ja" })
+    .find((c) => c.name === "brave_image_search")?.nativeArguments;
+  assert.equal(jaImg?.searchLang, "jp");
+  const filImg = imageCandidates({ query: "manila", language: "fil" })
+    .find((c) => c.name === "brave_image_search")?.nativeArguments;
+  assert.equal(filImg?.searchLang, undefined);
+});
+

@@ -27,7 +27,7 @@ export interface TruncateHintContext {
   fullDocument?: boolean;
   prefixOnly?: boolean;
   readerCapped?: boolean;
-  issueCursor?: (nextOffset: number, revision: string) => string;
+  issueCursor?: (nextOffset: number, revision: string) => string | undefined;
 }
 
 interface FetchPage {
@@ -306,6 +306,9 @@ function pageText(value: unknown): string | undefined {
 }
 
 export function parseFetchUrls(args: Record<string, unknown>): string[] {
+  if (args.url === undefined && args.urls === undefined) {
+    throw new InvalidRequestError("fetch_auto requires either url or urls");
+  }
   if (args.url !== undefined && args.urls !== undefined) {
     throw new InvalidRequestError("fetch_auto accepts either url or urls, not both");
   }
@@ -716,7 +719,7 @@ export function selectedText(output: unknown, section?: string): string | undefi
   return section ? filterTextBySection(text, section)?.text : text;
 }
 
-/** Redistribute the unused share of every short page. Below the 400-char floor, respect the total cap. */
+/** Redistribute the unused share of every short page evenly across remaining pages within the total cap. */
 export function allocatePageBudgets(lengths: number[], total: number): number[] {
   const budgets = lengths.map(() => 0);
   const sorted = lengths.map((length, i) => ({ length, i })).sort((a, b) => a.length - b.length);
@@ -732,7 +735,7 @@ function pageEnd(text: string, start: number, maxChars: number, spans: Span[]): 
   let end = start + safeSlice(text, start, start + maxChars).length;
   if (end >= text.length) return end;
   const span = spans.find((s) => s.start < end && s.end > end);
-  if (span && span.start > start) return span.start;
+  if (span && span.start >= start + Math.floor(maxChars * 0.35)) return span.start;
   if (span) {
     const line = text.lastIndexOf("\n", end - 1) + 1;
     return line > start ? line : end;
@@ -851,7 +854,8 @@ export function truncateBody(
   if ((dropped > 0 || readerCapped) && (status ?? "readable") === "readable" && slice.length > 0) {
     page.nextOffset = end;
     if (hintContext.url) page.continuation = pageDigest(output, hintContext, section, text, end);
-    if (page.continuation && hintContext.issueCursor) page.cursor = hintContext.issueCursor(end, page.continuation);
+    const issued = page.continuation && hintContext.issueCursor ? hintContext.issueCursor(end, page.continuation) : undefined;
+    if (issued) page.cursor = issued;
   }
 
   const content: unknown[] = isRouteContentBlock(record.content[0]) ? [record.content[0]] : [];

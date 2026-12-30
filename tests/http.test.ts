@@ -1842,6 +1842,21 @@ test("TwoWindowRateLimiter protects high-score ban buckets under spray eviction 
   if (p4.ok) p4.release();
   assert.equal(bulkhead.activeGlobal, 0);
   assert.equal(bulkhead.trackedTokens, 0);
+
+  // ConcurrencyBulkhead reserves global headroom for owner requests when maxGlobal >= 4.
+  const reserved = new ConcurrencyBulkhead(4);
+  const c1 = reserved.tryAcquire("clientA", 4, false);
+  const c2 = reserved.tryAcquire("clientA", 4, false);
+  const c3 = reserved.tryAcquire("clientA", 4, false);
+  const c4 = reserved.tryAcquire("clientB", 4, false);
+  assert.equal(c1.ok && c2.ok && c3.ok, true);
+  assert.equal(c4.ok, false, "non-owner must leave owner headroom");
+  const ownerSlot = reserved.tryAcquire("owner", 4, true);
+  assert.equal(ownerSlot.ok, true, "owner can claim reserved headroom");
+  if (c1.ok) c1.release();
+  if (c2.ok) c2.release();
+  if (c3.ok) c3.release();
+  if (ownerSlot.ok) ownerSlot.release();
 });
 
 test("HTTP enforces stateless httpRequestsPerMinute and per-token/global maxConcurrentCalls in both stateless and stateful modes", async () => {

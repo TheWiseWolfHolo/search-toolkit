@@ -188,3 +188,37 @@ test("fetch_auto cursor binds URL, principal and policy, and a second page uses 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("cursor persistence failure falls back to offset/continuation without dropping fetched pages and large leading blocks do not return tiny pages", async () => {
+  const failingCursors = {
+    issue: () => { throw new Error("SQLITE_BUSY: database is locked"); },
+  } as unknown as ConstructorParameters<typeof FetchCoordinator>[3] extends { cursors?: infer C } ? NonNullable<C> : never;
+  const coordinator = new FetchCoordinator(undefined, 0, () => false, { cursors: failingCursors });
+  const bigCodePage = `# Short Heading\n\n\`\`\`ts\n${"const line = 1234567890;\n".repeat(700)}\`\`\`\n`;
+  const auth = { principalScope: "owner", policyDigest: "p" };
+  const single = await coordinator.fetchSingleUrl(
+    "https://example.org/code",
+    "balanced",
+    12_000,
+    {},
+    false,
+    async () => page(bigCodePage),
+    undefined,
+    { keylessPolicy: "standard", preset: "balanced", cursorAuth: auth },
+  ) as { structuredContent: { searchAuto: { page: { status: string; nextOffset?: number; continuation?: string; cursor?: string } } } };
+  assert.equal(single.structuredContent.searchAuto.page.status, "readable");
+  assert.equal(single.structuredContent.searchAuto.page.cursor, undefined);
+  assert.ok(single.structuredContent.searchAuto.page.continuation);
+  assert.ok((single.structuredContent.searchAuto.page.nextOffset ?? 0) >= 4_000, "should not produce a tiny 23-char page before a huge code fence");
+
+  const batch = await coordinator.fetchBatchUrls(
+    ["https://example.org/b1", "https://example.org/b2"],
+    "balanced",
+    2_000,
+    {},
+    async (urls) => new Map(urls.map((u) => [u, { status: "fulfilled" as const, value: page(`# Page\n${"word ".repeat(600)}`) }])),
+    undefined,
+    { keylessPolicy: "standard", preset: "balanced", cursorAuth: auth },
+  );
+  assert.equal(batch.every((entry) => entry.status === "fulfilled"), true, "cursor DB write failure must not abort a batch");
+});

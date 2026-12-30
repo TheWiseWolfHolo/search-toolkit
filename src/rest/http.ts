@@ -1,5 +1,5 @@
 import {
-  abortError, HttpError, isAbortError, ProviderFaultError,
+  abortError, HttpError, isAbortError, ProviderFaultError, ProviderRejectedError,
 } from "../errors.js";
 import { redact } from "../provenance.js";
 import type { ProviderConfig } from "../types.js";
@@ -41,6 +41,20 @@ export interface ProviderHttpOptions {
   guardNetworkDropAsUnknownAcceptance?: boolean | { stopProviderFailover?: boolean };
   /** Optional provider label for timeout/network error messages. */
   providerLabel?: string;
+}
+
+const CONTRACT_FIELD_REJECTION_RE = /\b(?:(?:unknown|unrecognized|unsupported|unexpected|deprecated|disallowed|extraneous)\s+(?:field|parameter|param|property|option|argument|key)s?|additional\s+properties\s+(?:are\s+)?not\s+(?:allowed|permitted)|extra\s+(?:inputs?|fields?)\s+(?:are\s+)?not\s+permitted|extra_forbidden)\b/i;
+const USER_INPUT_REJECTION_RE = /\b(?:invalid[_ ]url|private[_ ]url|query[_ ]too[_ ]long|empty\s+query|blank\s+query|fromDate|toDate|startPublishedDate|endPublishedDate|afterDate|invalid\s+date|date\s+range)\b/i;
+
+function maybeContractRejection(status: number, rawText: string, providerLabel?: string): ProviderRejectedError | undefined {
+  if (status !== 400 && status !== 422) return undefined;
+  if (!CONTRACT_FIELD_REJECTION_RE.test(rawText) || USER_INPUT_REJECTION_RE.test(rawText)) return undefined;
+  const safe = redact(rawText).slice(0, 500);
+  const label = providerLabel ? `${providerLabel} rejected adapter request schema` : "Upstream rejected adapter request schema";
+  return new ProviderRejectedError(`${label} (HTTP ${status}): ${safe}`, {
+    status,
+    code: "adapter_contract",
+  });
 }
 
 function tryParseObject(text: string): Record<string, unknown> | undefined {
@@ -190,6 +204,8 @@ export async function requestProviderJson(
         return classified.okValue;
       }
     }
+    const contractRejection = maybeContractRejection(response.status, text, options.providerLabel);
+    if (contractRejection) throw contractRejection;
     const safe = redact(text).slice(0, 500);
     throw new HttpError(`HTTP ${response.status}: ${safe}`, response.status, retryAfterMs);
   }
@@ -315,6 +331,8 @@ export async function postProviderSse(
       });
       if (classified instanceof Error) throw classified;
     }
+    const contractRejection = maybeContractRejection(response.status, rawText, options.providerLabel);
+    if (contractRejection) throw contractRejection;
     throw new HttpError(`HTTP ${response.status}: ${redact(rawText).slice(0, 500)}`, response.status, retryAfterMs);
   }
 

@@ -448,7 +448,7 @@ export function createSearchToolkitHttpApp(toolkit: SearchToolkit, options: Http
         : {}),
       acquireCallPermit: () => {
         const limit = tokenConcurrencyLimit(policy);
-        const acquired = concurrencyBulkhead.tryAcquire(policy.hashHex, limit);
+        const acquired = concurrencyBulkhead.tryAcquire(policy.hashHex, limit, policy.role === "owner");
         if (!acquired.ok) {
           metrics.recordRateLimit("concurrency");
           const message = acquired.scope === "token"

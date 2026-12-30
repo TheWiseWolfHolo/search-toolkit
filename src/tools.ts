@@ -108,7 +108,7 @@ export const IMAGES_TOOL: Tool = {
       limit: { type: "integer", minimum: 1, maximum: 20, default: 10 },
       language: LANGUAGE,
       noCache: NO_CACHE,
-      safesearch: { type: "string", enum: ["strict", "off"], description: "Applied by Brave; the fallback uses its own safety behavior" },
+      safesearch: { type: "string", enum: ["strict", "off"], description: "Applied by Brave and Octen; other fallbacks use their own safety behavior" },
     },
     oneOf: exactlyOne("query", "imageUrl"),
     additionalProperties: false,

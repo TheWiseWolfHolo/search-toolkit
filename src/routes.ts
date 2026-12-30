@@ -400,15 +400,52 @@ export function isHongKongQuery(query: string): boolean {
   return /香港|港股|港[幣币]|立法[會会]|特首|九[龍龙]|新界|[粵粤][語语]|港[鐵铁]|恆生指數|恒生指数/.test(query);
 }
 
+const BRAVE_SEARCH_LANGS = new Set([
+  "ar", "eu", "bn", "bg", "ca", "zh-hans", "zh-hant", "hr", "cs", "da", "nl",
+  "en", "en-gb", "et", "fi", "fr", "gl", "de", "gu", "he", "hi", "hu", "is",
+  "it", "jp", "kn", "ko", "lv", "lt", "ms", "ml", "mr", "nb", "pl", "pt-br",
+  "pt-pt", "pa", "ro", "ru", "sr", "sk", "sl", "es", "sv", "ta", "te", "th",
+  "tr", "uk", "vi",
+]);
+
+const BRAVE_COUNTRIES = new Set([
+  "ALL", "AR", "AU", "AT", "BE", "BR", "CA", "CL", "DK", "FI", "FR", "DE",
+  "HK", "IN", "ID", "IT", "JP", "KR", "MY", "MX", "NL", "NZ", "NO", "CN",
+  "PL", "PT", "PH", "RU", "SA", "ZA", "ES", "SE", "CH", "TW", "TR", "GB", "US",
+]);
+
+/** Map a BCP-47 language tag to Brave Search API's exact `search_lang` enum, or undefined when unsupported. */
+export function toBraveSearchLang(language: string | ExplicitLanguage | undefined): string | undefined {
+  const parsed = typeof language === "string" ? parseLanguageTag(language) : language;
+  if (!parsed) return undefined;
+  if (parsed.base === "zh") {
+    if (parsed.script === "zh-hant" || parsed.region === "TW" || parsed.region === "HK" || parsed.region === "MO") {
+      return "zh-hant";
+    }
+    return "zh-hans";
+  }
+  if (parsed.base === "ja" || parsed.base === "jp") return "jp";
+  if (parsed.base === "no" || parsed.base === "nb") return "nb";
+  if (parsed.base === "pt") return parsed.region === "BR" ? "pt-br" : "pt-pt";
+  if (parsed.base === "en" && parsed.region === "GB") return "en-gb";
+  return BRAVE_SEARCH_LANGS.has(parsed.base) ? parsed.base : undefined;
+}
+
+/** Validate a country code against Brave Search API's supported `country` enum. */
+export function toBraveCountry(region: string | undefined): string | undefined {
+  if (!region) return undefined;
+  const upper = region.trim().toUpperCase();
+  return BRAVE_COUNTRIES.has(upper) ? upper : undefined;
+}
+
 function normalizeImageLang(language: string | undefined, target: "brave" | "serper"): string | undefined {
   const parsed = parseLanguageTag(language);
+  if (target === "brave") return toBraveSearchLang(parsed ?? language);
   if (!parsed) return language?.trim() || undefined;
   if (parsed.base === "zh") {
-    if (parsed.region === "HK") return target === "brave" ? "zh-hant" : "zh-hk";
-    if (parsed.script === "zh-hant" || parsed.region === "TW" || parsed.region === "MO") {
-      return target === "brave" ? "zh-hant" : "zh-tw";
-    }
-    return target === "brave" ? "zh-hans" : "zh-cn";
+    if (parsed.region === "HK") return "zh-hk";
+    if (parsed.script === "zh-hant" || parsed.region === "TW" || parsed.region === "MO") return "zh-tw";
+    return "zh-cn";
   }
   return parsed.base;
 }

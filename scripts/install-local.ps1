@@ -179,7 +179,11 @@ try {
   )
   $keepOlderCount = if ($backedUp) { 1 } else { 2 }
   foreach ($oldBackup in ($olderBackups | Select-Object -Skip $keepOlderCount)) {
-    Remove-Item -LiteralPath $oldBackup.FullName -Recurse -Force
+    try {
+      Remove-Item -LiteralPath $oldBackup.FullName -Recurse -Force
+    } catch {
+      Write-Warning "[search-toolkit] Could not remove old backup $($oldBackup.FullName): $($_.Exception.Message)"
+    }
   }
 } finally {
   if ((Test-Path -LiteralPath $stagingDir) -and
