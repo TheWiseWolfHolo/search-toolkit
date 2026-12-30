@@ -413,7 +413,7 @@ export class ResultCache {
    * Read an entry within its stale-if-error window (callers must restrict usage to
    * transient upstream faults, non-`current` searches, and non-terminal page failures).
    */
-  getStale(key: string, maxStaleMs = DEFAULT_STALE_WINDOW_MS): StaleCacheHit | undefined {
+  getStale(key: string, maxStaleMs = Number.POSITIVE_INFINITY): StaleCacheHit | undefined {
     if (this.closed || maxStaleMs <= 0 || !this.getV2StaleStmt) return undefined;
     const now = Date.now();
     try {
@@ -447,7 +447,7 @@ export class ResultCache {
     if (this.closed || !this.writable || !this.setV2Stmt || ttlMs <= 0) return;
     // Perform serialization and compression strictly outside any SQLite transaction.
     const text = JSON.stringify(value);
-    if (text.length > MAX_ENTRY_CHARS) return;
+    if (text.length > MAX_ENTRY_CHARS || Buffer.byteLength(text, "utf8") > this.maxDecompressedBytes) return;
     const encoded = encodePayload(text, this.preferredCodec);
     if (this.maxTotalBytes > 0 && encoded.storedBytes > this.maxTotalBytes) return;
 

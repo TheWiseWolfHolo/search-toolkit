@@ -938,4 +938,11 @@ test("CLI early --json detection honors --json=true/1/yes on parse-time errors a
     assert.match(res.stderr, /Unknown option --bogus/);
     assert.throws(() => JSON.parse(res.stderr), "stderr should be plain text, not JSON");
   }
+
+  for (const args of [["search", "q", "--version"], ["search", "q", "-v"]]) {
+    const res = await runCli(args);
+    assert.equal(res.code, 2);
+    assert.equal(res.stdout, "");
+    assert.match(res.stderr, /Unknown option (?:-v|--version) for "search"/);
+  }
 });

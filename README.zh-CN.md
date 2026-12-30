@@ -106,7 +106,7 @@ node dist/src/cli.js monid reconcile
 每次结果以单行紧凑路由头开头，随后是单行元信息与带例外标签的正文：
 
 ```text
-[route parallel/parallel_search | general]
+[route parallel+exa | general | cross-check complete (1 corroborated)]
 
 1. 页面标题
    https://example.com/page · Example Press · 2026-10-15 [corroborated: parallel, exa]

@@ -1067,3 +1067,32 @@ test("result-postprocess tolerates UTC+8 same-day dates, checks highlight arrays
     "unusable",
   );
 });
+
+test("ResultCache skips payloads exceeding maxDecompressedBytes and getStale honors full stale_until window by default", () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-cache-bounds-"));
+  const dbPath = join(dir, "state.db");
+  const cache = new ResultCache(dbPath, { maxDecompressedBytes: 1_024 });
+  try {
+    // 600 CJK chars = 1,800 UTF-8 bytes (> 1,024 maxDecompressedBytes) must be skipped instead of written & self-deleted.
+    cache.set("big-cjk", { text: "中".repeat(600) }, 60_000);
+    assert.equal(cache.get("big-cjk", 60_000), undefined);
+    assert.equal(cache.stats().entries, 0);
+
+    // A 2h stale window (e.g. fetch_auto 30m TTL * 4 = 2h) remains readable via default getStale(key) past 1h.
+    const realNow = Date.now;
+    let fakeNow = realNow();
+    Date.now = () => fakeNow;
+    try {
+      cache.set("fetch-2h", { ok: true }, 1_800_000); // fresh 30m, stale_until = fresh + 2h
+      fakeNow += 1_800_000 + 90 * 60_000; // 90m past fresh_until (> 1h, < 2h)
+      const hit = cache.getStale("fetch-2h");
+      assert.ok(hit && hit.stale, "default getStale should honor full 2h stale_until window");
+      assert.equal(cache.getStale("fetch-2h", 30 * 60_000), undefined, "explicit tighter maxStaleMs still enforced");
+    } finally {
+      Date.now = realNow;
+    }
+  } finally {
+    cache.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

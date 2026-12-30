@@ -222,3 +222,54 @@ test("cursor persistence failure falls back to offset/continuation without dropp
   );
   assert.equal(batch.every((entry) => entry.status === "fulfilled"), true, "cursor DB write failure must not abort a batch");
 });
+
+test("capped reader (keenable) truncated prefetch is cached as readable, section otherMatches appear in MCP text, and Links normalization preserves legacy offset", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "reading-layer-keen-"));
+  const path = join(dir, "config.json");
+  writeFileSync(path, JSON.stringify({
+    version: 2, statePath: join(dir, "state.db"),
+    providers: { keenable: { enabled: true, auto: ["fetch"], keys: ["keen-test"], integration: { kind: "rest", adapter: "keenable" } } },
+  }));
+  const toolkit = new SearchToolkit(path, { lifecycle: "oneshot" });
+  const original = globalThis.fetch;
+  let calls = 0;
+  const url = "https://example.org/long-keenable";
+  const body = `# Doc\n## Setup Guide\n${"setup details ".repeat(1200)}\n## Setup Advanced\n${"advanced details ".repeat(1200)}\n`;
+  globalThis.fetch = async () => {
+    calls++;
+    return Response.json({
+      results: [{ url, status: "ok", title: "Doc", content: body.slice(0, 32_000), truncated: true }],
+    });
+  };
+  try {
+    await toolkit.initialize();
+    const first = await toolkit.callTool("fetch_auto", { url, maxChars: 12_000 }) as {
+      structuredContent: { searchAuto: { page: { status: string; cursor?: string } } };
+    };
+    assert.equal(first.structuredContent.searchAuto.page.status, "readable");
+    assert.ok(first.structuredContent.searchAuto.page.cursor);
+    const second = await toolkit.callTool("fetch_auto", { url, maxChars: 12_000, cursor: first.structuredContent.searchAuto.page.cursor }) as {
+      structuredContent: { searchAuto: { page: { status: string } } };
+    };
+    assert.equal(second.structuredContent.searchAuto.page.status, "readable");
+    assert.equal(calls, 1, "second page within prefetched Keenable prefix must hit cache");
+
+    // section with multiple heading matches includes visible otherMatches note in content text.
+    const sec = await toolkit.callTool("fetch_auto", { url, section: "Setup", maxChars: 4_000 });
+    assert.match(bodyText(sec), /Other matching headings: "Setup Advanced"/);
+  } finally {
+    globalThis.fetch = original;
+    await toolkit.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Legacy offset-only continuation on an uncapped page with trailing Links: must not falsely return changed.
+  const linksDoc = `# Page\n${"paragraph text ".repeat(200)}\n\nLinks:\n- https://a.example/1\n- https://a.example/1\n`;
+  const previous = page(linksDoc);
+  const current = truncateBody(page(linksDoc), 1_000, { offset: 500 }, "readable", {
+    url: "https://example.org/links",
+    previous,
+    fullDocument: true,
+  }) as { structuredContent: { searchAuto: { page: { status: string } } } };
+  assert.equal(current.structuredContent.searchAuto.page.status, "readable");
+});

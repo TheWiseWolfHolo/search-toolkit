@@ -15,7 +15,7 @@ import type { RotationStore } from "./rotation.js";
 import type { ActionableErrorCode, AutoCapability, ToolkitConfig, ToolkitProfile } from "./types.js";
 import { PACKAGE_VERSION } from "./version.js";
 
-const GLOBAL_BOOLEAN_FLAGS = new Set(["json", "no-cache", "help", "version"]);
+const GLOBAL_BOOLEAN_FLAGS = new Set(["json", "no-cache", "help"]);
 const GLOBAL_VALUE_FLAGS = new Set(["config", "profile"]);
 
 interface CommandFlagSpec {
@@ -920,7 +920,12 @@ function parseCliArgv(rawArgv: string[]): { command: string; explicitCommand: bo
   const resolvedCommand = command ?? "help";
   if (!Object.hasOwn(COMMAND_SPECS, resolvedCommand)) throw new InvalidRequestError(`Unknown command: ${resolvedCommand}`);
   const spec = COMMAND_SPECS[resolvedCommand]!;
-  const allowedBooleans = new Set<string>([...GLOBAL_BOOLEAN_FLAGS, ...(spec.boolean ?? [])]);
+  const allowVersionFlag = !command || command === "version";
+  const allowedBooleans = new Set<string>([
+    ...GLOBAL_BOOLEAN_FLAGS,
+    ...(allowVersionFlag ? ["version"] : []),
+    ...(spec.boolean ?? []),
+  ]);
   const allowedValues = new Set<string>([...GLOBAL_VALUE_FLAGS, ...(spec.value ?? [])]);
 
   const booleans = new Map<string, boolean>();
@@ -933,8 +938,13 @@ function parseCliArgv(rawArgv: string[]): { command: string; explicitCommand: bo
       positional.push(...rest.slice(i + 1));
       break;
     }
-    if (arg === "-h" || arg === "-v") {
-      booleans.set(arg === "-h" ? "help" : "version", true);
+    if (arg === "-h") {
+      booleans.set("help", true);
+      continue;
+    }
+    if (arg === "-v") {
+      if (!allowVersionFlag) throw new InvalidRequestError(`Unknown option -v for "${resolvedCommand}"`);
+      booleans.set("version", true);
       continue;
     }
     if (!arg.startsWith("--")) {

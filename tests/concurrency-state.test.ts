@@ -211,6 +211,27 @@ test("allowance promotion respects adjacent peers, thresholds, policy, and compl
   recordIncludedCredits(rotation, "high", "high", 60, 100, now, renews);
   // Both clear the 15-point promotion threshold relative to the same leader.
   assert.equal(order([entry("empty"), low, high]), "high");
+
+  // Urgent peer expiring tomorrow (55%) promotes over non-urgent leader (60%, 25 days left) even below 15-point delta.
+  const steady = entry("steady");
+  const expiring = entry("expiring");
+  recordIncludedCredits(rotation, "steady", "steady", 60, 100, now, now + 25 * 86_400_000);
+  recordIncludedCredits(rotation, "expiring", "expiring", 55, 100, now, now + 86_400_000);
+  assert.equal(order([steady, expiring]), "expiring");
+
+  // Under economy (aggressive), a paid leader with 90% remaining does not block an adjacent 80% free peer.
+  config.routing = { preset: "economy" };
+  const paidLead = entry("paidLead");
+  const freePeer = entry("freePeer");
+  config.providers.paidLead!.defaultTier = "paid";
+  config.providers.freePeer!.defaultTier = "free";
+  recordIncludedCredits(rotation, "paidLead", "paidLead", 90, 100, now);
+  recordIncludedCredits(rotation, "freePeer", "freePeer", 80, 100, now);
+  assert.equal(order([paidLead, freePeer]), "freePeer");
+
+  // Out-of-range persisted cursor after shrinking key pool still selects slot 0 safely.
+  rotation.database().prepare("INSERT OR REPLACE INTO provider_cursor(provider, next_slot) VALUES ('freePeer', 5)").run();
+  assert.equal(order([paidLead, freePeer]), "freePeer");
 });
 
 test("tool catalog rejects stale discovery from an older config or same-config refresh", (t) => {

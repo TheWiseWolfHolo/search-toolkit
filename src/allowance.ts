@@ -61,7 +61,8 @@ function pressure(entry: RoutedCandidate, ctx: RoutingContext, now: number, poli
   const pool = providerDefinitionFor(name, config)?.pool;
   const strategy = pool?.forcedStrategy ?? config.strategy ?? pool?.defaultStrategy ?? "round_robin";
   const states = ctx.rotation.slotStates(name, config.keys);
-  const cursor = strategy === "drain" ? 0 : Number(db.prepare("SELECT next_slot FROM provider_cursor WHERE provider=?").get(name)?.next_slot ?? 0);
+  const rawCursor = strategy === "drain" ? 0 : Number(db.prepare("SELECT next_slot FROM provider_cursor WHERE provider=?").get(name)?.next_slot ?? 0);
+  const cursor = ((rawCursor % config.keys.length) + config.keys.length) % config.keys.length;
   const slot = chooseSlot(states, entry.slots ?? config.keys.map((_, i) => i), cursor, { strategy, keyMeta: config.keyMeta });
   if (slot === undefined || states[slot]?.state !== "healthy" || config.keyMeta?.[slot]?.renewable === false) return;
   const key = config.keys[slot]!;
@@ -82,11 +83,12 @@ function pressure(entry: RoutedCandidate, ctx: RoutingContext, now: number, poli
   const portion = Math.min(snapshot.remaining / snapshot.capacity, 1);
   if (policy === "aggressive") {
     const free = (config.keyMeta?.[slot]?.tier ?? config.defaultTier) === "free";
-    return { portion, weight: free && portion > 0.1 ? portion : 0 };
+    if (!free) return;
+    return { portion, weight: portion > 0.1 ? portion : 0, urgent: false };
   }
   const days = snapshot.renews === null ? Infinity : (snapshot.renews - now) / DAY;
   const urgent = days <= 5 && portion > days / 30 && snapshot.remaining >= minRemainingForUnit(snapshot.unit);
-  return { portion, weight: urgent ? portion + 1 - days / 5 : portion >= 0.5 ? portion : 0 };
+  return { portion, weight: urgent ? portion + 1 - days / 5 : portion >= 0.5 ? portion : 0, urgent };
 }
 
 type PeerEntry = RoutedCandidate & { candidate: { tierGroup?: string } };
@@ -111,7 +113,9 @@ export function prioritizeRenewable(
     const entry = ready[i]!;
     if (!entry.candidate.peer || entry.candidate.tierGroup !== leader.tierGroup) break;
     const score = pressure(entry, ctx, now, policy);
-    if (score && score.weight > weight && score.portion - (initial?.portion ?? 0) >= 0.15 - Number.EPSILON) {
+    const passesDelta = (score?.urgent && !initial?.urgent)
+      || (score !== undefined && score.portion - (initial?.portion ?? 0) >= 0.15 - Number.EPSILON);
+    if (score && score.weight > weight && passesDelta) {
       chosen = i;
       weight = score.weight;
     }

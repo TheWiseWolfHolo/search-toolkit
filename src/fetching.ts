@@ -785,6 +785,22 @@ function buildTruncationHint(
   return `${prefix}${action} offset=${page.nextOffset}${selection}${guard}${cursor} or raise maxChars to read further]`;
 }
 
+function normalizeTrailingLinks(text: string | undefined, includeLinks: boolean, active: boolean): { text: string | undefined; stripped: boolean } {
+  if (!text) return { text, stripped: false };
+  const links = text.match(/\r?\n\r?\nLinks:\r?\n((?:(?:- )?(?:https?:\/\/|\[)[^\n]*(?:\n|$))+)$/i);
+  if (!links || !active) return { text, stripped: false };
+  const unique = new Map<string, string>();
+  for (const line of includeLinks ? links[1]!.trim().split(/\r?\n/) : []) {
+    const url = line.match(/https?:\/\/[^\s)]+/)?.[0] ?? line;
+    if (!unique.has(url)) unique.set(url, line);
+    if (unique.size >= 50) break;
+  }
+  return {
+    text: text.slice(0, links.index) + (includeLinks ? `\n\nLinks:\n${[...unique.values()].join("\n")}` : ""),
+    stripped: true,
+  };
+}
+
 /** Apply continuation checks after sharing the raw read, separately for each caller. */
 export function truncateBody(
   output: unknown,
@@ -809,20 +825,19 @@ export function truncateBody(
       ...(hintContext.isBatch ? { readChars: rendered.length, totalChars: text.length } : {}),
     });
   }
-  const links = text?.match(/\r?\n\r?\nLinks:\r?\n((?:(?:- )?(?:https?:\/\/|\[)[^\n]*(?:\n|$))+)$/i);
-  if (links && text && (options.includeLinks || baseOffset > 0 || text.length > maxChars)) {
-    const unique = new Map<string, string>();
-    for (const line of options.includeLinks ? links[1]!.trim().split(/\r?\n/) : []) {
-      const url = line.match(/https?:\/\/[^\s)]+/)?.[0] ?? line;
-      if (!unique.has(url)) unique.set(url, line);
-      if (unique.size >= 50) break;
-    }
-    text = text.slice(0, links.index) + (options.includeLinks ? `\n\nLinks:\n${[...unique.values()].join("\n")}` : "");
-  }
+  const shouldNormalizeLinks = Boolean(options.includeLinks || baseOffset > 0 || (text !== undefined && text.length > maxChars));
+  const normalizedLinks = normalizeTrailingLinks(text, options.includeLinks === true, shouldNormalizeLinks);
+  text = normalizedLinks.text;
+  const links = normalizedLinks.stripped;
   let expected = options.continuation;
   if (!expected && baseOffset && hintContext.previous) {
     // Older clients pass only the offset. Compare the prior cached prefix when widening the read.
-    const previous = selectedText(hintContext.previous, section);
+    const previousRaw = selectedText(hintContext.previous, section);
+    const previous = normalizeTrailingLinks(
+      previousRaw,
+      options.includeLinks === true,
+      Boolean(options.includeLinks || baseOffset > 0 || (previousRaw !== undefined && previousRaw.length > maxChars)),
+    ).text;
     if (previous && previous.length >= baseOffset) {
       expected = pageDigest(hintContext.previous, hintContext, section, previous, baseOffset);
     }
@@ -874,6 +889,14 @@ export function truncateBody(
       if (kept) content.push({ ...block, text: kept });
       position += block.text.length;
     }
+  }
+  if (selected && (selected.matchKind === "keyword" || selected.otherMatches?.length)) {
+    const notes: string[] = [];
+    if (selected.matchKind === "keyword") notes.push("Section matched via keyword fallback (no heading matched directly)");
+    if (selected.otherMatches?.length) {
+      notes.push(`Other matching headings: ${selected.otherMatches.map((heading) => `"${heading}"`).join(", ")}`);
+    }
+    content.push({ type: "text", text: `[${notes.join("; ")}]` });
   }
   if (exhausted) {
     content.push({ type: "text", text: `…[reader capped at ${document.length} chars. No further text available in this window.]` });

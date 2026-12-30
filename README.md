@@ -106,7 +106,7 @@ Register `node /absolute/path/to/dist/src/mcp-server.js --config /private/provid
 Each result starts with one compact single-line route header, followed by readable text with single-line item metadata and inline exception flags:
 
 ```text
-[route parallel/parallel_search | general]
+[route parallel+exa | general | cross-check complete (1 corroborated)]
 
 1. Page title
    https://example.com/page · Example Press · 2026-10-15 [corroborated: parallel, exa]

@@ -5,7 +5,7 @@
 Every tool result starts with a single compact route header, followed by readable text:
 
 ```text
-[route parallel/parallel_search | general]
+[route parallel+exa | general | cross-check complete (1 corroborated)]
 
 1. Page title
    https://example.com/page · Example Press · 2026-10-15 [corroborated: parallel, exa]
@@ -14,7 +14,7 @@ Every tool result starts with a single compact route header, followed by readabl
 
 | Marker | Interpretation |
 | --- | --- |
-| `tried ...` | Fallback providers attempted and their status/outcome. A cancelled hedge may still count against upstream quota. |
+| `tried ...` | Fallback providers attempted and their status/outcome (cancelled parallel hedges are recorded in `_meta.searchToolkit.auto.attempts` and may still count against upstream quota). |
 | `cached <age>` / `stale cached <age>` | Local cache reuse age (`stale` served on transient upstream error). The publisher may have updated the page. |
 | `cross-check complete/partial (N corroborated)` | Two indexes queried; `corroborated` counts displayed URLs found by both indexes without verifying claims. |
 | `outline` / `find="..."` | Structured document view rather than full sequential prose. |

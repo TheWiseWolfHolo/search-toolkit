@@ -128,7 +128,8 @@ export class FetchCoordinator {
           const provider = (output as { structuredContent?: { route?: { provider?: string } } })?.structuredContent?.route?.provider;
           const providerCapped = provider ? this.isProviderCapped(provider) : true;
           const payload = payloadRecordOf(output);
-          if (readable && !options.noCache && !sharedSignal.aborted && payload?.truncated !== true && payload?.coverage !== "prefix") {
+          const fixedPrefix = !providerCapped && (payload?.truncated === true || payload?.coverage === "prefix");
+          if (readable && !options.noCache && !sharedSignal.aborted && !fixedPrefix) {
             this.writeCacheIfWider(key, { output, requestChars, providerCapped, startedUs, windowEnd: offset + maxChars });
           }
           return { output, readable, providerCapped, requestChars };
@@ -158,8 +159,9 @@ export class FetchCoordinator {
   private render(url: string, read: ReadResult, budget: number, options: TruncateOptions, isBatch: boolean, policy?: FetchPolicy): unknown {
     const { output, readable, providerCapped, requestChars, previous } = read;
     const data = payloadRecordOf(output);
-    const prefixOnly = data?.truncated === true || data?.coverage === "prefix";
-    const readerCapped = providerCapped && readable && (selectedText(output)?.length ?? 0) >= requestChars;
+    const payloadCapped = data?.truncated === true || data?.coverage === "prefix";
+    const prefixOnly = !providerCapped && payloadCapped;
+    const readerCapped = providerCapped && readable && (payloadCapped || (selectedText(output)?.length ?? 0) >= requestChars);
     const fullDocument = !providerCapped && !prefixOnly;
     const route = (output as { structuredContent?: { route?: { provider: string; tool: string } } })?.structuredContent?.route;
     const auth = policy?.cursorAuth;
