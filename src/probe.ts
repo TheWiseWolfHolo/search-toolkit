@@ -1,7 +1,7 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { abortError, CapabilityGateError, isAbortError, isPolicyBlock, isSharedRateLimit, isTerminalPageError, SecretUnavailableError } from "./errors.js";
+import { abortError, CapabilityGateError, isAbortError, isPolicyBlock, isSharedRateLimit, isTerminalPageError, SecretUnavailableError, textOfContent } from "./errors.js";
 import { eligibleSlots } from "./keys.js";
-import { cleanError, isToolErrorResult, result } from "./provenance.js";
+import { bodyBlocks, cleanError, isToolErrorResult, result } from "./provenance.js";
 import { providerDefinitionFor } from "./providers/definitions.js";
 import { routeCallOptions } from "./routing-runner.js";
 import type { CallToolOptions, ProviderConfig, ToolBinding, ToolkitConfig } from "./types.js";
@@ -29,12 +29,15 @@ export async function runProbe(
   const selected = requested
     ?? providerTools.find((item) => item.exposed.name === `${provider}_search`)
     ?? providerTools.find((item) => item.upstreamName === "search")
-    ?? providerTools.find((item) => /search/i.test(item.exposed.name));
+    ?? providerTools.find((item) => /search/i.test(item.exposed.name))
+    ?? providerTools.find((item) => item.exposed.annotations?.readOnlyHint === true
+      && ["url", "urls"].some((field) => Object.hasOwn(item.exposed.inputSchema.properties ?? {}, field)));
   if (!selected || selected.provider !== provider) throw new Error(`No callable tool found for provider: ${provider}`);
   if (scope?.allowTool && !scope.allowTool(selected.exposed)) {
     throw new Error(`Tool ${selected.exposed.name} is not available for this token`);
   }
-  if (selected.exposed.annotations?.readOnlyHint !== true || selected.exposed.annotations.destructiveHint === true) {
+  if (selected.exposed.annotations?.readOnlyHint !== true || selected.exposed.annotations.destructiveHint === true
+    || selected.exposed.annotations.idempotentHint === false) {
     throw new CapabilityGateError("Rotation probes require a read-only retrieval tool");
   }
   // Each call is pinned to one slot, walking the pool, so sticky and drain pools are probed key by key.
@@ -74,8 +77,10 @@ export async function runProbe(
     try {
       const output = await selected.call(effectiveArgs, options);
       if (signal?.aborted) throw abortError(signal.reason);
-      attempts.push({ index: index + 1, ...(slot !== undefined ? { slot } : {}), ok: !isToolErrorResult(output), meta: extractMeta(output) });
-      if (isToolErrorResult(output)) break;
+      const failed = isToolErrorResult(output);
+      attempts.push({ index: index + 1, ...(slot !== undefined ? { slot } : {}), ok: !failed, meta: extractMeta(output),
+        ...(failed ? { error: cleanError(textOfContent(bodyBlocks(output))) } : {}) });
+      if (failed) break;
     } catch (error) {
       if (isAbortError(error, signal)) throw error;
       attempts.push({ index: index + 1, ...(slot !== undefined ? { slot } : {}), ok: false, error: cleanError(error) });
@@ -86,6 +91,8 @@ export async function runProbe(
     provider,
     tool: selected.exposed.name,
     attempts,
+    ...(requestedSlot === undefined && (allowed?.length ?? config.keys.length) > 12
+      ? { notice: "A probe checks up to 12 slots. Use slot to probe another key." } : {}),
     status: ctx.poolStatus(provider, config, true, scope?.isOwner !== false),
   });
 }
@@ -102,8 +109,10 @@ export function probeArguments(tool: Tool, query: string, limit: number): Record
     ? (tool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {}
     : {};
   const args: Record<string, unknown> = {};
-  const queryName = ["query", "q", "search_query"].find((name) => name in properties) ?? "query";
-  args[queryName] = query;
+  const fields = ["query", "q", "search_query", "url", "urls"];
+  const queryName = fields.find((name) => tool.inputSchema.required?.includes(name))
+    ?? fields.find((name) => name in properties) ?? "query";
+  args[queryName] = queryName === "urls" ? [query] : query;
   for (const name of ["max_results", "maxResults", "numResults", "limit", "count", "num"]) {
     if (name in properties) {
       args[name] = limit;

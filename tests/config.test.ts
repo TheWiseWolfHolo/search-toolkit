@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   defaultConfigPath, exampleConfigPath, loadBillingCredential, migrateConfig, normalizeConfig, readConfigFile,
-  sanitizedConfig, validateConfig,
+  sanitizedConfig, validateConfig, validateConfigReport,
 } from "../src/config.js";
 import type { ToolkitConfig } from "../src/types.js";
 
@@ -535,5 +535,42 @@ test("keyless REST adapters (tavily_keyless and direct_markdown) allow empty key
       }),
       new RegExp(`${adapter}\\.keys must be empty for keyless REST adapter ${adapter}`),
     );
+  }
+});
+
+test("offline config lint collects errors and warnings without resolving secret references", () => {
+  const report = validateConfigReport({
+    version: 2, cache: { enabled: 1, maxEntries: -1, other: true },
+    shaping: { extra: true }, routing: { allowancePolicy: "no" }, secrets: { hushkeyTokenFile: "relative", hushkeyFallback: "remote" },
+    providers: { grok: { enabled: true, auto: ["search"], keys: ["hushkey:DEMO", { key: "offline-value", renewable: 1 }],
+      integration: { kind: "rest", adapter: "grok", extra: true } } },
+  });
+  for (const path of ["statePath", "cache.enabled", "cache.maxEntries", "routing.allowancePolicy", "secrets.hushkeyFallback",
+    "secrets.hushkeyTokenFile", "providers.grok.auto", "providers.grok.keys[1]"]) {
+    assert.ok(report.errors.some((error) => error.startsWith("$." + path)), path);
+  }
+  for (const field of ["cache.other", "shaping.extra", "integration.extra", "plaintext", "hushkeyCli"]) {
+    assert.ok(report.warnings.some((warning) => warning.includes(field)), field);
+  }
+  assert.doesNotMatch(JSON.stringify(report), /offline-value/);
+});
+
+test("UTF-8 BOM is removed from config and file references and renewable survives migration", () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-config-bom-"));
+  try {
+    const path = join(dir, "config.json");
+    const raw = config([]);
+    writeFileSync(join(dir, "key"), "\uFEFFsample-value\n");
+    writeFileSync(path, "\uFEFF" + JSON.stringify({
+      ...raw, routing: { allowancePolicy: "off" }, secrets: { hushkeyFallback: "none" },
+      providers: { querit: { ...raw.providers.querit, keys: [{ key: "file:key", renewable: false }] } },
+    }));
+    const { config: loaded } = normalizeConfig(readConfigFile(path), dir);
+    assert.deepEqual(loaded.providers.querit?.keys, ["sample-value"]);
+    assert.equal(loaded.providers.querit?.keyMeta?.[0]?.renewable, false);
+    assert.match(JSON.stringify(migrateConfig(readConfigFile(path)).document), /"renewable":false/);
+    assert.doesNotMatch(JSON.stringify(sanitizedConfig(loaded)), /sample-value|file:key/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

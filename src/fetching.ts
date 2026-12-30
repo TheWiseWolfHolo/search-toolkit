@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { InvalidRequestError, TargetPageError, textOfContent } from "./errors.js";
 import { bodyBlocks, cleanError, isRouteContentBlock, routeBlock, updateAutoMetadata, type Route } from "./provenance.js";
+import { createRequestedUrlMatcher } from "./rest/batch-fetch.js";
 import { escapeRegExp } from "./regex.js";
 import { formatExtractedPage, validateFetchTargetUrl } from "./rest/base.js";
 import type { AutoQuality } from "./routes.js";
@@ -9,6 +10,10 @@ import type { NormalizedFetchPage, NormalizedFetchPageError, ToolBinding } from 
 import { stripPageAnchor } from "./url-utils.js";
 
 export interface TruncateOptions {
+  view?: "content" | "outline";
+  find?: string;
+  includeLinks?: boolean;
+  noCache?: boolean;
   offset?: number | undefined;
   section?: string | undefined;
   continuation?: string;
@@ -21,6 +26,8 @@ export interface TruncateHintContext {
   previous?: unknown;
   fullDocument?: boolean;
   prefixOnly?: boolean;
+  readerCapped?: boolean;
+  issueCursor?: (nextOffset: number, revision: string) => string;
 }
 
 interface FetchPage {
@@ -28,11 +35,12 @@ interface FetchPage {
   nextOffset?: number;
   continuation?: string;
   truncated?: true;
+  cursor?: string;
 }
 
 const MIN_FETCH_CHARS = 80;
 const INTERSTITIAL_SHORT_MAX_CHARS = 1_500;
-const SCRIPT_SHELL = /you need to enable javascript to run this app|please enable javascript to view this (?:page|site)/i;
+const SCRIPT_SHELL = /(?:enable|activate|turn on|requires?|needs?)\s+(?:your\s+)?(?:java\s*script|js\b)|java\s*script\s+(?:(?:is|must be|has been)\s+)?(?:disabled|required|enabled)|(?:javascript|js\b)\s+(?:is\s+)?(?:turned off|not enabled)|(?:启用|开启|打开|需要)\s*(?:javascript|js\b)/i;
 
 const INTERSTITIAL_PAGE_PATTERN = new RegExp([
   "just a moment[\\s\\S]{0,160}enable javascript and cookies",
@@ -101,29 +109,29 @@ function challengePage(text: string): boolean {
 /** Restrict status detection to an error heading. Documentation often mentions response codes in the body. */
 function failureStatus(body: string): number | undefined {
   if (challengePage(body)) return 403;
-  const title = body.slice(0, 100).split(/\r?\n/, 1)[0]?.replace(/^#{1,6}\s*/, "").trim();
-  const match = title?.match(/^(?:HTTP\s+)?(401 Unauthorized|403 Forbidden|404 (?:Page )?Not Found|410 Gone|429 Too Many Requests|451 Unavailable For Legal Reasons|50[0234] (?:Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout))[.!]?$/i);
-  return match ? Number(match[1]?.slice(0, 3)) : undefined;
+  const title = body.slice(0, 180).split(/\r?\n/, 1)[0]!.replace(/^#{1,6}\s*/, "").trim();
+  if (/^(?:oops[!,. ]*)?(?:page not found|找不到(?:该)?页面|页面(?:不存在|未找到)|网页不存在)(?:[!！。 .:：|-]|$)/i.test(title)) return 404;
+  const match = title.match(/^(?:oops[!,. ]*)?(?:(?:http|error|status|错误)\s*[:：-]?\s*)?(401|403|404|410|429|451|50[0234])(?:\s*(?:[-|:：–—]\s*)?(?:unauthorized|forbidden|(?:page )?not found|gone|too many requests|unavailable for legal reasons|internal server error|bad gateway|service unavailable|gateway timeout|找不到页面|页面不存在))?(?:\s*[.!！。]|(?:\s+[-|:：–—].*)?)$/i);
+  return match ? Number(match[1]) : undefined;
 }
 
 export function fetchFailureStatus(text: string): number | undefined {
   return failureStatus(pageBody(text));
 }
 
-function usableBody(body: string, pdf: boolean): boolean {
+function usableBody(body: string, pdf: boolean, throwStatus = false): boolean {
   if (!body || body.includes("\0") || /^%PDF-/i.test(body)) return false;
-  if (SCRIPT_SHELL.test(body) && body.replace(/\s+/g, " ").length < INTERSTITIAL_SHORT_MAX_CHARS) return false;
-  // Whitespace padding and a source URL do not add information to a short document.
-  if (body.length >= MIN_FETCH_CHARS) {
-    let length = 0;
-    for (const word of body.matchAll(/\S+/g)) {
-      length += (length ? 1 : 0) + word[0].length;
-      if (length >= MIN_FETCH_CHARS) return true;
-    }
+  const status = failureStatus(body);
+  if (status !== undefined) {
+    if (throwStatus) throw new TargetPageError(status === 403 ? "The site denied access or requires verification" : `Page returned an HTTP ${status} error document`, status);
+    return false;
   }
-  const content = body.replace(/https?:\/\/\S+/gi, "").replace(/\s+/g, " ").trim();
-  if (/^(?:#*\s*)?(?:error|not found|page not found|no (?:content|text)|loading|failed to|unable to|invalid pdf|empty (?:page|document)|暂无内容|页面不存在|[45]\d\d\b)/i.test(content)) return false;
-  if (/^```[^\n]*\n[\s\S]{8,}\n```/m.test(body) || /^\|.*\|.*\|\r?\n\|[ :|-]+\|\r?\n\|.+\|/m.test(body)) return true;
+  const compact = body.replace(/\s+/g, " ").trim();
+  if (/^(?:#*\s*)?(?:oops!?\s+)?(?:error(?:\s*[:!.\d]|$)|not found\b|no (?:content|text)\b|loading(?:\.{2,}|…|$)|failed to (?:load|fetch|extract)|unable to (?:load|fetch|extract)|invalid pdf|empty (?:page|document)|暂无内容|正在加载|页面加载失败)/i.test(compact)) return false;
+  const structured = /^(?:```|~~~)[^\n]*\n[\s\S]{8,}\n(?:```|~~~)/m.test(body) || /^\|?.+\|.+\r?\n\|?[ :|-]*---[ :|-]*\r?\n.*\|/m.test(body);
+  const content = compact.replace(/!?\[[^\]\n]{0,500}\]\([^)]*\)|https?:\/\/\S+/gi, " ").replace(/\s+/g, " ").trim();
+  if (!structured && compact.length < 2500 && (SCRIPT_SHELL.test(compact) || content.length < compact.length * 0.12)) return false;
+  if (structured || content.length >= MIN_FETCH_CHARS) return true;
   if ((content.match(/\p{Script=Han}/gu)?.length ?? 0) >= 8 && /[。！？]/.test(content)) return true;
   if (pdf && !/^(?:#|Title:|File:|Document:)/i.test(content)) {
     const words = content.match(/\p{L}{2,}/gu) ?? [];
@@ -138,40 +146,35 @@ function isPdfUrl(url?: string): boolean {
 
 export function isUsableFetchText(text: string, url?: string): boolean {
   const body = pageBody(text);
-  return failureStatus(body) === undefined && usableBody(body, isPdfUrl(url));
+  return usableBody(body, isPdfUrl(url));
 }
 
 export function isUsableFetchResult(output: unknown, url?: string): boolean {
-  const usable = (text: string) => {
-    const body = pageBody(text);
-    const status = failureStatus(body);
-    if (status !== undefined) {
-      throw new TargetPageError(status === 403 ? "The site denied access or requires verification" : `Page returned an HTTP ${status} error document`, status);
-    }
-    return usableBody(body, isPdfUrl(url));
-  };
+  const usable = (text: string) => usableBody(pageBody(text), isPdfUrl(url), true);
+  type Coverage = Pick<NormalizedFetchPage, "coverage" | "excerptOnly"> & { batchPages?: NormalizedFetchPage[] };
   const structured = (output as {
     structuredContent?: {
       provider?: string;
-      data?: {
-        excerptOnly?: boolean;
+      data?: Coverage & {
         results?: Array<{ full_content?: unknown }>;
         pages?: Array<{ contents?: { full_page?: { markdown?: unknown; html?: unknown } } }>;
       };
       result?: {
-        data?: { excerptOnly?: boolean };
+        data?: Coverage;
       };
       extract_id?: string;
       results?: Array<{ full_content?: unknown }>;
       contents?: { full_page?: { markdown?: unknown; html?: unknown } };
     };
   } | undefined)?.structuredContent;
-  if (structured?.data?.excerptOnly === true || structured?.result?.data?.excerptOnly === true) {
+  const excerpts = (page?: Coverage) => page?.excerptOnly === true || page?.coverage === "excerpt";
+  if ([structured?.data, structured?.result?.data, structured as Coverage, output as Coverage]
+    .some((data) => excerpts(data) || excerpts(data?.batchPages?.[0]))) {
     return false;
   }
   if (structured?.provider === "parallel" || typeof structured?.extract_id === "string") {
     // Extract returns excerpts separately; their length does not make them the page body.
-    const body = (structured.data?.results ?? structured.results)?.[0]?.full_content;
+    const body = (structured.data?.results ?? structured.results)?.[0]?.full_content ?? structured.data?.batchPages?.[0]?.text;
     return typeof body === "string" && usable(body);
   }
   const directYouFullPage = structured?.contents?.full_page;
@@ -319,29 +322,6 @@ export interface ExtractedBatchResult {
   errors: Map<string, NormalizedFetchPageError>;
 }
 
-function canonicalBatchUrlKey(raw: string): string {
-  try {
-    const parsed = new URL(raw.trim());
-    stripPageAnchor(parsed);
-    return parsed.toString();
-  } catch {
-    return raw.trim();
-  }
-}
-
-function slashNormalizedUrlKey(raw: string): string {
-  try {
-    const parsed = new URL(raw.trim());
-    stripPageAnchor(parsed);
-    if (parsed.pathname.length > 1) {
-      parsed.pathname = parsed.pathname.replace(/\/+$/, "");
-    }
-    return parsed.toString();
-  } catch {
-    return raw.trim().replace(/\/+$/, "");
-  }
-}
-
 /**
  * Extract canonical per-URL pages and errors from a multi-URL native REST fetch response.
  * Returns undefined when the adapter did not provide structured `batchPages` / `batchErrors`.
@@ -358,22 +338,7 @@ export function extractBatchPages(
   const rawErrors = Array.isArray(structured?.batchErrors) ? structured.batchErrors as NormalizedFetchPageError[] : undefined;
   if (!rawPages && !rawErrors) return undefined;
 
-  const byCanonical = new Map<string, string>();
-  const bySlashNormalized = new Map<string, string | null>();
-  for (const req of requestedUrls) {
-    byCanonical.set(canonicalBatchUrlKey(req), req);
-    const slashKey = slashNormalizedUrlKey(req);
-    bySlashNormalized.set(slashKey, bySlashNormalized.has(slashKey) ? null : req);
-  }
-  const matchRequested = (candidateUrl: string | undefined): string | undefined => {
-    if (!candidateUrl) return undefined;
-    if (requestedUrls.includes(candidateUrl)) return candidateUrl;
-    const exact = byCanonical.get(canonicalBatchUrlKey(candidateUrl));
-    if (exact) return exact;
-    const relaxed = bySlashNormalized.get(slashNormalizedUrlKey(candidateUrl));
-    return relaxed ?? undefined;
-  };
-
+  const { match: matchRequested } = createRequestedUrlMatcher(requestedUrls);
   const pages = new Map<string, NormalizedFetchPage>();
   const errors = new Map<string, NormalizedFetchPageError>();
 
@@ -417,6 +382,7 @@ export function wrapBatchPageResult(
   const data = {
     text: formatted,
     ...(page.truncated ? { truncated: true } : {}),
+    ...(page.coverage ? { coverage: page.coverage } : {}),
     ...(page.excerptOnly ? { excerptOnly: true } : {}),
     ...(page.title ? { title: page.title } : {}),
     ...(page.date ? { date: page.date } : {}),
@@ -456,22 +422,27 @@ export function combineBatchFetch(
   const failed: Array<{ url: string; error: string }> = [];
   const pages: Array<FetchPage & { url: string }> = [];
   const sections: string[] = [];
+  const summary = ["Batch summary"];
   settled.forEach((outcome, index) => {
     const url = urls[index] as string;
     if (outcome.status === "rejected") {
       failed.push({ url, error: cleanError(outcome.reason) });
+      summary.push(`${index + 1}. ${url} [error] ${safeSlice(cleanError(outcome.reason).replace(/\s+/g, " "), 0, 120)}`);
       sections.push(`=== [${index + 1}/${urls.length}] ${url} [error] ===\n${cleanError(outcome.reason)}`);
       return;
     }
     const value = outcome.value as {
       content?: Array<{ type: string; text?: string }>;
-      structuredContent?: { route?: Route; searchAuto?: { page?: FetchPage } };
+      structuredContent?: { route?: Route; searchAuto?: { page?: FetchPage; stale?: boolean; readChars?: number; totalChars?: number } };
     };
     const route: Route = value?.structuredContent?.route ?? { provider: "unknown", tool: "fetch_auto", upstreamTool: "fetch_auto" };
     routes.push({ url, ...route });
     const page = value.structuredContent?.searchAuto?.page ?? { status: "readable" };
     pages.push({ url, ...page });
     const text = bodyText(value);
+    const meta = value.structuredContent?.searchAuto;
+    const resume = page.cursor ? ` cursor="${page.cursor}"` : "";
+    summary.push(`${index + 1}. ${url} [${page.status}${meta?.stale ? ", stale" : ""}] ${meta?.readChars ?? text.length}/${meta?.totalChars ?? text.length} chars${resume}`);
     sections.push(`=== [${index + 1}/${urls.length}] ${url} (${route.provider}, ${page.status}) ===\n${text}`);
   });
   if (routes.length === 0) {
@@ -484,9 +455,9 @@ export function combineBatchFetch(
   return {
     content: [
       routeBlock(primaryRoute, auto),
-      { type: "text", text: sections.join("\n\n") },
+      { type: "text", text: [summary.join("\n"), ...sections].join("\n\n") },
     ],
-    structuredContent: { route: primaryRoute, searchAuto: auto, result: { urls, routes, pages, failed } },
+    structuredContent: { route: primaryRoute, searchAuto: auto, result: { urls, routes, pages: pages.map(({ cursor: _cursor, ...legacy }) => legacy), failed } },
     _meta: { searchToolkit: { route: primaryRoute, auto } },
   };
 }
@@ -517,132 +488,248 @@ function isSetextTitleCandidate(line: string): boolean {
   return true;
 }
 
-interface MarkdownHeading {
-  line: number;
-  bodyStart: number;
-  level: number;
+export interface DocumentHeading {
   title: string;
+  level: number;
+  offset: number;
+  bodyStart: number;
+  chars: number;
 }
 
-function filterTextBySection(text: string, sectionQuery: string): string | undefined {
-  const normalized = text.replace(/\r\n?/g, "\n");
+interface Span { start: number; end: number }
+
+/** Offsets refer to the original UTF-16 string, including CRLF. A section includes its descendants. */
+function parseDocument(text: string) {
+  const headings: DocumentHeading[] = [];
+  const protectedSpans: Span[] = [];
+  const stack: DocumentHeading[] = [];
+  const lines = text.match(/[^\r\n]*(?:\r\n?|\n|$)/g) ?? [];
+  let offset = 0;
+  let fence: { marker: string; start: number } | undefined;
+  let table: Span | undefined;
+  const metadata = text.match(/^(?:(?:# [^\n]*\n)?URL:[^\n]*\n\s*)?\uFEFF?---[ \t]*\r?\n[\s\S]*?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/)?.[0];
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!;
+    const start = offset;
+    offset += raw.length;
+    const line = raw.trimEnd();
+    if (metadata && start < metadata.length) continue;
+    const marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence.marker) && line.trim() === marker) {
+        protectedSpans.push({ start: fence.start, end: offset });
+        fence = undefined;
+      }
+      continue;
+    }
+    if (marker) {
+      fence = { start, marker };
+      continue;
+    }
+    const next = lines[i + 1]?.trimEnd();
+    if (table && line.includes("|")) {
+      table.end = offset;
+      continue;
+    }
+    table = undefined;
+    if (line.includes("|") && next?.includes("|") && /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(next)) {
+      table = { start, end: offset };
+      protectedSpans.push(table);
+      continue;
+    }
+    const atx = line.match(/^ {0,3}(#{1,6})\s+(.+?)(?:\s+#+)?$/);
+    const setext = next && /^ {0,3}(={2,}|-{2,})$/.test(next) && isSetextTitleCandidate(line);
+    const bold = line.match(/^ {0,3}(\*\*|__)(\S.{0,148}?)\1$/);
+    const level = atx?.[1]?.length ?? (setext ? (next!.trimStart().startsWith("=") ? 1 : 2) : bold ? 3 : 0);
+    if (!level) continue;
+    const title = (atx?.[2] ?? bold?.[2] ?? line).trim();
+    if (setext) offset += lines[++i]!.length;
+    while (stack.length && stack.at(-1)!.level >= level) {
+      const previous = stack.pop()!;
+      previous.chars = start - previous.offset;
+    }
+    const heading = { title, level, offset: start, bodyStart: offset, chars: text.length - start };
+    headings.push(heading);
+    stack.push(heading);
+  }
+  if (fence) protectedSpans.push({ start: fence.start, end: text.length });
+  return { headings, protectedSpans, introStart: metadata?.length ?? 0 };
+}
+
+export function extractDocumentOutline(text: string): DocumentHeading[] {
+  return parseDocument(text).headings;
+}
+
+function outlineRows(headings: DocumentHeading[]): string {
+  const levels: number[] = [];
+  return headings.map(({ title, offset, chars, level }, i) => {
+    while (levels.length && levels.at(-1)! >= level) levels.pop();
+    levels.push(level);
+    return `${"  ".repeat(levels.length - 1)}${i + 1}. ${safeSlice(title, 0, 120)} (${chars} chars, @${offset})`;
+  }).join("\n");
+}
+
+function renderOutline(text: string, maxChars: number): string {
+  const { headings, introStart } = parseDocument(text);
+  const first = headings[0];
+  const lead = text.slice(introStart, first?.offset).trim() || (first
+    ? text.slice(first.bodyStart, headings[1]?.offset).trim() : "");
+  const intro = safeSlice(lead, 0, Math.min(320, Math.floor(maxChars / 3)));
+  const rows = headings.length ? outlineRows(headings) : 'No headings found. Use find with a keyword or view="content" to read the text.';
+  return safeSlice([`Outline (${text.length} chars)`, intro, rows].filter(Boolean).join("\n\n"), 0, maxChars);
+}
+
+function tokens(value: string): Set<string> {
+  const result = new Set<string>();
+  for (const word of value.toLowerCase().match(/[a-z0-9]+|\p{Script=Han}+/gu) ?? []) {
+    if (word.length < 2 || /^[a-z0-9]/.test(word)) result.add(word);
+    else for (let i = 1; i < word.length; i++) result.add(word.slice(i - 1, i + 1));
+  }
+  return result;
+}
+
+function coverage(query: Set<string>, value: string): number {
+  if (!query.size) return 0;
+  const words = tokens(value);
+  let matches = 0;
+  for (const word of words) if (query.has(word)) matches++;
+  return matches / query.size;
+}
+
+function rankedHeadings(headings: DocumentHeading[], needle: string) {
+  const terms = tokens(needle);
+  const boundary = new RegExp(`${/^[a-z0-9]/.test(needle) ? "(?<![a-z0-9])" : ""}${escapeRegExp(needle)}${/[a-z0-9]$/.test(needle) ? "(?![a-z0-9])" : ""}`, "i");
+  return headings.map((heading, index) => {
+    const tier = headingMatchTier(heading.title, needle, boundary);
+    const score = tier || coverage(terms, heading.title) * 0.95;
+    return { heading, index, score };
+  }).sort((a, b) => b.score - a.score || Number(a.heading.level === 1) - Number(b.heading.level === 1) || a.index - b.index);
+}
+
+export interface SectionSelection {
+  text: string;
+  matchKind: "heading" | "keyword";
+  matchedHeading?: string;
+  otherMatches?: string[];
+  headings: DocumentHeading[];
+}
+
+export function filterTextBySection(text: string, sectionQuery: string): SectionSelection | undefined {
   const needle = sectionQuery.trim().toLowerCase().replace(/\s+/g, " ");
-  const lines = normalized.split("\n");
-  // Track fenced code blocks (and YAML frontmatter) so comments or dashes inside them are never headings.
-  const headings: MarkdownHeading[] = [];
-  let fenceChar: string | undefined;
-  let fenceLen = 0;
-  let startLine = 0;
-  if (lines[0]?.trim() === "---") {
-    for (let k = 1; k < lines.length; k += 1) {
-      if (lines[k]?.trim() === "---") {
-        startLine = k + 1;
-        break;
-      }
+  if (!needle) return undefined;
+  const headings = extractDocumentOutline(text);
+  const matches = rankedHeadings(headings, needle).filter(({ score }) => score >= 0.6);
+  if (matches.length) {
+    const { heading, index } = matches.find(({ heading: h }) => text.slice(h.bodyStart, h.offset + h.chars).trim()) ?? matches[0]!;
+    let end = heading.offset + heading.chars;
+    // Some documentation generators emit empty sibling headings for tabs above the shared example.
+    for (let i = index + 1; heading.level >= 3 && headings[i]?.level === heading.level; i++) {
+      const tab = headings[i]!;
+      if (text.slice(headings[i - 1]!.bodyStart, tab.offset).trim()) break;
+      end = tab.offset + tab.chars;
     }
+    const otherMatches = matches.filter((m) => m.index !== index).slice(0, 5).map((m) => m.heading.title);
+    return { text: text.slice(heading.offset, end).trim(), matchKind: "heading", matchedHeading: heading.title,
+      ...(otherMatches.length ? { otherMatches } : {}), headings };
   }
-  for (let i = startLine; i < lines.length; i += 1) {
-    const raw = lines[i] ?? "";
-    const fence = raw.match(/^\s*(`{3,}|~{3,})/);
-    if (fence?.[1]) {
-      const marker = fence[1];
-      if (!fenceChar) {
-        fenceChar = marker[0];
-        fenceLen = marker.length;
-      } else if (marker[0] === fenceChar && marker.length >= fenceLen && /^\s*(?:`{3,}|~{3,})\s*$/.test(raw)) {
-        fenceChar = undefined;
-        fenceLen = 0;
-      }
-      continue;
-    }
-    if (fenceChar) continue;
-    const atx = raw.match(/^\s{0,3}(#{1,6})\s+(.+?)(?:\s+#+)?\s*$/);
-    if (atx?.[1] && atx[2]) {
-      headings.push({ line: i, bodyStart: i + 1, level: atx[1].length, title: atx[2] });
-      continue;
-    }
-    const nextLine = lines[i + 1];
-    if (nextLine !== undefined && isSetextTitleCandidate(raw)) {
-      const setext = nextLine.match(/^\s{0,3}(={2,}|-{2,})\s*$/);
-      if (setext?.[1]) {
-        const level = setext[1][0] === "=" ? 1 : 2;
-        headings.push({ line: i, bodyStart: i + 2, level, title: raw.trim() });
-        i += 1;
-      }
-    }
-  }
-
-  const startsLatin = /^[a-z0-9]/.test(needle);
-  const endsLatin = /[a-z0-9]$/.test(needle);
-  const boundaryRe = needle && (startsLatin || endsLatin)
-    ? new RegExp(`${startsLatin ? "(?<![a-z0-9])" : ""}${escapeRegExp(needle)}${endsLatin ? "(?![a-z0-9])" : ""}`, "i")
-    : undefined;
-
-  const matching = headings
-    .map((heading, idx) => ({ heading, idx, tier: headingMatchTier(heading.title, needle, boundaryRe) }))
-    .filter(({ tier }) => tier > 0);
-
-  if (matching.length > 0) {
-    const sectionBounds = (idx: number, includeSiblingTabs: boolean): { start: number; end: number; bodyChars: number } => {
-      const start = headings[idx]!;
-      let endLine = lines.length;
-      let sawBody = false;
-      for (let j = idx + 1; j < headings.length; j += 1) {
-        const next = headings[j]!;
-        const between = lines.slice(headings[j - 1]!.bodyStart, next.line).join("\n").trim();
-        if (between.length > 0) sawBody = true;
-        if (next.level <= start.level) {
-          if (includeSiblingTabs && !sawBody && next.level === start.level && start.level >= 3) {
-            continue;
-          }
-          endLine = next.line;
-          break;
-        }
-      }
-      const bodyChars = lines.slice(start.bodyStart, endLine).join("\n").trim().length;
-      return { start: start.line, end: endLine, bodyChars };
-    };
-    const evaluated = matching.map(({ heading, idx, tier }) => ({
-      heading,
-      idx,
-      tier,
-      strict: sectionBounds(idx, false),
-    }));
-    // Prefer non-empty section, then higher match specificity (exact > word-boundary > substring),
-    // then sub-headings (level >= 2) over H1 page titles, then document order.
-    evaluated.sort((a, b) =>
-      ((b.strict.bodyChars > 0 ? 1 : 0) - (a.strict.bodyChars > 0 ? 1 : 0))
-      || (b.tier - a.tier)
-      || ((b.heading.level >= 2 ? 1 : 0) - (a.heading.level >= 2 ? 1 : 0))
-      || (a.idx - b.idx),
-    );
-    const chosen = evaluated[0]!;
-    const bounds = chosen.strict.bodyChars > 0 ? chosen.strict : sectionBounds(chosen.idx, true);
-    return lines.slice(bounds.start, bounds.end).join("\n").trim();
-  }
-
-  const blocks = normalized.split(/\n{2,}/);
-  const matchingIndices: number[] = [];
-  blocks.forEach((block, index) => {
-    if (block.toLowerCase().includes(needle)) matchingIndices.push(index);
-  });
-  if (matchingIndices.length === 0) return undefined;
+  const blocks = text.split(/(?:\r?\n){2,}/);
   const picked = new Set<number>();
-  for (const hit of matchingIndices) {
-    for (let idx = Math.max(0, hit - 1); idx <= Math.min(blocks.length - 1, hit + 3); idx += 1) {
-      picked.add(idx);
+  blocks.forEach((block, i) => {
+    if (!block.toLowerCase().includes(needle)) return;
+    for (let j = Math.max(0, i - 1); j <= Math.min(blocks.length - 1, i + 3); j++) picked.add(j);
+  });
+  return picked.size ? { text: [...picked].map((i) => blocks[i]).join("\n\n"), matchKind: "keyword", headings } : undefined;
+}
+
+function sectionMiss(text: string, section: string): string {
+  const headings = extractDocumentOutline(text);
+  const ranked = rankedHeadings(headings, section.trim().toLowerCase());
+  const top = headings.filter((h) => h.level <= 2);
+  const suggestions = ranked[0]?.score ? ranked.slice(0, 5).map((r) => r.heading)
+    : (top.length ? top : headings).slice(0, 8);
+  return `Section not found in the returned text.\nClosest headings\n${outlineRows(suggestions) || "(no headings)"}\nTry view="outline", find with a shorter keyword, or omit section.`;
+}
+
+export function findInDocument(text: string, query: string, maxChars: number): string {
+  const needle = query.trim().toLowerCase();
+  const terms = tokens(needle);
+  const headings = extractDocumentOutline(text);
+  const hits: number[] = [];
+  const literal = needle ? new RegExp(escapeRegExp(needle), "giu") : undefined;
+  const record = (pos: number) => {
+    if (!hits.length || pos - hits.at(-1)! >= 320) hits.push(pos);
+  };
+  if (literal) {
+    for (const match of text.matchAll(literal)) {
+      record(match.index);
+      if (hits.length === 8) break;
     }
   }
-  return Array.from(picked)
-    .sort((a, b) => a - b)
-    .map((idx) => blocks[idx])
-    .join("\n\n");
+  // Try overlapping windows when a literal search misses, including phrases broken across lines.
+  if (!hits.length && terms.size) {
+    for (let start = 0; start < text.length; start += 120) {
+      const chunk = text.slice(start, start + 240).toLowerCase();
+      if (coverage(terms, chunk) < 0.65) continue;
+      const first = Math.min(...[...tokens(chunk)].filter((word) => terms.has(word)).map((word) => chunk.indexOf(word)));
+      record(start + first);
+      if (hits.length === 8) break;
+    }
+  }
+  if (!hits.length) return 'No matches found. Try a shorter keyword or view="outline".';
+  const count = Math.min(hits.length, Math.max(1, Math.floor(maxChars / 180)));
+  const budget = Math.floor((maxChars + 2) / count) - 2;
+  const path: DocumentHeading[] = [];
+  let index = 0;
+  return hits.slice(0, count).map((pos, i) => {
+    while (headings[index] && headings[index]!.offset <= pos) {
+      const h = headings[index++]!;
+      while (path.length && path.at(-1)!.level >= h.level) path.pop();
+      path.push(h);
+    }
+    const breadcrumb = safeSlice(path.map((h) => h.title).join(" > ") || "Document", 0, Math.min(160, Math.floor(budget / 3)));
+    const width = Math.min(900, Math.max(1, budget - breadcrumb.length - 48));
+    const from = Math.max(0, pos - Math.floor(width / 3), i > 0 ? Math.ceil((hits[i - 1]! + pos) / 2) : 0);
+    const start = text.length - safeSlice(text, from).length;
+    const end = i + 1 < count ? Math.min(start + width, Math.floor((pos + hits[i + 1]!) / 2)) : start + width;
+    const passage = safeSlice(text, start, end);
+    return `[Match ${i + 1}/${count} | ${breadcrumb} | @${start}..${start + passage.length}]\n${passage}`;
+  }).join("\n\n");
+}
+
+function documentText(output: unknown, section?: string): string {
+  const blocks = bodyBlocks(output).filter((block) => block?.type === "text" && typeof block.text === "string");
+  return blocks.map((block) => block.text).join(section ? "\n\n" : "");
 }
 
 export function selectedText(output: unknown, section?: string): string | undefined {
-  const blocks = bodyBlocks(output).filter((block) => block?.type === "text" && typeof block.text === "string");
-  const text = blocks.map((block) => block.text).join(section ? "\n\n" : "");
-  return section ? filterTextBySection(text, section) : text;
+  const text = documentText(output, section);
+  return section ? filterTextBySection(text, section)?.text : text;
+}
+
+/** Redistribute the unused share of every short page. Below the 400-char floor, respect the total cap. */
+export function allocatePageBudgets(lengths: number[], total: number): number[] {
+  const budgets = lengths.map(() => 0);
+  const sorted = lengths.map((length, i) => ({ length, i })).sort((a, b) => a.length - b.length);
+  sorted.forEach(({ length, i }, index) => {
+    const share = Math.floor(total / (sorted.length - index));
+    budgets[i] = Math.min(length, share);
+    total -= budgets[i]!;
+  });
+  return budgets;
+}
+
+function pageEnd(text: string, start: number, maxChars: number, spans: Span[]): number {
+  let end = start + safeSlice(text, start, start + maxChars).length;
+  if (end >= text.length) return end;
+  const span = spans.find((s) => s.start < end && s.end > end);
+  if (span && span.start > start) return span.start;
+  if (span) {
+    const line = text.lastIndexOf("\n", end - 1) + 1;
+    return line > start ? line : end;
+  }
+  const paragraph = text.lastIndexOf("\n\n", end - 2) + 2;
+  if (paragraph >= start + maxChars * 0.82 && !spans.some((s) => s.start < paragraph && s.end > paragraph)) end = paragraph;
+  return end;
 }
 
 /** A capped reader may return a larger prefix next time. A full reader must reproduce the entire selection. */
@@ -670,15 +757,18 @@ function buildTruncationHint(
   page: FetchPage,
   isBatch: boolean,
   section: string | undefined,
+  readerCapped: boolean,
 ): string {
   if (page.status === "partial" && !page.nextOffset) return `…[partial response trimmed by ${dropped} characters]`;
   const label = section ? ` in section "${section}"` : "";
-  const prefix = `…[truncated: ${dropped} more characters${label}; `;
+  const count = readerCapped ? `at least ${dropped}+ more chars (reader capped)` : `${dropped} more characters`;
+  const prefix = `…[truncated: ${count}${label}; `;
   if (page.nextOffset === undefined) return `${prefix}raise maxChars to read further]`;
   const action = isBatch ? "re-fetch this single URL with" : "pass";
   const selection = section ? `${isBatch ? " and" : " with"} section="${section}"` : "";
-  const guard = page.continuation ? (isBatch ? ` and continuation=${page.continuation}` : " and page.continuation") : "";
-  return `${prefix}${action} offset=${page.nextOffset}${selection}${guard} or raise maxChars to read further]`;
+  const guard = page.continuation ? ` and continuation=${page.continuation}` : "";
+  const cursor = page.cursor ? ` or cursor="${page.cursor}"` : "";
+  return `${prefix}${action} offset=${page.nextOffset}${selection}${guard}${cursor} or raise maxChars to read further]`;
 }
 
 /** Apply continuation checks after sharing the raw read, separately for each caller. */
@@ -694,7 +784,27 @@ export function truncateBody(
   if (!Array.isArray(record.content)) return output;
   const baseOffset = options.offset && options.offset > 0 ? Math.floor(options.offset) : 0;
   const section = options.section?.trim() || undefined;
-  const text = selectedText(output, section);
+  const document = documentText(output, section);
+  const selected = section ? filterTextBySection(document, section) : undefined;
+  let text = section ? selected?.text : document;
+  if (text !== undefined && (options.view === "outline" || options.find)) {
+    const rendered = options.find ? findInDocument(text, options.find, maxChars) : renderOutline(text, maxChars);
+    const partial = hintContext.prefixOnly || hintContext.readerCapped || status === "partial";
+    return updateAutoMetadata({ ...record, content: [{ type: "text", text: rendered }] }, {
+      view: options.view, find: options.find, page: { status: partial ? "partial" : "readable" },
+      ...(hintContext.isBatch ? { readChars: rendered.length, totalChars: text.length } : {}),
+    });
+  }
+  const links = text?.match(/\r?\n\r?\nLinks:\r?\n((?:(?:- )?(?:https?:\/\/|\[)[^\n]*(?:\n|$))+)$/i);
+  if (links && text && (options.includeLinks || baseOffset > 0 || text.length > maxChars)) {
+    const unique = new Map<string, string>();
+    for (const line of options.includeLinks ? links[1]!.trim().split(/\r?\n/) : []) {
+      const url = line.match(/https?:\/\/[^\s)]+/)?.[0] ?? line;
+      if (!unique.has(url)) unique.set(url, line);
+      if (unique.size >= 50) break;
+    }
+    text = text.slice(0, links.index) + (options.includeLinks ? `\n\nLinks:\n${[...unique.values()].join("\n")}` : "");
+  }
   let expected = options.continuation;
   if (!expected && baseOffset && hintContext.previous) {
     // Older clients pass only the offset. Compare the prior cached prefix when widening the read.
@@ -708,27 +818,30 @@ export function truncateBody(
     return pageNotice(output, "changed", "Unable to verify the previous page. Restart at offset 0 without continuation.");
   }
   if (text === undefined) {
-    if (hintContext.prefixOnly) return pageNotice(output, "partial", "Section not found in the available prefix. The reader truncated this document.");
-    return pageNotice(output, status === "partial" ? "partial" : "section-not-found", "Section not found in the returned text.");
+    const partial = hintContext.prefixOnly || hintContext.readerCapped || status === "partial";
+    return pageNotice(output, partial ? "partial" : "section-not-found",
+      sectionMiss(document, section ?? "") + (partial ? "\nThe reader returned only part of the document." : ""));
   }
   if (baseOffset >= text.length && baseOffset > 0 && status === "readable") {
-    if (hintContext.prefixOnly) return pageNotice(output, "partial", "The requested offset is beyond the available prefix. The reader truncated this document.");
+    if (hintContext.prefixOnly || hintContext.readerCapped) return pageNotice(output, "partial", "The requested offset is beyond the available prefix. The reader truncated this document.");
     return pageNotice(output, "end", "Offset reached the end of the returned text.");
   }
 
   const start = text.length - safeSlice(text, baseOffset).length;
-  const slice = safeSlice(text, start, start + Math.max(0, Math.floor(maxChars)));
-  const end = start + slice.length;
+  const parsed = start + maxChars < text.length ? parseDocument(text) : undefined;
+  const end = parsed ? pageEnd(text, start, Math.max(0, Math.floor(maxChars)), parsed.protectedSpans) : text.length;
+  const slice = text.slice(start, end);
   const dropped = text.length - end;
   const page: FetchPage = hintContext.prefixOnly ? { status: "partial", truncated: true } : { status: status ?? "readable" };
-  if (dropped > 0 && (status ?? "readable") === "readable" && slice.length > 0) {
+  if ((dropped > 0 || hintContext.readerCapped) && (status ?? "readable") === "readable" && slice.length > 0) {
     page.nextOffset = end;
     if (hintContext.url) page.continuation = pageDigest(output, hintContext, section, text, end);
+    if (page.continuation && hintContext.issueCursor) page.cursor = hintContext.issueCursor(end, page.continuation);
   }
 
   const content: unknown[] = isRouteContentBlock(record.content[0]) ? [record.content[0]] : [];
   const blocks = bodyBlocks(output);
-  if (section) {
+  if (section || links) {
     if (slice) content.push({ type: "text", text: slice });
     content.push(...blocks.filter((block) => block?.type !== "text"));
   } else {
@@ -743,12 +856,18 @@ export function truncateBody(
       position += block.text.length;
     }
   }
-  if (dropped > 0) {
+  if (dropped > 0 || hintContext.readerCapped) {
+    const unread = parsed?.headings.filter((h) => h.offset >= end).slice(0, 12);
+    if (unread?.length) content.push({ type: "text", text: `Remaining outline\n${outlineRows(unread)}` });
     content.push({
       type: "text",
-      text: buildTruncationHint(dropped, page, hintContext.isBatch === true, hintContext.section?.trim() || section),
+      text: buildTruncationHint(dropped, page, hintContext.isBatch === true, hintContext.section?.trim() || section, hintContext.readerCapped === true),
     });
   }
   const clipped = { ...record, content };
-  return status ? updateAutoMetadata(clipped, { page }) : clipped;
+  return status ? updateAutoMetadata(clipped, {
+    page,
+    ...(hintContext.isBatch ? { readChars: slice.length, totalChars: text.length } : {}),
+    ...(selected ? { matchKind: selected.matchKind, matchedHeading: selected.matchedHeading, otherMatches: selected.otherMatches } : {}),
+  }) : clipped;
 }

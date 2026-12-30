@@ -61,6 +61,12 @@ test("corrects unsafe upstream annotations", () => {
   );
   assert.deepEqual(
     safeToolAnnotations(tool("firecrawl_search", false)),
+    { readOnlyHint: false, destructiveHint: false },
+  );
+  assert.deepEqual(safeToolAnnotations({ ...tool("search", true), annotations: { destructiveHint: true } }),
+    { readOnlyHint: false, destructiveHint: true });
+  assert.deepEqual(
+    safeToolAnnotations(tool("agent_run_status")),
     { readOnlyHint: true, destructiveHint: false },
   );
 });

@@ -4,14 +4,15 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import {
-  HttpError, InvalidRequestError, isPageFailure, isTimeout, shouldFailoverProvider, statusFromError, TargetPageError, ToolResultError,
+  HttpError, ProviderRejectedError, InvalidRequestError, isPageFailure, isTimeout, shouldFailoverProvider, statusFromError, TargetPageError, ToolResultError,
 } from "../src/errors.js";
 import { callWithRotation } from "../src/keys.js";
 import { isRouteContentBlock, routeBlock } from "../src/provenance.js";
 import { RotationStore } from "../src/rotation.js";
 import { trimText } from "../src/shape.js";
 import { SearchToolkit } from "../src/toolkit.js";
-import type { ProviderConfig } from "../src/types.js";
+import { runBatchFetchChain, runChain, type RoutingContext } from "../src/routing-runner.js";
+import type { ProviderConfig, ToolBinding } from "../src/types.js";
 
 type Json = Record<string, unknown>;
 
@@ -239,4 +240,64 @@ test("Chinese excerpts are cut at a sentence end", () => {
   const text = `${"这是一句完整的话。".repeat(6)}后面还有很长很长的一段没有标点的内容会被截断掉`;
   const trimmed = trimText(text, 60);
   assert.ok(trimmed.endsWith("。 …"), trimmed);
+});
+
+test("batch contract, terminal page and provider faults have the same stop rules as one URL", async () => {
+  await withStore(async (rotation) => {
+    const urls = ["a", "b", "c", "d", "e"].map((s) => "https://example.org/" + s);
+    const errors = urls.map((url, i) => ({
+      url, error: "refused", providerFault: true,
+      ...(i === 0 ? { terminal: true } : i === 1 ? { code: "private_url_not_allowed" }
+        : i === 2 ? { status: 403, error: "policy blocked" } : { status: 503 }),
+    }));
+    const calls: string[][] = [];
+    let failures = 0;
+    let contracts = 0;
+    const providers = ["parallel", "you", "brave"];
+    const bindings = new Map(providers.map((provider, i): [string, ToolBinding] => [provider, {
+      provider, exposed: { name: provider, inputSchema: { type: "object" } }, upstreamName: "fetch",
+      call: async (args) => {
+        calls.push(args.urls as string[]);
+        if (i === 0) return { structuredContent: { data: { batchErrors: errors } } };
+        if (i === 1) return { content: [] };
+        return { structuredContent: { data: { batchPages: urls.slice(3).map((url) => ({ url, text: "body" })) } } };
+      },
+    }]));
+    const ctx: RoutingContext = {
+      rotation, bindings, config: { version: 2, statePath: "", providers: Object.fromEntries(providers.map((name) => [name,
+        pool(KEYS, { auto: ["fetch"] })])) },
+      noteOutcome: (_, failed) => { if (failed) failures++; },
+      noteAdapterContractDrift: () => { contracts++; },
+    };
+    const outcomes = await runBatchFetchChain(ctx, urls, providers.map((name) => ({
+      name, nativeBatch: true, batchArguments: (urls) => ({ urls }),
+    })), {
+      maxProviders: 3, meta: {}, emptyError: "unavailable", usable: () => true, failover: isPageFailure,
+      transform: (output) => output, singleArgsForUrl: (_, url) => ({ url }),
+    });
+    assert.deepEqual(calls, [urls, urls.slice(3), urls.slice(3)]);
+    assert.equal(failures, 1);
+    assert.equal(contracts, 1);
+    assert.deepEqual(urls.map((url) => outcomes.get(url)?.status), ["rejected", "rejected", "rejected", "fulfilled", "fulfilled"]);
+  });
+});
+
+test("a second adapter contract drift stops dispatch and does not count as a provider failure", async () => {
+  await withStore(async (rotation) => {
+    const names = ["parallel", "you", "brave"];
+    const called: string[] = [];
+    const drift: string[] = [];
+    const bindings = new Map(names.map((provider): [string, ToolBinding] => [provider, {
+      provider, exposed: { name: provider, inputSchema: { type: "object" } }, upstreamName: "search",
+      call: async () => { called.push(provider); throw new ProviderRejectedError("retired enum"); },
+    }]));
+    await assert.rejects(runChain({
+      rotation, bindings, config: { version: 2, statePath: "", providers: Object.fromEntries(names.map((name) => [name, pool(KEYS, { auto: ["search"] })])) },
+      noteOutcome: () => assert.fail("unexpected provider penalty"), noteAdapterContractDrift: (name) => { drift.push(name); },
+    }, names.map((name) => ({ name })), {
+      tool: "search_auto", capability: "search", maxProviders: 3, meta: {}, emptyError: "unavailable",
+    }), /retired enum/);
+    assert.deepEqual(called, names.slice(0, 2));
+    assert.deepEqual(drift, called);
+  });
 });

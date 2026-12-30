@@ -1,12 +1,16 @@
 import { cacheKey, type ResultCache } from "./cache.js";
 import type { KeylessPolicy } from "./config.js";
 import { abortError } from "./errors.js";
-import { selectedText, truncateBody, type TruncateOptions } from "./fetching.js";
+import { canUseStale } from "./routing-runner.js";
+import { allocatePageBudgets, selectedText, truncateBody, type TruncateOptions } from "./fetching.js";
 import { updateAutoMetadata } from "./provenance.js";
 import { DERIVED_CAPPED_FETCH_PROVIDERS } from "./providers/definitions.js";
 import { payloadRecordOf, succeeded } from "./result-postprocess.js";
 import type { AutoQuality } from "./routes.js";
 import { Singleflight } from "./singleflight.js";
+import { canonicalUrl } from "./merge.js";
+import type { FetchCursorStore, ResolveFetchCursorAuth } from "./fetch-cursors.js";
+import type { BackgroundWorkTracker } from "./work-tracker.js";
 import type { RoutingPreset } from "./types.js";
 
 export interface FetchCacheEntry {
@@ -14,6 +18,7 @@ export interface FetchCacheEntry {
   requestChars?: number;
   providerCapped?: boolean;
   startedUs?: number;
+  windowEnd?: number;
 }
 
 /** Fetch providers that accept and enforce a max-characters cap on their response. */
@@ -21,7 +26,7 @@ export const CAPPED_FETCH_PROVIDERS: ReadonlySet<string> = DERIVED_CAPPED_FETCH_
 
 interface FetchInflightEntry {
   requestChars: number;
-  flight: Singleflight<{ output: unknown; readable: boolean; providerCapped: boolean }>;
+  flight: Singleflight<ReadResult>;
 }
 
 /**
@@ -43,217 +48,167 @@ export function markCached(output: unknown, ageMs: number, preset?: RoutingPrese
   });
 }
 
-/**
- * Coordinates single-URL fetch caching and singleflight coalescing without letting
- * narrower concurrent requests clobber wider in-flight trackers or wider/uncapped cache entries.
- */
+interface ReadResult {
+  output: unknown;
+  readable: boolean;
+  providerCapped: boolean;
+  requestChars: number;
+  previous?: unknown;
+}
+
+interface FetchPolicy {
+  keylessPolicy: KeylessPolicy;
+  preset: RoutingPreset;
+  sources?: string[];
+  getSources?: () => string[];
+  sourcesForUrl?: (url: string) => string[];
+  cursorAuth?: ResolveFetchCursorAuth;
+}
+
+export function fetchBudget(maxChars: number, options: TruncateOptions, prefetch = 32_000): number {
+  const minimum = Math.max(500, (options.offset ?? 0) + maxChars + 1);
+  return Math.max(minimum, options.section || options.find || options.view === "outline" ? 100_000 : prefetch);
+}
+
+/** Share raw reads, then select, validate continuation and slice separately for each caller. */
 export class FetchCoordinator {
-  private readonly inflight = new Map<string, FetchInflightEntry>();
+  private readonly inflight = new Map<string, Set<FetchInflightEntry>>();
   private latestStartUs = 0;
 
   constructor(
     private readonly cache: ResultCache | undefined,
     private readonly fetchTtlMs: number,
     private readonly isProviderCapped: (provider: string) => boolean = (provider) => CAPPED_FETCH_PROVIDERS.has(provider),
+    private readonly options: { tracker?: BackgroundWorkTracker; cursors?: FetchCursorStore; prefetchChars?: number } = {},
   ) {}
 
-  async fetchSingleUrl(
-    url: string,
-    quality: AutoQuality,
-    maxChars: number,
-    truncateOpts: TruncateOptions,
-    isBatch: boolean,
-    runChainForChars: (requestChars: number, signal: AbortSignal) => Promise<unknown>,
-    signal?: AbortSignal,
-    policy?: { keylessPolicy: KeylessPolicy; preset: RoutingPreset; sources?: string[]; getSources?: () => string[] },
-  ): Promise<unknown> {
+  private readonly track = (promise: Promise<unknown>) => {
+    this.options.tracker?.track(promise, { critical: true });
+  };
+
+  private async read(
+    url: string, quality: AutoQuality, maxChars: number, options: TruncateOptions,
+    dispatch: (requestChars: number, signal: AbortSignal) => Promise<unknown>,
+    signal?: AbortSignal, policy?: FetchPolicy,
+  ): Promise<ReadResult> {
     if (signal?.aborted) throw abortError(signal.reason);
-    // Read one character beyond the window (and at least 500 chars so small batch budgets do not trigger thin-page fallbacks).
-    const baseChars = Math.max(500, (truncateOpts.offset ?? 0) + maxChars + 1);
-    const requestChars = truncateOpts.section ? Math.max(baseChars, 100_000) : baseChars;
-    const hintContext = {
-      url,
-      ...(isBatch ? { isBatch: true } : {}),
-      ...(truncateOpts.section ? { section: truncateOpts.section } : {}),
-    };
-    const buildKey = () => cacheKey("fetch_auto:v3", {
-      url,
-      quality,
-      sources: policy?.getSources ? policy.getSources() : policy?.sources,
-      keylessPolicy: policy?.keylessPolicy ?? "standard",
+    const requestChars = fetchBudget(maxChars, options, this.options.prefetchChars);
+    const sources = policy?.sourcesForUrl?.(url) ?? policy?.getSources?.() ?? policy?.sources;
+    const key = cacheKey("fetch_auto:v3", {
+      url: canonicalUrl(url), quality, sources, keylessPolicy: policy?.keylessPolicy ?? "standard",
     });
-    // One cached read serves later pages and sections of the same document while it covers them.
-    const key = buildKey();
-    const hit = this.cache?.get(key, this.fetchTtlMs);
+    const hit = options.noCache ? undefined : this.cache?.get(key, this.fetchTtlMs);
     const cached = hit?.value as FetchCacheEntry | undefined;
-    if (hit && cached?.output && coversRequest(cached.output, cached.requestChars ?? 0, requestChars, cached.providerCapped)) {
-      return truncateBody(markCached(cached.output, hit.ageMs, policy?.preset), maxChars, truncateOpts, "readable", {
-        ...hintContext, fullDocument: cached.providerCapped === false,
-      });
+    const offset = options.offset ?? 0;
+    const reuse = (entry: FetchCacheEntry, ageMs: number, stale = false): ReadResult | undefined => {
+      if (!entry.output || !coversRequest(entry.output, entry.requestChars ?? 0, requestChars, entry.providerCapped)) return;
+      const output = markCached(entry.output, ageMs, policy?.preset);
+      return { output: stale ? updateAutoMetadata(output, { stale: true }) : output, readable: true,
+        providerCapped: entry.providerCapped !== false, requestChars: entry.requestChars ?? 0 };
+    };
+    // A legacy unguarded jump past the displayed window needs a fresh prefix check on capped readers.
+    const jump = !options.continuation && cached?.providerCapped && offset > (cached.windowEnd ?? Infinity);
+    if (hit && cached && !jump) {
+      const result = reuse(cached, hit.ageMs);
+      if (result) return result;
     }
-
-    const activeFetch = this.inflight.get(key);
-    let tracker = activeFetch;
-    if (!tracker || tracker.requestChars < requestChars) {
-      // Compare dispatch times across instances in the same host's cache. Break local clock ties in request order.
+    const flightKey = `${options.noCache ? "live" : "read"}:${key}`;
+    const active = this.inflight.get(flightKey) ?? new Set<FetchInflightEntry>();
+    // A known routing policy guarantees the same prefetch request. For arbitrary callbacks
+    // the caller's display window is the only guaranteed width.
+    const width = sources || options.section || options.find || options.view === "outline" ? requestChars : offset + maxChars;
+    let tracker = [...active].find((item) => item.requestChars >= width);
+    if (!tracker) {
       const startedUs = Math.max(this.latestStartUs + 1, Math.round((performance.timeOrigin + performance.now()) * 1000));
       this.latestStartUs = startedUs;
-      const flight = new Singleflight(async (sharedSignal) => {
-        const output = await runChainForChars(requestChars, sharedSignal);
-        const readable = succeeded(output);
-        const provider = (output as { structuredContent?: { route?: { provider?: string } } })?.structuredContent?.route?.provider;
-        const providerCapped = provider ? this.isProviderCapped(provider) : true;
-        if (readable && !sharedSignal.aborted && payloadRecordOf(output)?.truncated !== true) {
-          this.writeCacheIfWider(buildKey(), { output, requestChars, providerCapped, startedUs });
-        }
-        return { output, readable, providerCapped };
-      }, () => {
-        if (this.inflight.get(key)?.flight === flight) this.inflight.delete(key);
-      });
-      tracker = { requestChars, flight };
-      this.inflight.set(key, tracker);
-    }
-    const { output, readable, providerCapped } = await tracker.flight.join(signal);
-    const scoped = policy ? updateAutoMetadata(output, { preset: policy.preset === "balanced" ? undefined : policy.preset }) : output;
-    const prefixOnly = payloadRecordOf(output)?.truncated === true;
-    return truncateBody(scoped, maxChars, truncateOpts, readable ? "readable" : "partial", {
-      ...hintContext, previous: cached?.output, fullDocument: !providerCapped && !prefixOnly, prefixOnly,
-    });
-  }
-
-  /**
-   * Coordinates multi-URL batch fetching:
-   * 1. Serves per-URL cache hits immediately.
-   * 2. Joins any already in-flight single-URL fetches whose budget covers the request.
-   * 3. Dispatches all remaining uncached URLs through `runBatchUncached` (which uses native batch APIs),
-   *    caching each readable page under the exact same single-URL cache key so later pagination/section reads hit cache.
-   */
-  async fetchBatchUrls(
-    urls: string[],
-    quality: AutoQuality,
-    perUrlChars: number,
-    truncateOpts: TruncateOptions,
-    runBatchUncached: (
-      uncachedUrls: string[],
-      requestChars: number,
-      signal: AbortSignal,
-    ) => Promise<Map<string, PromiseSettledResult<unknown>>>,
-    signal?: AbortSignal,
-    policy?: { keylessPolicy: KeylessPolicy; preset: RoutingPreset; sourcesForUrl?: (url: string) => string[] },
-  ): Promise<PromiseSettledResult<unknown>[]> {
-    if (signal?.aborted) throw abortError(signal.reason);
-    const baseChars = Math.max(500, (truncateOpts.offset ?? 0) + perUrlChars + 1);
-    const requestChars = truncateOpts.section ? Math.max(baseChars, 100_000) : baseChars;
-    const outcomes = new Map<string, PromiseSettledResult<unknown>>();
-    const inflightJoins: Array<Promise<void>> = [];
-    const uncachedUrls: string[] = [];
-    const cacheKeys = new Map<string, string>();
-    const previousCached = new Map<string, unknown>();
-
-    for (const url of urls) {
-      const hintContext = {
-        url,
-        isBatch: true,
-        ...(truncateOpts.section ? { section: truncateOpts.section } : {}),
-      };
-      const key = cacheKey("fetch_auto:v3", {
-        url,
-        quality,
-        sources: policy?.sourcesForUrl?.(url),
-        keylessPolicy: policy?.keylessPolicy ?? "standard",
-      });
-      cacheKeys.set(url, key);
-      const hit = this.cache?.get(key, this.fetchTtlMs);
-      const cached = hit?.value as FetchCacheEntry | undefined;
-      if (cached?.output) previousCached.set(url, cached.output);
-      if (hit && cached?.output && coversRequest(cached.output, cached.requestChars ?? 0, requestChars, cached.providerCapped)) {
-        outcomes.set(url, {
-          status: "fulfilled",
-          value: truncateBody(markCached(cached.output, hit.ageMs, policy?.preset), perUrlChars, truncateOpts, "readable", {
-            ...hintContext, fullDocument: cached.providerCapped === false,
-          }),
-        });
-        continue;
-      }
-      const activeFetch = this.inflight.get(key);
-      if (activeFetch && activeFetch.requestChars >= requestChars) {
-        inflightJoins.push(
-          activeFetch.flight.join(signal).then(
-            ({ output, readable, providerCapped }) => {
-              const scoped = policy ? updateAutoMetadata(output, { preset: policy.preset === "balanced" ? undefined : policy.preset }) : output;
-              const prefixOnly = payloadRecordOf(output)?.truncated === true;
-              outcomes.set(url, {
-                status: "fulfilled",
-                value: truncateBody(scoped, perUrlChars, truncateOpts, readable ? "readable" : "partial", {
-                  ...hintContext, previous: cached?.output, fullDocument: !providerCapped && !prefixOnly, prefixOnly,
-                }),
-              });
-            },
-            (reason: unknown) => {
-              outcomes.set(url, { status: "rejected", reason });
-            },
-          ),
-        );
-        continue;
-      }
-      uncachedUrls.push(url);
-    }
-
-    if (uncachedUrls.length) {
-      const startedUs = Math.max(this.latestStartUs + 1, Math.round((performance.timeOrigin + performance.now()) * 1000));
-      this.latestStartUs = startedUs;
-      const batchController = new AbortController();
-      const onAbort = () => batchController.abort(signal?.reason);
-      signal?.addEventListener("abort", onAbort, { once: true });
-      try {
-        const batchResults = await runBatchUncached(uncachedUrls, requestChars, batchController.signal);
-        for (const url of uncachedUrls) {
-          const outcome = batchResults.get(url);
-          if (!outcome) {
-            outcomes.set(url, { status: "rejected", reason: new Error(`No fetch outcome recorded for ${url}`) });
-            continue;
-          }
-          if (outcome.status === "rejected") {
-            outcomes.set(url, outcome);
-            continue;
-          }
-          const output = outcome.value;
+      const created: FetchInflightEntry = {
+        requestChars: width,
+        flight: new Singleflight(async (sharedSignal) => {
+          if (sharedSignal.aborted) throw abortError(sharedSignal.reason);
+          const output = await dispatch(requestChars, sharedSignal);
           const readable = succeeded(output);
           const provider = (output as { structuredContent?: { route?: { provider?: string } } })?.structuredContent?.route?.provider;
           const providerCapped = provider ? this.isProviderCapped(provider) : true;
-          const writeKey = policy?.sourcesForUrl
-            ? cacheKey("fetch_auto:v3", {
-                url,
-                quality,
-                sources: policy.sourcesForUrl(url),
-                keylessPolicy: policy.keylessPolicy ?? "standard",
-              })
-            : cacheKeys.get(url)!;
-          if (readable && !batchController.signal.aborted && payloadRecordOf(output)?.truncated !== true) {
-            this.writeCacheIfWider(writeKey, { output, requestChars, providerCapped, startedUs });
+          const payload = payloadRecordOf(output);
+          if (readable && !options.noCache && !sharedSignal.aborted && payload?.truncated !== true && payload?.coverage !== "prefix") {
+            this.writeCacheIfWider(key, { output, requestChars, providerCapped, startedUs, windowEnd: offset + maxChars });
           }
-          const scoped = policy ? updateAutoMetadata(output, { preset: policy.preset === "balanced" ? undefined : policy.preset }) : output;
-          const prefixOnly = payloadRecordOf(output)?.truncated === true;
-          outcomes.set(url, {
-            status: "fulfilled",
-            value: truncateBody(scoped, perUrlChars, truncateOpts, readable ? "readable" : "partial", {
-              url,
-              isBatch: true,
-              ...(truncateOpts.section ? { section: truncateOpts.section } : {}),
-              previous: previousCached.get(url),
-              fullDocument: !providerCapped && !prefixOnly,
-              prefixOnly,
-            }),
-          });
-        }
-      } finally {
-        signal?.removeEventListener("abort", onAbort);
-      }
+          return { output, readable, providerCapped, requestChars };
+        }, () => {
+          active.delete(created);
+          if (!active.size) this.inflight.delete(flightKey);
+        }, this.track),
+      };
+      active.add(created);
+      this.inflight.set(flightKey, active);
+      tracker = created;
     }
+    try {
+      const result = await tracker.flight.join(signal);
+      const output = policy ? updateAutoMetadata(result.output, { preset: policy.preset === "balanced" ? undefined : policy.preset }) : result.output;
+      return { ...result, output, previous: cached?.output };
+    } catch (error) {
+      if (!options.noCache && this.fetchTtlMs > 0 && canUseStale(error, signal)) {
+        const stale = this.cache?.getStale(key);
+        const fallback = stale?.stale && reuse(stale.value as FetchCacheEntry, stale.ageMs, true);
+        if (fallback) return fallback;
+      }
+      throw error;
+    }
+  }
 
-    if (inflightJoins.length) await Promise.all(inflightJoins);
+  private render(url: string, read: ReadResult, budget: number, options: TruncateOptions, isBatch: boolean, policy?: FetchPolicy): unknown {
+    const { output, readable, providerCapped, requestChars, previous } = read;
+    const data = payloadRecordOf(output);
+    const prefixOnly = data?.truncated === true || data?.coverage === "prefix";
+    const readerCapped = providerCapped && readable && (selectedText(output)?.length ?? 0) >= requestChars;
+    const fullDocument = !providerCapped && !prefixOnly;
+    const route = (output as { structuredContent?: { route?: { provider: string; tool: string } } })?.structuredContent?.route;
+    const auth = policy?.cursorAuth;
+    const cursors = this.options.cursors;
+    return truncateBody(output, budget, options, readable ? "readable" : "partial", {
+      url, isBatch, previous, fullDocument, prefixOnly, readerCapped,
+      ...(cursors && auth && route ? {
+        issueCursor: (nextOffset, revision) => cursors.issue({
+          ...auth, url, nextOffset, revision, fullDocument, provider: route.provider, tool: route.tool,
+          section: options.section, findQuery: options.find,
+        }),
+      } : {}),
+    });
+  }
+
+  async fetchSingleUrl(
+    url: string, quality: AutoQuality, maxChars: number, options: TruncateOptions, isBatch: boolean,
+    dispatch: (requestChars: number, signal: AbortSignal) => Promise<unknown>,
+    signal?: AbortSignal, policy?: FetchPolicy,
+  ): Promise<unknown> {
+    const result = await this.read(url, quality, maxChars, options, dispatch, signal, policy);
+    return this.render(url, result, maxChars, options, isBatch, policy);
+  }
+
+  async fetchBatchUrls(
+    urls: string[], quality: AutoQuality, totalChars: number, options: TruncateOptions,
+    runBatchUncached: (urls: string[], requestChars: number, signal: AbortSignal) => Promise<Map<string, PromiseSettledResult<unknown>>>,
+    signal?: AbortSignal, policy?: FetchPolicy,
+  ): Promise<PromiseSettledResult<unknown>[]> {
+    const misses: string[] = [];
+    let group: Singleflight<Map<string, PromiseSettledResult<unknown>>> | undefined;
+    const reads = await Promise.allSettled(urls.map((url) => this.read(url, quality, totalChars, options,
+      async (chars, pageSignal) => {
+        // Per-page work is queued before the shared batch microtask. Each page holds one independent lease.
+        misses.push(url);
+        group ??= new Singleflight((batchSignal) => runBatchUncached(misses, chars, batchSignal), () => {}, this.track);
+        const result = (await group.join(pageSignal)).get(url);
+        if (!result) throw new Error(`No fetch outcome recorded for ${url}`);
+        if (result.status === "rejected") throw result.reason;
+        return result.value;
+      }, signal, policy)));
     if (signal?.aborted) throw abortError(signal.reason);
-    return urls.map((url) => outcomes.get(url) ?? { status: "rejected", reason: new Error(`Missing fetch result for ${url}`) });
+    const budgets = allocatePageBudgets(reads.map((read) => read.status === "fulfilled"
+      ? selectedText(read.value.output, options.section)?.length ?? 0 : 0), totalChars);
+    return reads.map((read, i) => read.status === "rejected" ? read : {
+      status: "fulfilled", value: this.render(urls[i]!, read.value, budgets[i]!, options, true, policy),
+    });
   }
 
   private writeCacheIfWider(key: string, next: FetchCacheEntry): void {

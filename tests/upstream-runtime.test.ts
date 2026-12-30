@@ -696,3 +696,64 @@ test("UpstreamMcpProvider propagates AbortSignal without penalizing keys or drop
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("bounded discovery rejects repeating cursors and oversized tool lists", async () => {
+  let oversized = false;
+  let pages = 0;
+  const remote = await startRemoteMcp({
+    listTools: () => {
+      pages++;
+      return oversized ? {
+        tools: Array.from({ length: 501 }, (_, i) => ({ name: "tool_" + i, inputSchema: { type: "object" as const } })),
+      } : { tools: [], nextCursor: "stuck" };
+    },
+  });
+  const directory = mkdtempSync(join(tmpdir(), "st-catalog-bounds-"));
+  const rotation = new RotationStore(join(directory, "state.db"));
+  const provider = new UpstreamMcpProvider("remote", {
+    enabled: true, keys: [], auto: [], integration: { kind: "remote_mcp", url: remote.url, auth: { kind: "none" } },
+  }, rotation);
+  try {
+    await assert.rejects(provider.discover(), /repeated.*cursor/);
+    assert.equal(pages, 2);
+    oversized = true;
+    await assert.rejects(provider.discover(), /500 tools/);
+    const cancelled = AbortSignal.abort();
+    await assert.rejects(provider.discover(cancelled), (error) => isAbortError(error, cancelled));
+    assert.equal(pages, 3);
+  } finally {
+    await provider.close();
+    rotation.close();
+    await remote.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("uncached MCP catalog waits for the first explicit unlock and emits one change notification", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-lazy-discovery-"));
+  const path = join(dir, "config.json");
+  const marker = join(dir, "log");
+  const name = "ST_FIXTURE_LAZY_DISCOVERY";
+  const previous = process.env[name];
+  process.env[name] = "fixture-only";
+  writeFileSync(path, JSON.stringify({
+    version: 2, statePath: join(dir, "state.db"), secrets: { hushkeyMode: "env" },
+    providers: { fake: fakeProvider(["hushkey:" + name], marker) },
+  }));
+  const toolkit = new SearchToolkit(path, { lifecycle: "oneshot" });
+  try {
+    await toolkit.initialize();
+    assert.equal(toolkit.getTool("fake_echo"), undefined);
+    assert.deepEqual((toolkit.status() as { pendingDiscovery: string[] }).pendingDiscovery, ["fake"]);
+    let changes = 0;
+    toolkit.onToolsChanged(() => changes++);
+    await Promise.all([toolkit.ensureProviderSecrets("fake"), toolkit.ensureProviderSecrets("fake")]);
+    assert.ok(toolkit.getTool("fake_echo"));
+    assert.equal(changes, 1);
+  } finally {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+    await toolkit.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
