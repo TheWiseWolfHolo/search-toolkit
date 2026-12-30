@@ -40,15 +40,22 @@ if (parsed.help) {
 Usage: search-toolkit-http [--config <path>] [--profile full|curated|lean] [-v|--version] [-h|--help]
 
 Environment:
-  SEARCH_TOOLKIT_HTTP_HOST              Listen address (default: 127.0.0.1)
-  SEARCH_TOOLKIT_HTTP_PORT              Listen port 1..65535 (default: 18473)
-  SEARCH_TOOLKIT_HTTP_TOKENS            JSON array of token policies (or use SEARCH_TOOLKIT_HTTP_TOKENS_FILE)
-  SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS     Comma-separated Host allowlist (case-insensitive)
-  SEARCH_TOOLKIT_HTTP_ALLOWED_ORIGINS   Comma-separated CORS/Origin allowlist
-  SEARCH_TOOLKIT_HTTP_STATELESS         1|true|yes for stateless per-request Streamable HTTP
-  SEARCH_TOOLKIT_HTTP_TRUST_PROXY       Opt-in Express trust proxy (0|false|off, 1..16, true, loopback, or IP/CIDR list)
-  SEARCH_TOOLKIT_HTTP_SESSION_TTL_MS    Stateful idle session TTL in ms (default: 1800000)
-  SEARCH_TOOLKIT_HTTP_MAX_SESSIONS      Global max concurrent stateful sessions (default: 256)`);
+  SEARCH_TOOLKIT_HTTP_HOST                  Listen address (default: 127.0.0.1)
+  SEARCH_TOOLKIT_HTTP_PORT                  Listen port 1..65535 (default: 18473)
+  SEARCH_TOOLKIT_HTTP_TOKENS                JSON array of token policies (mutually exclusive with SEARCH_TOOLKIT_HTTP_TOKENS_FILE)
+  SEARCH_TOOLKIT_HTTP_TOKENS_FILE           Path to UTF-8 JSON file of token policies (supports hot reload on SIGHUP / /admin/reload)
+  SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS         Comma-separated Host allowlist (case-insensitive)
+  SEARCH_TOOLKIT_HTTP_ALLOWED_ORIGINS       Comma-separated CORS/Origin allowlist
+  SEARCH_TOOLKIT_HTTP_STATELESS             1|true|yes for stateless per-request Streamable HTTP
+  SEARCH_TOOLKIT_HTTP_TRUST_PROXY           Opt-in Express trust proxy (0|false|off, 1..16, loopback/linklocal/uniquelocal, or IP/CIDR list)
+  SEARCH_TOOLKIT_HTTP_SESSION_TTL_MS        Stateful idle session TTL in ms (default: 1800000)
+  SEARCH_TOOLKIT_HTTP_MAX_SESSIONS          Global max concurrent stateful sessions (default: 256)
+  SEARCH_TOOLKIT_HTTP_MAX_CONCURRENT_CALLS  Global max concurrent tool calls (default: 64)
+  SEARCH_TOOLKIT_HTTP_KEEPALIVE_TIMEOUT_MS  HTTP keep-alive timeout in ms (default: 130000; exceeds Caddy 2m default)
+  SEARCH_TOOLKIT_HTTP_HEADERS_TIMEOUT_MS    HTTP headers timeout in ms (default: 135000; must exceed keep-alive timeout)
+  SEARCH_TOOLKIT_HTTP_REQUEST_TIMEOUT_MS    Per-request HTTP/MCP hard deadline in ms (default: 360000)
+  SEARCH_TOOLKIT_HTTP_SHUTDOWN_GRACE_MS     Graceful shutdown drain period in ms (default: 10000)
+  SEARCH_TOOLKIT_LOG_LEVEL                  Structured log level: silent|error|warn|info|debug`);
   process.exit(0);
 }
 
@@ -57,17 +64,34 @@ try {
   const port = strictEnvInteger("SEARCH_TOOLKIT_HTTP_PORT", 18_473, 1, 65_535);
   const sessionTtlMs = strictEnvInteger("SEARCH_TOOLKIT_HTTP_SESSION_TTL_MS", 30 * 60_000, 1_000, 24 * 60 * 60_000);
   const maxTotalSessions = strictEnvInteger("SEARCH_TOOLKIT_HTTP_MAX_SESSIONS", 256, 1, 10_000);
+  const maxGlobalConcurrentCalls = strictEnvInteger("SEARCH_TOOLKIT_HTTP_MAX_CONCURRENT_CALLS", 64, 1, 10_000);
+  const keepAliveTimeoutMs = strictEnvInteger("SEARCH_TOOLKIT_HTTP_KEEPALIVE_TIMEOUT_MS", 130_000, 1_000, 600_000);
+  const defaultHeadersTimeout = Math.max(keepAliveTimeoutMs + 5_000, 135_000);
+  const headersTimeoutMs = strictEnvInteger("SEARCH_TOOLKIT_HTTP_HEADERS_TIMEOUT_MS", defaultHeadersTimeout, 2_000, 605_000);
+  if (headersTimeoutMs <= keepAliveTimeoutMs) {
+    throw new Error(
+      `SEARCH_TOOLKIT_HTTP_HEADERS_TIMEOUT_MS (${headersTimeoutMs}) must exceed SEARCH_TOOLKIT_HTTP_KEEPALIVE_TIMEOUT_MS (${keepAliveTimeoutMs})`,
+    );
+  }
+  const requestTimeoutMs = strictEnvInteger("SEARCH_TOOLKIT_HTTP_REQUEST_TIMEOUT_MS", 360_000, 1_000, 3_600_000);
+  const shutdownGraceMs = strictEnvInteger("SEARCH_TOOLKIT_HTTP_SHUTDOWN_GRACE_MS", 10_000, 0, 60_000);
+
+  const rawTokensEnv = process.env.SEARCH_TOOLKIT_HTTP_TOKENS?.trim();
+  const rawTokensFile = process.env.SEARCH_TOOLKIT_HTTP_TOKENS_FILE?.trim();
+  if (rawTokensEnv && rawTokensFile) {
+    throw new Error("SEARCH_TOOLKIT_HTTP_TOKENS and SEARCH_TOOLKIT_HTTP_TOKENS_FILE cannot both be set; configure only one");
+  }
+
   const { isLoopbackHost, parseTrustProxy } = await import("./http-settings.js");
   const trustProxy = parseTrustProxy(process.env.SEARCH_TOOLKIT_HTTP_TRUST_PROXY);
-  const [{ createSearchToolkitHttpApp, parseHttpTokenPolicies }, { SearchToolkit }, { createServer }, { readFileSync }] = await Promise.all([
+  const [{ createSearchToolkitHttpApp, parseHttpTokenPolicies, parseLogLevel }, { SearchToolkit }, { createServer }, { readFileSync }] = await Promise.all([
     import("./http.js"),
     import("./toolkit.js"),
     import("node:http"),
     import("node:fs"),
   ]);
-  const tokensFile = !process.env.SEARCH_TOOLKIT_HTTP_TOKENS && process.env.SEARCH_TOOLKIT_HTTP_TOKENS_FILE
-    ? process.env.SEARCH_TOOLKIT_HTTP_TOKENS_FILE
-    : undefined;
+  const logLevel = parseLogLevel(process.env.SEARCH_TOOLKIT_LOG_LEVEL);
+  const tokensFile = rawTokensFile || undefined;
   const loadTokensFromFile = () => parseHttpTokenPolicies(readFileSync(tokensFile!, "utf8"));
   const tokens = tokensFile
     ? loadTokensFromFile()
@@ -96,11 +120,12 @@ try {
   const shutdown = (): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = (async () => {
+      runtime?.beginDrain();
       const activeServer = httpServer;
       const closed = activeServer && activeServer.listening
         ? new Promise<void>((resolve) => activeServer.close(() => resolve()))
         : Promise.resolve();
-      await runtime?.close().catch(() => undefined);
+      await runtime?.close({ graceMs: shutdownGraceMs }).catch(() => undefined);
       activeServer?.closeIdleConnections?.();
       await Promise.race([
         closed,
@@ -122,12 +147,17 @@ try {
     allowedOrigins,
     sessionTtlMs,
     maxTotalSessions,
+    maxGlobalConcurrentCalls,
+    requestTimeoutMs,
+    shutdownGraceMs,
     stateless,
+    enableAdminRoutes: adminEnabled,
     ...(trustProxy !== undefined ? { trustProxy } : {}),
+    ...(logLevel !== undefined ? { logLevel } : {}),
+    onReload: buildToolkit,
+    ...(tokensFile ? { onReloadTokens: loadTokensFromFile } : {}),
     ...(adminEnabled
       ? {
-        onReload: buildToolkit,
-        ...(tokensFile ? { onReloadTokens: loadTokensFromFile } : {}),
         onShutdown: async () => {
           await shutdown();
           process.exit(0);
@@ -136,10 +166,10 @@ try {
       : {}),
   });
   httpServer = createServer(runtime.app);
-  httpServer.keepAliveTimeout = 65_000;
-  httpServer.headersTimeout = 66_000;
+  httpServer.keepAliveTimeout = keepAliveTimeoutMs;
+  httpServer.headersTimeout = headersTimeoutMs;
   // Exceed Grok depth=max (300s + concurrency retry) so Node does not abort long-running MCP calls.
-  httpServer.requestTimeout = 360_000;
+  httpServer.requestTimeout = requestTimeoutMs;
   httpServer.on("error", (error) => {
     console.error(`Search Toolkit HTTP server error: ${redact(error instanceof Error ? error.message : String(error))}`);
     void shutdown().finally(() => process.exit(1));
@@ -147,6 +177,19 @@ try {
   httpServer.listen(port, host, () => {
     console.log(`Search Toolkit Streamable HTTP (${stateless ? "stateless" : "stateful"}) listening on http://${host}:${port}/mcp`);
   });
+
+  if (process.platform !== "win32") {
+    process.on("SIGHUP", () => {
+      if (!runtime?.reload) return;
+      void runtime.reload()
+        .then((summary) => {
+          console.error(`Search Toolkit reloaded on SIGHUP (${summary.tools} tools)`);
+        })
+        .catch((error) => {
+          console.error(`Search Toolkit SIGHUP reload failed: ${redact(error instanceof Error ? error.message : String(error))}`);
+        });
+    });
+  }
 
   process.once("SIGINT", () => void shutdown().finally(() => process.exit(0)));
   process.once("SIGTERM", () => void shutdown().finally(() => process.exit(0)));

@@ -34,7 +34,12 @@ export function parseTrustProxy(raw: string | undefined): TrustProxySetting | un
   if (!trimmed) return undefined;
   const lower = trimmed.toLowerCase();
   if (lower === "0" || lower === "false" || lower === "off" || lower === "no") return false;
-  if (lower === "true" || lower === "on" || lower === "yes") return true;
+  if (lower === "true" || lower === "on" || lower === "yes") {
+    throw new Error(
+      `SEARCH_TOOLKIT_HTTP_TRUST_PROXY="${raw}" is unsafe because trusting all proxies allows X-Forwarded-For spoofing; `
+      + "specify a hop count (1-16), loopback/linklocal/uniquelocal, or explicit IP/CIDR list",
+    );
+  }
   if (/^\d+$/.test(lower)) {
     const hops = Number(lower);
     if (!Number.isSafeInteger(hops) || hops < 1 || hops > 16) {
@@ -47,6 +52,12 @@ export function parseTrustProxy(raw: string | undefined): TrustProxySetting | un
     return items.join(", ");
   }
   throw new Error(
-    `SEARCH_TOOLKIT_HTTP_TRUST_PROXY must be boolean, hop count (1-16), loopback/linklocal/uniquelocal, or IP/CIDR list, got "${raw}"`,
+    `SEARCH_TOOLKIT_HTTP_TRUST_PROXY must be false/0/off, hop count (1-16), loopback/linklocal/uniquelocal, or IP/CIDR list, got "${raw}"`,
   );
+}
+
+export function boundedInteger(value: number | undefined, fallback: number, minimum: number, maximum: number): number {
+  return value !== undefined && Number.isFinite(value) && Number.isInteger(value) && value >= minimum && value <= maximum
+    ? value
+    : fallback;
 }

@@ -111,8 +111,26 @@ test("http-server handles --version, --help, unknown options, and invalid --prof
   const help = await runServerOnce(["-h"]);
   assert.equal(help.code, 0);
   assert.match(help.stdout, /search-toolkit-http/);
-  assert.match(help.stdout, /SEARCH_TOOLKIT_HTTP_TOKENS_FILE/);
-  assert.match(help.stdout, /SEARCH_TOOLKIT_HTTP_TRUST_PROXY/);
+  for (const envName of [
+    "SEARCH_TOOLKIT_HTTP_HOST",
+    "SEARCH_TOOLKIT_HTTP_PORT",
+    "SEARCH_TOOLKIT_HTTP_TOKENS",
+    "SEARCH_TOOLKIT_HTTP_TOKENS_FILE",
+    "SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS",
+    "SEARCH_TOOLKIT_HTTP_ALLOWED_ORIGINS",
+    "SEARCH_TOOLKIT_HTTP_STATELESS",
+    "SEARCH_TOOLKIT_HTTP_TRUST_PROXY",
+    "SEARCH_TOOLKIT_HTTP_SESSION_TTL_MS",
+    "SEARCH_TOOLKIT_HTTP_MAX_SESSIONS",
+    "SEARCH_TOOLKIT_HTTP_MAX_CONCURRENT_CALLS",
+    "SEARCH_TOOLKIT_HTTP_KEEPALIVE_TIMEOUT_MS",
+    "SEARCH_TOOLKIT_HTTP_HEADERS_TIMEOUT_MS",
+    "SEARCH_TOOLKIT_HTTP_REQUEST_TIMEOUT_MS",
+    "SEARCH_TOOLKIT_HTTP_SHUTDOWN_GRACE_MS",
+    "SEARCH_TOOLKIT_LOG_LEVEL",
+  ]) {
+    assert.match(help.stdout, new RegExp(`\\b${envName}\\b`), `--help must document ${envName}`);
+  }
 
   const unknown = await runServerOnce(["--bogus"]);
   assert.equal(unknown.code, 2);
@@ -132,7 +150,12 @@ test("http-server strictly validates numeric environment variables before bindin
     ["SEARCH_TOOLKIT_HTTP_SESSION_TTL_MS", "500", /SEARCH_TOOLKIT_HTTP_SESSION_TTL_MS must be an integer/],
     ["SEARCH_TOOLKIT_HTTP_MAX_SESSIONS", "abc", /SEARCH_TOOLKIT_HTTP_MAX_SESSIONS must be an integer/],
     ["SEARCH_TOOLKIT_HTTP_TRUST_PROXY", "17", /SEARCH_TOOLKIT_HTTP_TRUST_PROXY hop count must be an integer from 1 to 16/],
-    ["SEARCH_TOOLKIT_HTTP_TRUST_PROXY", "not-valid-proxy", /SEARCH_TOOLKIT_HTTP_TRUST_PROXY must be boolean/],
+    ["SEARCH_TOOLKIT_HTTP_TRUST_PROXY", "true", /SEARCH_TOOLKIT_HTTP_TRUST_PROXY="true" is unsafe/],
+    ["SEARCH_TOOLKIT_HTTP_TRUST_PROXY", "not-valid-proxy", /SEARCH_TOOLKIT_HTTP_TRUST_PROXY must be false\/0\/off/],
+    ["SEARCH_TOOLKIT_HTTP_MAX_CONCURRENT_CALLS", "0", /SEARCH_TOOLKIT_HTTP_MAX_CONCURRENT_CALLS must be an integer/],
+    ["SEARCH_TOOLKIT_HTTP_KEEPALIVE_TIMEOUT_MS", "500", /SEARCH_TOOLKIT_HTTP_KEEPALIVE_TIMEOUT_MS must be an integer/],
+    ["SEARCH_TOOLKIT_HTTP_SHUTDOWN_GRACE_MS", "-1", /SEARCH_TOOLKIT_HTTP_SHUTDOWN_GRACE_MS must be an integer/],
+    ["SEARCH_TOOLKIT_LOG_LEVEL", "verbose", /SEARCH_TOOLKIT_LOG_LEVEL must be/],
   ] as const) {
     const result = await runServerOnce([], {
       SEARCH_TOOLKIT_HTTP_TOKENS: validTokens,
@@ -174,7 +197,30 @@ test("http-server loads tokens from file, normalizes allowedHosts, exposes loopb
   try {
     const health = await fetch(`http://127.0.0.1:${port}/healthz`);
     assert.equal(health.status, 200);
+    assert.equal(health.headers.get("cache-control"), "no-store");
     assert.deepEqual(await health.json(), { ok: true, mode: "stateless" });
+
+    const ready = await fetch(`http://127.0.0.1:${port}/readyz`);
+    assert.equal(ready.status, 200);
+    assert.equal(ready.headers.get("cache-control"), "no-store");
+    const readyBody = await ready.json() as { ok: boolean; ready: boolean; tools: number };
+    assert.equal(readyBody.ok, true);
+    assert.equal(readyBody.ready, true);
+    assert.ok(readyBody.tools >= 7);
+
+    // Owner /metrics returns 200 JSON; client token returns 403.
+    const clientMetrics = await fetch(`http://127.0.0.1:${port}/metrics`, {
+      headers: { Authorization: `Bearer ${clientToken}` },
+    });
+    assert.equal(clientMetrics.status, 403);
+    const ownerMetrics = await fetch(`http://127.0.0.1:${port}/metrics`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(ownerMetrics.status, 200);
+    assert.equal(ownerMetrics.headers.get("cache-control"), "no-store");
+    const metricsJson = await ownerMetrics.json() as { mode: string; requestsTotal: number };
+    assert.equal(metricsJson.mode, "stateless");
+    assert.ok(metricsJson.requestsTotal >= 1);
 
     // Lowercased Host header against uppercase-configured LOCALHOST succeeds.
     const hostOk = await fetch(`http://localhost:${port}/healthz`);
@@ -275,6 +321,7 @@ test("http-server disables admin routes when SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS c
 
   try {
     assert.equal(stderr().includes("Search Toolkit warning:"), false);
+    assert.match(stderr(), /without trustProxy configured/);
     const reload = await fetch(`http://127.0.0.1:${port}/admin/reload`, {
       method: "POST",
       headers: { Authorization: `Bearer ${ownerToken}` },
@@ -326,6 +373,69 @@ test("http-server logs toolkit startup warnings to stderr", async () => {
       child.kill();
       await Promise.race([done, new Promise((r) => setTimeout(r, 3_000))]);
     }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("http-server fails fast when both TOKENS and TOKENS_FILE are set, validates headersTimeout > keepAliveTimeout, and strips UTF-8 BOM from tokens file", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-http-env-"));
+  const configPath = join(dir, "providers.json");
+  const bomTokensPath = join(dir, "tokens-bom.json");
+  const ownerToken = "bom-owner-token-1234";
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(dir, "state.db"),
+    providers: {
+      brave: { enabled: true, auto: ["search"], keys: ["k-test-1"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+  writeFileSync(
+    bomTokensPath,
+    `\uFEFF${JSON.stringify([{ hash: createHash("sha256").update(ownerToken).digest("hex"), role: "owner" }])}`,
+    "utf8",
+  );
+
+  try {
+    // Both SEARCH_TOOLKIT_HTTP_TOKENS and SEARCH_TOOLKIT_HTTP_TOKENS_FILE set -> fail fast.
+    const both = await runServerOnce(["--config", configPath], {
+      SEARCH_TOOLKIT_HTTP_TOKENS: JSON.stringify([{ hash: "a".repeat(64), role: "owner" }]),
+      SEARCH_TOOLKIT_HTTP_TOKENS_FILE: bomTokensPath,
+    });
+    assert.equal(both.code, 1);
+    assert.match(both.stderr, /cannot both be set/);
+
+    // headersTimeout <= keepAliveTimeout -> fail fast.
+    const badKeepAlive = await runServerOnce(["--config", configPath], {
+      SEARCH_TOOLKIT_HTTP_TOKENS: JSON.stringify([{ hash: "a".repeat(64), role: "owner" }]),
+      SEARCH_TOOLKIT_HTTP_KEEPALIVE_TIMEOUT_MS: "150000",
+      SEARCH_TOOLKIT_HTTP_HEADERS_TIMEOUT_MS: "150000",
+    });
+    assert.equal(badKeepAlive.code, 1);
+    assert.match(badKeepAlive.stderr, /must exceed SEARCH_TOOLKIT_HTTP_KEEPALIVE_TIMEOUT_MS/);
+
+    // UTF-8 BOM tokens file loads cleanly and serves /readyz.
+    const port = await freePort();
+    const { child } = await startServer(["--config", configPath], {
+      SEARCH_TOOLKIT_HTTP_HOST: "127.0.0.1",
+      SEARCH_TOOLKIT_HTTP_PORT: String(port),
+      SEARCH_TOOLKIT_HTTP_TOKENS_FILE: bomTokensPath,
+      SEARCH_TOOLKIT_HTTP_SHUTDOWN_GRACE_MS: "1000",
+    });
+    try {
+      const ready = await fetch(`http://127.0.0.1:${port}/readyz`);
+      assert.equal(ready.status, 200);
+      const metrics = await fetch(`http://127.0.0.1:${port}/metrics`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      assert.equal(metrics.status, 200);
+    } finally {
+      if (child.exitCode === null) {
+        const done = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+        child.kill();
+        await Promise.race([done, new Promise((r) => setTimeout(r, 3_000))]);
+      }
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

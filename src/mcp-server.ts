@@ -28,11 +28,15 @@ try {
   ]);
   const toolkit = new SearchToolkit(parsed.configPath, parsed.profile ? { profile: parsed.profile } : {});
   await toolkit.initialize();
+  for (const warning of toolkit.warnings) {
+    console.error(`Search Toolkit warning: ${redact(warning)}`);
+  }
 
   let inFlight = 0;
-  let stdinEnded = false;
+  let drainRequested = false;
   let shuttingDown = false;
   let drainTimer: NodeJS.Timeout | undefined;
+  let shutdownPromise: Promise<void> | undefined;
 
   const flushAndExit = (code: number): void => {
     if (process.stdout.writableNeedDrain) {
@@ -42,48 +46,69 @@ try {
     }
   };
 
-  const shutdown = async (): Promise<void> => {
-    if (shuttingDown) return;
+  const shutdown = (): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
     shuttingDown = true;
-    if (drainTimer) clearTimeout(drainTimer);
-    await server.close().catch(() => undefined);
-    await toolkit.close().catch(() => undefined);
+    if (drainTimer) {
+      clearTimeout(drainTimer);
+      drainTimer = undefined;
+    }
+    shutdownPromise = (async () => {
+      await server.close().catch(() => undefined);
+      await toolkit.close().catch(() => undefined);
+    })();
+    return shutdownPromise;
   };
 
-  const maybeFinishAfterEof = (): void => {
-    if (!stdinEnded || shuttingDown || inFlight > 0) return;
-    // Yield one tick so any JSON-RPC frame just delivered before EOF can start executing.
+  const maybeFinishDrain = (): void => {
+    if (!drainRequested || shuttingDown || inFlight > 0) return;
+    // Yield one tick so any JSON-RPC response queued by Protocol._onrequest (or frame arriving before EOF)
+    // is written to stdout before server.close() tears down the stdio transport.
     setImmediate(() => {
-      if (stdinEnded && !shuttingDown && inFlight === 0) {
+      if (drainRequested && !shuttingDown && inFlight === 0) {
         void shutdown().finally(() => flushAndExit(0));
       }
     });
   };
 
+  const beginDrain = (graceMs: number): void => {
+    if (drainRequested) return;
+    drainRequested = true;
+    drainTimer = setTimeout(() => {
+      void shutdown().finally(() => flushAndExit(0));
+    }, graceMs);
+    drainTimer.unref();
+    maybeFinishDrain();
+  };
+
   const server = createProtocolServer(toolkit, {
     isOwner: true,
+    principalScope: "local",
     onCallStart: () => {
       inFlight += 1;
     },
     onCallEnd: () => {
       inFlight = Math.max(0, inFlight - 1);
-      maybeFinishAfterEof();
+      maybeFinishDrain();
     },
   });
 
   const handleStdinEof = (): void => {
-    if (stdinEnded) return;
-    stdinEnded = true;
     // Safety ceiling so a wedged upstream cannot keep an orphaned stdio server alive forever.
-    drainTimer = setTimeout(() => {
-      void shutdown().finally(() => flushAndExit(0));
-    }, 60_000);
-    drainTimer.unref();
-    maybeFinishAfterEof();
+    beginDrain(60_000);
   };
 
-  process.once("SIGINT", () => void shutdown().finally(() => process.exit(0)));
-  process.once("SIGTERM", () => void shutdown().finally(() => process.exit(0)));
+  const handleSignal = (): void => {
+    if (drainRequested) {
+      // Second signal forces immediate shutdown instead of waiting for the remaining grace period.
+      void shutdown().finally(() => flushAndExit(0));
+      return;
+    }
+    beginDrain(10_000);
+  };
+
+  process.on("SIGINT", handleSignal);
+  process.on("SIGTERM", handleSignal);
   process.stdin.once("end", handleStdinEof);
   process.stdin.once("close", handleStdinEof);
 

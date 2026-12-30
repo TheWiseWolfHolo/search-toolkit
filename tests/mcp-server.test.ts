@@ -218,3 +218,55 @@ test("mcp-server respects --profile and gracefully drains an in-flight tool call
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("mcp-server logs redacted startup toolkit warnings to stderr", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-mcp-warn-"));
+  const configPath = join(dir, "providers.json");
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(dir, "state.db"),
+    unknownConfigFieldForWarning: true,
+    providers: {
+      brave: { enabled: true, auto: ["search"], keys: ["k-test-1234"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+
+  const child = spawn(process.execPath, [mcpServerScript, "--config", configPath], {
+    env: cleanEnv(),
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+  const exited = new Promise<number | null>((resolve) => child.once("exit", resolve));
+  try {
+    // Wait until initialization completes and stdin EOF exits cleanly.
+    const initReply = new Promise<void>((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for initialize; stderr=${stderr}`)), 10_000);
+      child.stdout.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        if (buf.includes('"id":1')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    child.stdin.write(`${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "warn-test", version: "1.0.0" } },
+    })}\n`);
+    await initReply;
+    assert.match(stderr, /Search Toolkit warning:.*unknownConfigFieldForWarning/);
+    child.stdin.end();
+    const exitCode = await Promise.race([
+      exited,
+      new Promise<string>((resolve) => setTimeout(() => resolve("timeout"), 5_000)),
+    ]);
+    assert.equal(exitCode, 0);
+  } finally {
+    if (child.exitCode === null) child.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

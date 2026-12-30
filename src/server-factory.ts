@@ -1,13 +1,18 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import { redact } from "./provenance.js";
+import { toActionableError } from "./errors.js";
+import { redactSnippet } from "./provenance.js";
 import type { SearchToolkit } from "./toolkit.js";
 import { GATEWAY_CALL_TOOL, MANAGEMENT_TOOL_NAMES, PROBE_TOOL } from "./tools.js";
 import type { RoutingPreset, ToolkitProfile } from "./types.js";
 import { PACKAGE_VERSION } from "./version.js";
 
 const DEFAULT_MAX_INPUT_DEPTH = 64;
-const instructionCache = new WeakMap<SearchToolkit, Map<ToolkitProfile, { generation: number; text: string }>>();
+const MAX_CACHED_INSTRUCTIONS_PER_TOOLKIT = 128;
+
+const instructionCache = new WeakMap<SearchToolkit, Map<string, { generation: number; text: string }>>();
+const allowToolIds = new WeakMap<(tool: Tool) => boolean, number>();
+let nextAllowToolId = 1;
 
 export interface CreateProtocolServerOptions {
   profile?: ToolkitProfile;
@@ -15,7 +20,11 @@ export interface CreateProtocolServerOptions {
   allowTool?: (tool: Tool) => boolean;
   beforeCall?: (toolName: string, arguments_: Record<string, unknown>) => void;
   assertEffectiveArguments?: (toolName: string, effectiveArgs: Record<string, unknown>) => void;
+  /** Optional concurrency permit acquirer returning an idempotent release callback. */
+  acquireCallPermit?: (toolName: string) => () => void;
   requestSignal?: () => AbortSignal | undefined;
+  /** Fired when an in-flight MCP request is cancelled via `notifications/cancelled`. */
+  onRequestCancelled?: (requestId: string | number) => void;
   includeInstructions?: boolean;
   maxToolInputElements?: number;
   maxToolInputDepth?: number;
@@ -23,9 +32,27 @@ export interface CreateProtocolServerOptions {
   listChanged?: boolean;
   /** Whether the caller has owner-level privileges (e.g. live quota refresh). Defaults to true. */
   isOwner?: boolean;
-  /** Optional lifecycle hooks for tracking in-flight MCP tool calls (e.g. stdio EOF draining). */
+  /** Stable principal scope propagated to toolkit.callTool for cursor and cache isolation. */
+  principalScope?: string;
+  /** Canonical digest of caller policy propagated to toolkit.callTool for cross-request cursor checks. */
+  policyDigest?: string;
+  /** Optional stable cache key for `allowTool` policies so instruction synthesis is cached per policy. */
+  policyCacheKey?: string;
+  /** Optional lifecycle hooks for tracking in-flight MCP tool calls (e.g. stdio/HTTP draining & metrics). */
   onCallStart?: () => void;
   onCallEnd?: () => void;
+  onCallFinish?: (info: { toolName: string; durationMs: number; isError: boolean }) => void;
+}
+
+function instructionCacheKey(activeProfile: ToolkitProfile, options: CreateProtocolServerOptions): string {
+  if (!options.allowTool) return `profile:${activeProfile}`;
+  if (options.policyCacheKey) return `profile:${activeProfile}:policy:${options.policyCacheKey}`;
+  let fnId = allowToolIds.get(options.allowTool);
+  if (fnId === undefined) {
+    fnId = nextAllowToolId++;
+    allowToolIds.set(options.allowTool, fnId);
+  }
+  return `profile:${activeProfile}:fn:${fnId}`;
 }
 
 /**
@@ -47,6 +74,13 @@ function buildInstructions(visible: Tool[], accessible: Tool[]): string {
       ? unified[0]
       : `${unified.slice(0, -1).join(", ")}, and ${unified[unified.length - 1]}`;
     parts.push(`Search with ${joined} first; they pick a provider and report the route used.`);
+  }
+
+  if (visibleNames.has("search_auto")) {
+    parts.push("Pass crossCheck=true on search_auto to corroborate results across two distinct indexes when accuracy matters.");
+  }
+  if (visibleNames.has("fetch_auto")) {
+    parts.push('On long pages in fetch_auto, start with view="outline" or narrow via section/find, and paginate with cursor.');
   }
 
   const hasProviderTools = visible.some((tool) => !MANAGEMENT_TOOL_NAMES.has(tool.name))
@@ -106,20 +140,24 @@ export function createProtocolServer(toolkit: SearchToolkit, options: CreateProt
   const listVisibleTools = () => toolkit.listTools(activeProfile).filter((tool) => options.allowTool?.(tool) ?? true);
   let instructions: string | undefined;
   if (options.includeInstructions !== false) {
-    const cached = options.allowTool ? undefined : instructionCache.get(toolkit)?.get(activeProfile);
+    const cacheKey = instructionCacheKey(activeProfile, options);
+    const profiles = instructionCache.get(toolkit);
+    const cached = profiles?.get(cacheKey);
     if (cached?.generation === toolkit.toolsGeneration) {
-      instructions = cached?.text;
+      instructions = cached.text;
     } else {
       const visible = listVisibleTools();
       const accessible = visible.some((tool) => tool.name === GATEWAY_CALL_TOOL.name)
         ? toolkit.listTools("full").filter((tool) => options.allowTool?.(tool) ?? true)
         : visible;
       instructions = buildInstructions(visible, accessible);
-      if (!options.allowTool) {
-        const profiles = instructionCache.get(toolkit) ?? new Map();
-        profiles.set(activeProfile, { generation: toolkit.toolsGeneration, text: instructions });
-        instructionCache.set(toolkit, profiles);
+      const nextMap = profiles ?? new Map<string, { generation: number; text: string }>();
+      if (!nextMap.has(cacheKey) && nextMap.size >= MAX_CACHED_INSTRUCTIONS_PER_TOOLKIT) {
+        const oldestKey = nextMap.keys().next().value;
+        if (oldestKey !== undefined) nextMap.delete(oldestKey);
       }
+      nextMap.set(cacheKey, { generation: toolkit.toolsGeneration, text: instructions });
+      instructionCache.set(toolkit, nextMap);
     }
   }
 
@@ -130,7 +168,20 @@ export function createProtocolServer(toolkit: SearchToolkit, options: CreateProt
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: listVisibleTools() }));
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const startedAt = Date.now();
+    let isError = false;
+    let releasePermit: (() => void) | undefined;
+    let activeSignal: AbortSignal | undefined;
+    let onExtraAbort: (() => void) | undefined;
     options.onCallStart?.();
+    if (options.onRequestCancelled && extra?.signal) {
+      const requestId = extra.requestId;
+      onExtraAbort = () => {
+        if (requestId !== undefined) options.onRequestCancelled?.(requestId);
+      };
+      if (extra.signal.aborted) onExtraAbort();
+      else extra.signal.addEventListener("abort", onExtraAbort, { once: true });
+    }
     try {
       const tool = toolkit.getTool(request.params.name, activeProfile);
       if (!tool || (options.allowTool && !options.allowTool(tool))) {
@@ -153,32 +204,61 @@ export function createProtocolServer(toolkit: SearchToolkit, options: CreateProt
         );
       }
       options.beforeCall?.(tool.name, arguments_);
+      releasePermit = options.acquireCallPermit?.(tool.name);
       const requestSignal = options.requestSignal?.();
-      const signal = requestSignal && extra?.signal ? AbortSignal.any([requestSignal, extra.signal]) : requestSignal ?? extra?.signal;
-      return forModel(
+      activeSignal = requestSignal && extra?.signal ? AbortSignal.any([requestSignal, extra.signal]) : requestSignal ?? extra?.signal;
+      const result = forModel(
         await toolkit.callTool(tool.name, arguments_, {
           profile: activeProfile,
           ...(options.routingPreset ? { routingPreset: options.routingPreset } : {}),
           ...(options.allowTool ? { allowTool: options.allowTool } : {}),
           ...(options.isOwner !== undefined ? { isOwner: options.isOwner } : {}),
-          ...(signal ? { signal } : {}),
+          ...(options.principalScope ? { principalScope: options.principalScope } : {}),
+          ...(options.policyDigest ? { policyDigest: options.policyDigest } : {}),
+          ...(activeSignal ? { signal: activeSignal } : {}),
           ...(options.assertEffectiveArguments ? { assertEffectiveArguments: options.assertEffectiveArguments } : {}),
         }),
-      ) as never;
+      );
+      isError = Boolean(result && typeof result === "object" && (result as { isError?: unknown }).isError === true);
+      return result as never;
     } catch (error) {
-      const text = redact(error instanceof Error ? error.message : String(error)).slice(0, 1_000);
-      return { content: [{ type: "text", text }], isError: true };
+      isError = true;
+      const cleanText = redactSnippet(error instanceof Error ? error.message : String(error), 1_000);
+      const actionable = toActionableError(error, cleanText, {
+        toolName: request.params.name,
+        ...(activeSignal ? { signal: activeSignal } : {}),
+      });
+      // NOTE: structured actionable error is attached at _meta.searchToolkit.error;
+      // content[0].text keeps cleanText while read-only tests/property.test.ts:969 asserts exact deepEqual on content.
+      return {
+        content: [{ type: "text", text: cleanText }],
+        isError: true,
+        _meta: { searchToolkit: { error: actionable } },
+      };
     } finally {
+      if (onExtraAbort && extra?.signal) {
+        extra.signal.removeEventListener("abort", onExtraAbort);
+      }
+      releasePermit?.();
+      options.onCallFinish?.({ toolName: request.params.name, durationMs: Date.now() - startedAt, isError });
       options.onCallEnd?.();
     }
   });
 
   if (listChanged) {
     // An upstream catalog refreshed in the background changes the tool list mid-session.
+    let unsubscribed = false;
     const unsubscribe = toolkit.onToolsChanged(() => {
       void server.sendToolListChanged().catch(() => undefined);
     });
-    server.onclose = unsubscribe;
+    const prevOnClose = server.onclose;
+    server.onclose = () => {
+      if (!unsubscribed) {
+        unsubscribed = true;
+        unsubscribe();
+      }
+      prevOnClose?.();
+    };
   }
   return server;
 }
