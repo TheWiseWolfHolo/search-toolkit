@@ -352,7 +352,7 @@ test("the curated profile exposes unified tools, gateway tools, and high-value s
   await withToolkit({
     brave: restProvider("brave"),
     serper: restProvider("serper"),
-    exa: upstream("web_search_advanced_exa", "unused", ["search"]),
+    exa: restProvider("exa"),
   }, async (toolkit) => {
     const names = toolkit.listTools().map((tool) => tool.name);
     assert.equal(toolkit.profile, "curated");
@@ -360,9 +360,14 @@ test("the curated profile exposes unified tools, gateway tools, and high-value s
     assert.ok(names.includes("fetch_auto"));
     assert.ok(names.includes("provider_call"));
     assert.ok(names.includes("brave_llm_context"));
-    assert.ok(names.includes("exa_web_search_advanced_exa"));
+    assert.ok(names.includes("brave_answer"));
+    assert.ok(names.includes("brave_video_search"));
+    assert.ok(names.includes("serper_patents"));
+    assert.ok(names.includes("exa_answer"));
     assert.equal(names.includes("brave_web_search"), false);
     assert.equal(names.includes("serper_search"), false);
+    assert.equal(names.includes("serper_scholar"), false);
+    assert.equal(names.includes("exa_search"), false);
   }, {}, { profile: "curated" });
 });
 
