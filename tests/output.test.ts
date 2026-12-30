@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { canonicalUrl, dedupeItems, mergeItems, nearDuplicateKey } from "../src/merge.js";
-import { renderPayload } from "../src/render.js";
+import {
+  canonicalUrl, dedupeItems, dedupeUrlKey, foldNearDuplicates, mergeItems, nearDuplicateKey,
+} from "../src/merge.js";
+import { renderPayload, renderProbeSummary, renderStatusSummary } from "../src/render.js";
 import { BraveAdapter, ParallelAdapter, SerperAdapter, YouAdapter } from "../src/rest/adapters.js";
 import { cleanHighlightText, extractUpstreamSearchItems, pickDate } from "../src/rest/normalize.js";
-import { shapeTool, trimText } from "../src/shape.js";
+import { compactParamDescription, shapeTool, trimText } from "../src/shape.js";
 import { truncateBody } from "../src/toolkit.js";
 
 function stubFetch(body: unknown) {
@@ -14,21 +16,108 @@ function stubFetch(body: unknown) {
   return () => { globalThis.fetch = original; };
 }
 
-test("items render as compact numbered text with dates and indented excerpts", () => {
-  const text = renderPayload({
+test("items render as compact numbered text with dates, inline meta, and indented excerpts", () => {
+  const legacyDefault = renderPayload({
     items: [
       { title: "First", url: "https://a.example/1", text: "alpha\nbeta", date: "2026-09-30" },
       { title: "", url: "https://b.example/2", text: "" },
     ],
   });
-  assert.equal(text, [
+  assert.equal(legacyDefault, [
     "1. First (2026-09-30)",
     "   https://a.example/1",
     "   alpha",
     "   beta",
     "2. https://b.example/2",
   ].join("\n"));
+
+  const compact = renderPayload({
+    items: [
+      {
+        title: "First Paper",
+        url: "https://arxiv.org/pdf/2601.00001.pdf",
+        siteName: "arXiv",
+        author: "A. Researcher",
+        text: "alpha\nbeta",
+        date: "2026-09-30",
+        contentType: "pdf",
+      },
+      {
+        title: "Docs Guide",
+        url: "https://stripe.com/docs/api",
+        siteName: "Stripe",
+        text: "Guide excerpt",
+        date: "2026-10-01",
+      },
+      { title: "", url: "https://b.example/2", text: "" },
+    ],
+  }, { compactMeta: true });
+  assert.equal(compact, [
+    "1. First Paper [PDF]",
+    "   https://arxiv.org/pdf/2601.00001.pdf · A. Researcher · 2026-09-30",
+    "   alpha",
+    "   beta",
+    "2. Docs Guide",
+    "   https://stripe.com/docs/api · 2026-10-01",
+    "   Guide excerpt",
+    "3. https://b.example/2",
+  ].join("\n"));
   assert.equal(renderPayload({ items: [] }), "No results.");
+});
+
+test("renderPayload enforces exception-only inline badges, suppresses redundant siteName, and renders also/output/images", () => {
+  const text = renderPayload({
+    items: [
+      {
+        title: "Normal Verified Hit",
+        url: "https://docs.example.com/ok",
+        siteName: "Example Docs",
+        author: "Jane Doe",
+        date: "2026-10-10",
+        dateWindow: "within",
+        quoteMatch: "matched",
+        foundBy: ["brave"],
+        hits: [{ provider: "brave", index: "brave", rank: 1, url: "https://docs.example.com/ok" }],
+        text: "Clean body",
+      },
+      {
+        title: "Corroborated Outlier",
+        url: "https://news.other.org/post",
+        siteName: "Tech Journal",
+        date: "2025-01-01",
+        dateWindow: "outside",
+        quoteMatch: "unverified",
+        foundBy: ["parallel", "brave"],
+        hits: [
+          { provider: "parallel", index: "parallel", rank: 1, url: "https://news.other.org/post" },
+          { provider: "brave", index: "brave", rank: 2, url: "https://news.other.org/post" },
+        ],
+        also: [{ label: "v24.17.0", url: "https://news.other.org/v24.17.0/post" }],
+        images: [{ url: "https://cdn.other.org/fig1.png" }],
+        text: "Body text",
+      },
+      {
+        title: "Undated Entry",
+        url: "https://undated.example/p",
+        dateWindow: "unknown",
+        text: "No date",
+      },
+    ],
+    output: { structured: "x".repeat(400) },
+  }, { compactMeta: true, maxOutputChars: 80 });
+
+  // Normal states produce zero noisy labels; single-source foundBy is suppressed.
+  assert.doesNotMatch(text, /within window/);
+  assert.doesNotMatch(text, /quotes in provider/);
+  assert.doesNotMatch(text, /found by:/);
+  // siteName "Tech Journal" kept (does not match hostname/title), "Example Docs" suppressed for docs.example.com.
+  assert.match(text, /https:\/\/docs\.example\.com\/ok · Jane Doe · 2026-10-10\n/);
+  assert.match(text, /https:\/\/news\.other\.org\/post · Tech Journal · 2025-01-01 \[outside window\] \[quote unverified\] \[corroborated: parallel, brave\]/);
+  assert.match(text, /   also: v24\.17\.0 \(https:\/\/news\.other\.org\/v24\.17\.0\/post\)/);
+  assert.match(text, /   images: https:\/\/cdn\.other\.org\/fig1\.png/);
+  assert.match(text, /https:\/\/undated\.example\/p \[undated\]/);
+  assert.match(text, /Output:\n\{"structured":"x+/);
+  assert.ok(text.split("Output:\n")[1]!.length <= 84);
 });
 
 test("image items keep original URL, thumbnail, dimensions and source page", () => {
@@ -44,13 +133,83 @@ test("image items keep original URL, thumbnail, dimensions and source page", () 
   assert.match(text, /source: Site/);
 });
 
-test("Brave LLM Context renders grounding per source instead of dumping JSON", () => {
+test("Brave LLM Context renders numbered grounding with cleanExcerpt and budget limits", () => {
   const text = renderPayload({
-    grounding: { generic: [{ url: "https://docs.example/a", title: "Docs", snippets: ["one", "two"] }] },
-    sources: { "https://docs.example/a": { title: "Docs", hostname: "docs.example", age: ["Monday", "2026-05-11", "351 days ago"] } },
-  });
-  assert.equal(text, "### Docs (docs.example, 2026-05-11)\nhttps://docs.example/a\n- one\n- two");
+    grounding: {
+      generic: [
+        {
+          url: "https://docs.example/a",
+          title: "Docs",
+          snippets: ["![img](https://x/a.png) See [Python](https://en.wikipedia.org/wiki/Python_(programming_language))", "two"],
+        },
+        {
+          url: "https://docs.example/b",
+          title: "Second",
+          snippets: ["Should be capped when limit=1"],
+        },
+      ],
+    },
+    sources: {
+      "https://docs.example/a": { title: "Docs", hostname: "docs.example", age: ["Monday", "2026-05-11", "351 days ago"] },
+      "https://docs.example/b": { title: "Second", hostname: "docs.example" },
+    },
+  }, { limit: 1 });
+  assert.equal(text, [
+    "1. Docs",
+    "   https://docs.example/a · 2026-05-11",
+    "   - See Python",
+    "   - two",
+  ].join("\n"));
+
+  const budgeted = renderPayload({
+    grounding: {
+      generic: [{
+        url: "https://docs.example/long",
+        title: "Long",
+        snippets: [`${"Intro words. ".repeat(10)}SQLite WAL checkpoint latency details.${" Trailing filler.".repeat(10)}`],
+      }],
+    },
+    sources: {},
+  }, { maxCharsPerItem: 90, query: "SQLite WAL checkpoint" });
+  assert.match(budgeted, /SQLite WAL checkpoint/);
+  assert.ok(budgeted.length < 180);
   assert.equal(renderPayload({ grounding: { generic: [] } }), "No grounding results.");
+});
+
+test("renderStatusSummary and renderProbeSummary produce concise structured summaries", () => {
+  const statusText = renderStatusSummary({
+    profile: "curated",
+    routing: { preset: "quality" },
+    toolCount: 14,
+    cache: { entries: 42 },
+    providers: [
+      {
+        name: "brave",
+        enabled: true,
+        auto: ["search", "images"],
+        latencyMs: 320,
+        rotation: { keyCount: 2, healthy: 1, cooldown: 1, remaining: 500, quotaUnit: "credits" },
+      },
+      { name: "doubao", enabled: false, auto: [], rotation: { keyCount: 0 } },
+    ],
+    warnings: ["keenable: allowance refresh unavailable"],
+  });
+  assert.match(statusText, /Status \(profile=curated, preset=quality, tools=14, cache=42 entries\)/);
+  assert.match(statusText, /- brave: auto=\[search,images\] \| keys=1\/2 ok, 1 cooldown \| balance=500 credits \| 320ms/);
+  assert.match(statusText, /- doubao: disabled/);
+  assert.match(statusText, /Warnings: keenable: allowance refresh unavailable/);
+
+  const probeText = renderProbeSummary({
+    provider: "brave",
+    tool: "brave_web_search",
+    attempts: [
+      { slot: 0, masked: "BSA1••••9999", ok: true, status: 200, latencyMs: 145 },
+      { slot: 1, masked: "BSA2••••8888", ok: false, status: 401, latencyMs: 90, error: "invalid key" },
+    ],
+  });
+  assert.match(probeText, /Probe brave\/brave_web_search: 1\/2 ok/);
+  assert.match(probeText, /- slot=0 \(BSA1••••9999\): ok \(200\) 145ms/);
+  assert.match(probeText, /- slot=1 \(BSA2••••8888\): error \(401\) 90ms — invalid key/);
 });
 
 test("a Grok answer renders text followed by de-duplicated sources", () => {
@@ -104,7 +263,7 @@ test("search adapters keep publication dates and Brave text is cleaned", async (
   } finally { restore(); }
 });
 
-test("canonical URLs preserve origins, document paths and SPA routes while ignoring tracking and ordinary anchors", () => {
+test("canonical URLs and dedupeUrlKey handle tracking params, http/https, trailing slashes, and percent case", () => {
   assert.equal(canonicalUrl("https://www.Example.com/a/?utm_source=x&b=2&a=1#frag"), "https://www.example.com/a/?a=1&b=2");
   assert.equal(canonicalUrl("http://example.com/a"), "http://example.com/a");
   assert.equal(canonicalUrl("https://docs.example.com/guide/intro.md"), "https://docs.example.com/guide/intro.md");
@@ -112,20 +271,30 @@ test("canonical URLs preserve origins, document paths and SPA routes while ignor
   assert.equal(canonicalUrl("https://docs.example.com/guide/index.html"), "https://docs.example.com/guide/index.html");
   assert.notEqual(canonicalUrl("https://example.com/#/v1"), canonicalUrl("https://example.com/#/v2"));
   assert.equal(canonicalUrl("not a url"), "not a url");
+
+  // Expanded tracking parameter stripping (si, igshid, gbraid, wbraid, twclid, spm_id_from, ved, ei).
+  assert.equal(
+    canonicalUrl("https://youtu.be/abc?si=123&igshid=456&gbraid=1&wbraid=2&twclid=3&spm_id_from=4&ved=5&ei=6&t=42"),
+    "https://youtu.be/abc?t=42",
+  );
+  // dedupeUrlKey merges http/https, strips non-root trailing slashes, and uppercases %xx escapes.
+  assert.equal(dedupeUrlKey("http://example.com/docs/a%2fb/"), dedupeUrlKey("https://example.com/docs/a%2Fb"));
+  assert.equal(dedupeUrlKey("http://example.com/"), dedupeUrlKey("https://example.com/"));
+  assert.notEqual(dedupeUrlKey("https://example.com:8443/docs"), dedupeUrlKey("https://example.com/docs"));
 });
 
-test("dedupeItems preserves Markdown and selects a complete hit for tracking variants", () => {
+test("dedupeItems preserves Markdown, merges http/https preferring HTTPS URL, and picks richer hits", () => {
   const deduped = dedupeItems([
     { title: "Spec", url: "https://modelcontextprotocol.io/specification/2025-11-25.md", text: "short" },
-    { title: "Tracked", url: "https://modelcontextprotocol.io/specification/2025-11-25?utm_source=test", text: "short" },
-    { title: "Spec Full", url: "https://modelcontextprotocol.io/specification/2025-11-25", text: "much richer excerpt from the canonical page", date: "2025-11-25" },
+    { title: "Tracked", url: "http://modelcontextprotocol.io/specification/2025-11-25/?utm_source=test", text: "much richer excerpt from http copy" },
+    { title: "Spec Full", url: "https://modelcontextprotocol.io/specification/2025-11-25", text: "tiny", date: "2025-11-25" },
     { title: "Other", url: "https://example.com/other", text: "other" },
   ]);
   assert.equal(deduped.length, 3);
   assert.equal(deduped[0]?.text, "short");
+  // Retains original HTTPS citation URL even when the HTTP hit had the richer excerpt.
   assert.equal(deduped[1]?.url, "https://modelcontextprotocol.io/specification/2025-11-25");
-  assert.equal(deduped[1]?.text, "much richer excerpt from the canonical page");
-  assert.equal(deduped[1]?.date, "2025-11-25");
+  assert.equal(deduped[1]?.text, "much richer excerpt from http copy");
 });
 
 test("renderPayload caps per-item excerpt length when maxCharsPerItem is set", () => {
@@ -182,12 +351,12 @@ test("extractUpstreamSearchItems normalizes Exa text blocks and JSON search payl
   assert.equal(extractUpstreamSearchItems("web_fetch_exa", { content: [{ type: "text", text: "Title: X\nURL: https://x.com" }] }), undefined);
 });
 
-test("merged results put corroborated URLs first, then interleave by rank", () => {
+test("merged results put corroborated URLs first, backfill missing dates from sibling hits, and prefer HTTPS", () => {
   const merged = mergeItems([
     { provider: "brave", items: [
       { title: "B1", url: "https://one.example/", text: "short" },
       { title: "B2", url: "https://two.example/x", text: "b" },
-      { title: "B3", url: "https://shared.example/p?utm_source=a", text: "from brave, longer text here" },
+      { title: "B3", url: "http://shared.example/p/?utm_source=a", text: "from brave, longer text here" },
     ] },
     { provider: "parallel", items: [
       { title: "P1", url: "https://three.example/", text: "p" },
@@ -195,21 +364,44 @@ test("merged results put corroborated URLs first, then interleave by rank", () =
     ] },
   ], 4);
   assert.deepEqual(merged.map((item) => item.url), [
-    "https://shared.example/p?utm_source=a", "https://one.example/", "https://three.example/", "https://two.example/x",
+    "https://shared.example/p", "https://one.example/", "https://three.example/", "https://two.example/x",
   ]);
   assert.deepEqual(merged[0]?.foundBy, ["parallel", "brave"]);
   assert.equal(merged[0]?.text, "from brave, longer text here");
   assert.equal(merged[0]?.title, "B3");
-  assert.equal(merged[0]?.date, undefined);
+  assert.equal(merged[0]?.date, "2026-09-01");
+  assert.equal(merged[0]?.dateVia, "parallel");
   assert.equal(merged[0]?.excerptProvider, "brave");
   assert.deepEqual(merged[0]?.hits, [
     { provider: "parallel", index: "parallel", rank: 2, url: "https://shared.example/p", date: "2026-09-01" },
-    { provider: "brave", index: "brave", rank: 3, url: "https://shared.example/p?utm_source=a" },
+    { provider: "brave", index: "brave", rank: 3, url: "http://shared.example/p/?utm_source=a" },
   ]);
-  assert.match(renderPayload({ items: merged }), /found by: parallel, brave/);
+  const rendered = renderPayload({ items: merged });
+  assert.match(rendered, /\[corroborated: parallel, brave\]/);
+  assert.doesNotMatch(rendered, /found by:/);
 });
 
-test("shaping trims descriptions at natural boundaries and leaves schemas functionally intact", () => {
+test("foldNearDuplicates collapses same-site patch releases into also without losing URLs and skips exact mode", () => {
+  const items = [
+    { title: "SQLite | Node.js v24.13.1 Documentation", url: "https://nodejs.org/dist/v24.13.1/docs/api/sqlite.html", text: "v24.13" },
+    { title: "SQLite | Node.js v24.17.0 Documentation", url: "https://nodejs.org/dist/v24.17.0/docs/api/sqlite.html", text: "v24.17" },
+    { title: "SQLite | Node.js v20.1.0 Documentation", url: "https://nodejs.org/dist/v20.1.0/docs/api/sqlite.html", text: "v20" },
+  ];
+  const folded = foldNearDuplicates(items);
+  assert.equal(folded.length, 2);
+  assert.equal(folded[0]?.url, "https://nodejs.org/dist/v24.13.1/docs/api/sqlite.html");
+  assert.deepEqual(folded[0]?.also, [
+    { label: "v24.17.0", url: "https://nodejs.org/dist/v24.17.0/docs/api/sqlite.html" },
+  ]);
+  assert.equal(folded[1]?.url, "https://nodejs.org/dist/v20.1.0/docs/api/sqlite.html");
+  assert.equal(folded[1]?.also, undefined);
+
+  const exactUnfolded = foldNearDuplicates(items, { exact: true });
+  assert.equal(exactUnfolded.length, 3);
+  assert.equal(exactUnfolded[0]?.also, undefined);
+});
+
+test("shaping trims descriptions, collapses whitespace, and preserves critical trailing constraint sentences", () => {
   const paragraph = "First paragraph explains the tool.\n\n";
   const tool: Tool = {
     name: "t",
@@ -220,23 +412,38 @@ test("shaping trims descriptions at natural boundaries and leaves schemas functi
       properties: {
         mode: { type: "string", enum: ["a", "b"], default: "a", description: "d".repeat(500) },
         nested: { type: "object", properties: { deep: { type: "number", description: "e".repeat(500) } }, required: ["deep"] },
+        costly: {
+          type: "string",
+          description: "Controls   how   results   are   gathered   across   multiple   upstream   crawlers   with   detailed   heuristics. Extra background wording that fills space. Only supported on paid plans; max 20 items, costs 3 credits.",
+        },
       },
       required: ["mode"],
     } as Tool["inputSchema"],
   };
-  const shaped = shapeTool(tool, { maxDescriptionChars: 100, maxParamDescriptionChars: 50 });
+  const shaped = shapeTool(tool, { maxDescriptionChars: 100, maxParamDescriptionChars: 120 });
   assert.ok((shaped.description ?? "").length <= 102);
   assert.ok((shaped.description ?? "").startsWith("First paragraph explains the tool."));
-  const schema = shaped.inputSchema as unknown as { $schema?: string; properties: Record<string, { description: string; enum?: string[]; default?: string; properties?: Record<string, { description: string }> }>; required: string[] };
+  const schema = shaped.inputSchema as unknown as {
+    $schema?: string;
+    properties: Record<string, { description: string; enum?: string[]; default?: string; properties?: Record<string, { description: string }> }>;
+    required: string[];
+  };
   assert.equal("$schema" in schema, false);
   assert.deepEqual(schema.properties.mode?.enum, ["a", "b"]);
   assert.equal(schema.properties.mode?.default, "a");
-  assert.ok((schema.properties.mode?.description ?? "").length <= 52);
-  assert.ok((schema.properties.nested?.properties?.deep?.description ?? "").length <= 52);
+  assert.ok((schema.properties.mode?.description ?? "").length <= 122);
+  assert.ok((schema.properties.nested?.properties?.deep?.description ?? "").length <= 122);
+  assert.doesNotMatch(schema.properties.costly?.description ?? "", /\s{2,}/);
+  assert.match(schema.properties.costly?.description ?? "", /Only supported on paid plans; max 20 items, costs 3 credits\./);
+  assert.ok((schema.properties.costly?.description ?? "").length <= 122);
   assert.deepEqual(schema.required, ["mode"]);
   assert.equal(shapeTool(tool, {}, "override").description, "override");
   assert.equal(shapeTool(tool, { maxDescriptionChars: 0, maxParamDescriptionChars: 0 }).description, tool.description);
   assert.equal(trimText("short", 100), "short");
+  assert.match(
+    compactParamDescription("General overview of the option for everyday callers with lots of filler text here. Deprecated: must use v2 format instead.", 90),
+    /Deprecated: must use v2 format instead\./,
+  );
 });
 
 test("truncation keeps the route block, supports offset pagination and section extraction", () => {
@@ -318,14 +525,14 @@ test("family keys handle generic titles and major versions while evidence keeps 
   );
 });
 
-test("mergeItems ranks with RRF (k=20) and breaks ties deterministically by corroboration and first-seen order", () => {
+test("mergeItems ranks with RRF (k=60), favors highlights over raw verbosity, and breaks ties deterministically", () => {
   const fillers = (prefix: string, count: number) => Array.from({ length: count }, (_, idx) => ({
     title: `${prefix} filler ${idx}`,
     url: `https://${prefix}.example/filler-${idx}`,
     text: `${prefix} ${idx}`,
   }));
 
-  // #2 + #2 (2/22 = 0.0909) beats #1 + #8 (1/21 + 1/28 = 0.0833).
+  // #2 + #2 (2/62 = 0.03226) beats #1 + #8 (1/61 + 1/68 = 0.03110).
   const rrfOrder = mergeItems([
     {
       provider: "a",
@@ -348,34 +555,45 @@ test("mergeItems ranks with RRF (k=20) and breaks ties deterministically by corr
   assert.equal(rrfOrder[0]?.url, "https://shared.example/2-and-2");
   assert.equal(rrfOrder[1]?.url, "https://shared.example/1-and-8");
 
-  // Single #1 (1/21 = 0.0476) beats deep dual match #25 + #25 (2/45 = 0.0444),
-  // while exact RRF tie #22 + #22 (2/42 = 1/21) beats single #1 via foundBy.length DESC.
+  // Single #1 (1/61 = 0.01639) beats deep dual match #65 + #65 (2/125 = 0.01600),
+  // while exact RRF tie #62 + #62 (2/122 = 1/61) beats single #1 via foundBy.length DESC.
   const tieAndDeep = mergeItems([
     {
       provider: "p1",
       items: [
         { title: "Single First", url: "https://single.example/first", text: "p1-1" },
-        ...fillers("p1", 20),
-        { title: "Exact Tie Dual", url: "https://tie.example/rank22", text: "p1-22" },
+        ...fillers("p1", 60),
+        { title: "Exact Tie Dual", url: "https://tie.example/rank62", text: "p1-62" },
         ...fillers("p1b", 2),
-        { title: "Deep Dual", url: "https://deep.example/rank25", text: "p1-25" },
+        { title: "Deep Dual", url: "https://deep.example/rank65", text: "p1-65" },
       ],
     },
     {
       provider: "p2",
       items: [
         { title: "Single Second", url: "https://single.example/second", text: "p2-1" },
-        ...fillers("p2", 20),
-        { title: "Exact Tie Dual", url: "https://tie.example/rank22", text: "p2-22" },
+        ...fillers("p2", 60),
+        { title: "Exact Tie Dual", url: "https://tie.example/rank62", text: "p2-62" },
         ...fillers("p2b", 2),
-        { title: "Deep Dual", url: "https://deep.example/rank25", text: "p2-25" },
+        { title: "Deep Dual", url: "https://deep.example/rank65", text: "p2-65" },
       ],
     },
   ], 5);
-  assert.equal(tieAndDeep[0]?.url, "https://tie.example/rank22");
+  assert.equal(tieAndDeep[0]?.url, "https://tie.example/rank62");
   assert.equal(tieAndDeep[1]?.url, "https://single.example/first");
   assert.equal(tieAndDeep[2]?.url, "https://single.example/second");
-  assert.ok(tieAndDeep.findIndex((item) => item.url === "https://deep.example/rank25") === -1);
+  assert.ok(tieAndDeep.findIndex((item) => item.url === "https://deep.example/rank65") === -1);
+
+  // preferHit prefers a hit with highlights over a bloated raw text dump past the richness cap.
+  const highlighted = mergeItems([
+    { provider: "verbose", items: [{ title: "Doc", url: "https://doc.example/x", text: "v".repeat(10_000) }] },
+    {
+      provider: "exa",
+      items: [{ title: "Doc", url: "https://doc.example/x", text: "h".repeat(1_550), highlights: ["focused highlight"], date: "2026-10-01" }],
+    },
+  ], 2);
+  assert.equal(highlighted[0]?.excerptProvider, "exa");
+  assert.deepEqual(highlighted[0]?.highlights, ["focused highlight"]);
 });
 
 test("renderPayload deduplicates answer citations canonically and trims/dedupes warnings", () => {

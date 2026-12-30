@@ -6,11 +6,14 @@ export const DEFAULT_SHAPING: Required<ShapingConfig> = {
   maxParamDescriptionChars: 220,
 };
 
+const CONSTRAINT_SENTENCE_PATTERN = /\b(?:must|only|default|defaults?|deprecated|cost|costs?|credits?|max(?:imum)?|min(?:imum)?|limit|required|requires?|cannot|never|not\s+supported)\b/i;
+
 /**
  * Shrink what a tool costs in the model's context without touching what it
  * accepts: descriptions are trimmed at a paragraph or sentence boundary, and
- * per-parameter descriptions are capped. Types, enums, defaults, and required
- * lists are left exactly as the upstream server defined them.
+ * per-parameter descriptions collapse whitespace while preserving critical
+ * constraint sentences (must/only/default/deprecated/cost/max). Types, enums,
+ * defaults, and required lists are left exactly as the upstream server defined them.
  */
 export function shapeTool(tool: Tool, shaping: ShapingConfig = {}, override?: string): Tool {
   const limits = { ...DEFAULT_SHAPING, ...shaping };
@@ -32,6 +35,70 @@ export function trimText(text: string, max: number): string {
   const sentence = Math.max(head.lastIndexOf(". "), head.lastIndexOf(".\n"), head.lastIndexOf("。"), head.lastIndexOf("！"), head.lastIndexOf("？"));
   const cut = paragraph > max * 0.5 ? paragraph : sentence > max * 0.5 ? sentence + 1 : head.lastIndexOf(" ") > max * 0.5 ? head.lastIndexOf(" ") : head.length;
   return `${safeSlice(head, 0, cut).trimEnd()} …`;
+}
+
+/**
+ * Compress a parameter description by collapsing whitespace first, then preserving
+ * trailing constraint sentences (must/only/default/deprecated/cost/max) so critical
+ * usage rules are never silently clipped off the tail.
+ */
+export function compactParamDescription(text: string, max: number): string {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  if (max <= 0 || collapsed.length <= max) return collapsed;
+
+  const sentences = collapsed
+    .split(/(?<=[.!?])\s+|(?<=[。！？])/)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean);
+
+  if (sentences.length <= 1) return trimText(collapsed, max);
+
+  // If plain trimming already keeps every constraint sentence, keep the natural prefix.
+  const plain = trimText(collapsed, max);
+  const constraintIndices: number[] = [];
+  for (let i = 0; i < sentences.length; i += 1) {
+    if (CONSTRAINT_SENTENCE_PATTERN.test(sentences[i]!)) constraintIndices.push(i);
+  }
+  if (!constraintIndices.length) return plain;
+
+  const droppedConstraints = constraintIndices.filter((idx) => !plain.includes(sentences[idx]!));
+  if (!droppedConstraints.length) return plain;
+
+  // Keep the most important dropped constraint sentences (prioritizing the last/most specific ones)
+  // alongside as much of the opening description as fits within `max`.
+  const reserved: string[] = [];
+  let reservedLen = 0;
+  // Reserve at least 35% of the budget for the opening context when available.
+  const constraintBudget = Math.max(Math.floor(max * 0.65), max - 40);
+  for (const idx of droppedConstraints) {
+    const sentence = sentences[idx]!;
+    const sep = reserved.length ? 1 : 0;
+    if (reservedLen + sep + sentence.length <= constraintBudget) {
+      reserved.push(sentence);
+      reservedLen += sep + sentence.length;
+    } else if (reserved.length === 0) {
+      const clipped = trimText(sentence, Math.max(10, constraintBudget - 2));
+      reserved.push(clipped);
+      reservedLen = clipped.length;
+      break;
+    }
+  }
+  if (!reserved.length) return plain;
+
+  const tail = reserved.join(" ");
+  const separator = " … ";
+  const headBudget = max - tail.length - separator.length;
+  if (headBudget < 16) {
+    return tail.length <= max ? tail : trimText(tail, max);
+  }
+  const lead = sentences[0]!;
+  if (lead.length <= headBudget) {
+    return `${lead}${separator}${tail}`;
+  }
+  const head = safeSlice(lead, 0, headBudget);
+  const space = head.lastIndexOf(" ");
+  const cut = space > headBudget * 0.5 ? space : head.length;
+  return `${safeSlice(head, 0, cut).trimEnd()}${separator}${tail}`;
 }
 
 /**
@@ -70,7 +137,7 @@ function capParamDescriptions(node: unknown, max: number, root = true): unknown 
   for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
     if (root && key === "$schema") continue;
     if (key === "description" && typeof value === "string") {
-      result[key] = trimText(value, max);
+      result[key] = compactParamDescription(value, max);
     } else if (DATA_KEYWORDS.has(key)) {
       // Never recurse into data keywords whose values are literal data, not schema.
       result[key] = value;

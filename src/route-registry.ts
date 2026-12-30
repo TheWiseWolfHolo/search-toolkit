@@ -1,6 +1,24 @@
 import type { KeylessPolicy } from "./config.js";
 import { PROVIDER_DEFINITIONS, type QueryLimitSpec } from "./providers/definitions.js";
-import type { AutoCandidate, AutoFreshness, AutoMode, AutoQuality, ChineseScript } from "./routes.js";
+import type { AutoCandidate, AutoFreshness, AutoMode, AutoQuality, ChineseScript, LangProfile } from "./routes.js";
+
+export interface ExplicitLanguage {
+  raw: string;
+  normalized: string;
+  base: string;
+  script?: ChineseScript;
+  region?: string;
+}
+
+export interface SearchCandidateDiagnostics {
+  droppedByQueryLimit: Array<{
+    name: string;
+    provider: string;
+    queryLength: number;
+    limit?: QueryLimitSpec;
+  }>;
+  queryTooLong: boolean;
+}
 
 export interface NormalizedSearchIntent {
   query: string;
@@ -9,6 +27,8 @@ export interface NormalizedSearchIntent {
   limit: number;
   requested: number;
   basePriceRequested: number;
+  langProfile: LangProfile;
+  explicitLanguage?: ExplicitLanguage | undefined;
   script: ChineseScript | undefined;
   zh: boolean;
   zhRegion: "CN" | "TW" | "HK";
@@ -19,7 +39,9 @@ export interface NormalizedSearchIntent {
   excludeHostsOnly: string[];
   hasDomains: boolean;
   domainFree: boolean;
+  hasPathInclude: boolean;
   hasPathExclude: boolean;
+  hasPathRules: boolean;
   hasMixedPathRules: boolean;
   freshness: AutoFreshness | undefined;
   publishedSince: string | undefined;
@@ -34,12 +56,10 @@ export interface NormalizedSearchIntent {
 export interface SearchToolSpec {
   readonly name: string;
   readonly provider: string;
-  readonly supportsPathRules?: boolean;
-  readonly supportsMixedIncludeExclude?: boolean;
-  readonly queryLimit?: QueryLimitSpec;
   readonly eligible?: (intent: NormalizedSearchIntent) => boolean;
   readonly buildArgs: (intent: NormalizedSearchIntent) => Record<string, unknown> | undefined;
   readonly isPeer?: (intent: NormalizedSearchIntent) => boolean;
+  readonly tierGroup?: (intent: NormalizedSearchIntent) => string;
 }
 
 export interface FetchToolSpec {
@@ -48,7 +68,7 @@ export interface FetchToolSpec {
   readonly nativeBatch?: boolean;
   readonly buildSingleArgs: (url: string, quality: AutoQuality, maxChars: number) => Record<string, unknown>;
   readonly buildBatchArgs?: (urls: string[], quality: AutoQuality, maxChars: number) => Record<string, unknown>;
-  readonly isPeer?: (quality: AutoQuality, keylessPolicy: KeylessPolicy) => boolean;
+  readonly isPeer?: (quality: AutoQuality) => boolean;
 }
 
 function queryWithSiteOperators(query: string, include: string[], exclude: string[]): string {
@@ -67,26 +87,50 @@ function deepseekOperatorQuery(query: string, include: string[], exclude: string
 
 function braveLangFor(intent: NormalizedSearchIntent): Record<string, unknown> {
   if (intent.script === "zh-hant") return { searchLang: "zh-hant", country: intent.zhRegion };
-  if (intent.script === "zh-hans") return { searchLang: "zh-hans", country: "CN" };
+  if (intent.script === "zh-hans") return { searchLang: "zh-hans", country: intent.zhRegion };
+  if (intent.explicitLanguage) {
+    return {
+      searchLang: intent.explicitLanguage.base,
+      ...(intent.explicitLanguage.region ? { country: intent.explicitLanguage.region } : {}),
+    };
+  }
   return {};
 }
 
 function serperLangFor(intent: NormalizedSearchIntent): Record<string, unknown> {
   if (intent.script === "zh-hant") return { gl: intent.zhRegion.toLowerCase(), hl: intent.zhRegion === "HK" ? "zh-hk" : "zh-tw" };
-  if (intent.script === "zh-hans") return { gl: "cn", hl: "zh-cn" };
+  if (intent.script === "zh-hans") return { gl: intent.zhRegion.toLowerCase(), hl: "zh-cn" };
+  if (intent.explicitLanguage) {
+    return {
+      hl: intent.explicitLanguage.base,
+      ...(intent.explicitLanguage.region ? { gl: intent.explicitLanguage.region.toLowerCase() } : {}),
+    };
+  }
   return {};
 }
 
 function youLangFor(intent: NormalizedSearchIntent): Record<string, unknown> {
   if (intent.script === "zh-hant") return { language: "zh-hant", country: intent.zhRegion };
-  if (intent.script === "zh-hans") return { language: "zh-hans", country: "CN" };
+  if (intent.script === "zh-hans") return { language: "zh-hans", country: intent.zhRegion };
+  if (intent.explicitLanguage) {
+    return {
+      language: intent.explicitLanguage.normalized,
+      ...(intent.explicitLanguage.region ? { country: intent.explicitLanguage.region } : {}),
+    };
+  }
   return {};
 }
 
 function tavilyLangFor(intent: NormalizedSearchIntent): Record<string, unknown> {
   if (intent.script === "zh-hant") return { language: "zh-tw" };
   if (intent.script === "zh-hans") return { language: "zh-cn" };
+  if (intent.explicitLanguage) return { language: intent.explicitLanguage.base };
   return {};
+}
+
+function isoLanguageFor(intent: NormalizedSearchIntent): string | undefined {
+  if (intent.zh) return "zh";
+  return intent.explicitLanguage?.base;
 }
 
 function braveFreshnessFor(f: AutoFreshness | undefined): string | undefined {
@@ -106,7 +150,7 @@ function effectiveQueryForLimit(name: string, args: Record<string, unknown>): st
   return languages.length ? `${query} lang:${languages.join(",")}`.trim() : query;
 }
 
-export function fitsQueryLimit(name: string, query: string): boolean {
+export function queryLimitFor(name: string): QueryLimitSpec | undefined {
   const providerPrefix = name.split("_")[0] ?? "";
   let limit: QueryLimitSpec | undefined;
   for (const def of Object.values(PROVIDER_DEFINITIONS)) {
@@ -115,6 +159,11 @@ export function fitsQueryLimit(name: string, query: string): boolean {
     if (limits[name]) { limit = limits[name]; break; }
     if (!limit && limits[providerPrefix]) limit = limits[providerPrefix];
   }
+  return limit;
+}
+
+export function fitsQueryLimit(name: string, query: string): boolean {
+  const limit = queryLimitFor(name);
   if (!limit) return true;
   if (limit.codePoints !== undefined && Array.from(query).length > limit.codePoints) return false;
   if (limit.chars !== undefined && query.length > limit.chars) return false;
@@ -151,13 +200,24 @@ function exaCodeDomains(intent: NormalizedSearchIntent): string[] | undefined {
   return ["github.com"];
 }
 
-/** Declarative catalog of every automatic search tool and how it maps a NormalizedSearchIntent to native wire args. */
+function defaultSearchTierGroup(intent: NormalizedSearchIntent): string {
+  if (intent.quality === "max") return `search:${intent.mode}:max`;
+  return `search:${intent.mode}:balanced`;
+}
+
+/**
+ * Declarative catalog of every automatic search tool and how it maps a NormalizedSearchIntent to native wire args.
+ * Domain filter and query limit capabilities live solely in PROVIDER_DEFINITIONS (single source of truth).
+ */
 export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   keenable_search: {
     name: "keenable_search",
     provider: "keenable",
     eligible: (intent) => intent.includeDomains.length <= 1,
-    isPeer: (intent) => intent.includeDomains.length <= 1 && !intent.hasPathExclude,
+    isPeer: (intent) => intent.quality === "balanced"
+      && ((intent.mode === "general" && !intent.comparison && !intent.zh && !intent.freshness) || intent.mode === "current")
+      && intent.includeDomains.length <= 1
+      && !intent.hasPathRules,
     buildArgs: (intent) => {
       const mode = intent.mode === "current" ? "realtime" : "pro";
       const snippetMaxLength = intent.maxCharsPerResult !== undefined
@@ -178,8 +238,6 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   exa_search: {
     name: "exa_search",
     provider: "exa",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => {
       if (intent.mode === "exact") return !intent.zh && intent.quoted.length > 0;
       if (intent.mode === "general" && intent.zh && intent.quality !== "max") return false;
@@ -223,8 +281,6 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   exa_web_search_advanced_exa: {
     name: "exa_web_search_advanced_exa",
     provider: "exa",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => {
       if (intent.mode === "exact") return !intent.zh && intent.quoted.length > 0;
       if (intent.mode === "general" && intent.zh && intent.quality !== "max") return false;
@@ -264,8 +320,6 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   exa_web_search_exa: {
     name: "exa_web_search_exa",
     provider: "exa",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => intent.mode === "scholar" && intent.quality === "max" && !intent.publishedSince,
     buildArgs: (intent) => ({
       query: intent.hasDomains ? queryWithSiteOperators(intent.query, intent.includeDomains, intent.excludeDomains) : intent.query,
@@ -276,8 +330,6 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   parallel_search: {
     name: "parallel_search",
     provider: "parallel",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
     buildArgs: (intent) => {
       const args: Record<string, unknown> = {
         query: intent.query,
@@ -294,9 +346,8 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   perplexity_search: {
     name: "perplexity_search",
     provider: "perplexity",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
     buildArgs: (intent) => {
+      const lang = isoLanguageFor(intent);
       const args: Record<string, unknown> = {
         query: intent.query,
         limit: intent.basePriceRequested,
@@ -305,7 +356,7 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
       if (intent.includeDomains.length) args.includeDomains = intent.includeDomains;
       if (intent.excludeDomains.length) args.excludeDomains = intent.excludeDomains;
       if (intent.freshness) args.recency = intent.freshness;
-      if (intent.zh) args.languages = ["zh"];
+      if (lang) args.languages = [lang];
       if (intent.maxCharsPerResult !== undefined) {
         args.maxTokensPerPage = Math.max(256, Math.round(intent.maxCharsPerResult / 4));
       }
@@ -322,13 +373,16 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
       return true;
     },
     buildArgs: (intent) => {
+      const lang = isoLanguageFor(intent);
       const args: Record<string, unknown> = {
         query: intent.query,
         limit: intent.requested,
         resultType: "dynamic",
         highlightMaxTokens: intent.quality === "max" ? 600 : 300,
       };
-      if (intent.zh && (intent.mode === "general" || intent.mode === "official")) args.language = ["zh"];
+      if (lang && (intent.explicitLanguage || intent.mode === "general" || intent.mode === "official")) {
+        args.language = [lang];
+      }
       if (intent.includeHosts.length) args.includeDomains = intent.includeHosts;
       if (intent.excludeHostsOnly.length) args.excludeDomains = intent.excludeHostsOnly;
       if (intent.freshness) args.freshness = intent.freshness;
@@ -341,11 +395,12 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
     eligible: (intent) => intent.mode === "current"
       && ![...intent.includeHosts, ...intent.excludeHostsOnly].some((host) => host.length > 60),
     buildArgs: (intent) => {
+      const lang = isoLanguageFor(intent);
       const args: Record<string, unknown> = {
         query: intent.query,
         limit: intent.requested,
         ...(intent.freshness ? { freshness: intent.freshness } : {}),
-        ...(intent.zh ? { language: ["zh"] } : {}),
+        ...(lang ? { language: [lang] } : {}),
       };
       if (intent.includeHosts.length) args.includeDomains = intent.includeHosts;
       if (intent.excludeHostsOnly.length) args.excludeDomains = intent.excludeHostsOnly;
@@ -355,14 +410,17 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   brave_web_search: {
     name: "brave_web_search",
     provider: "brave",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => intent.mode !== "current" && intent.mode !== "context" && intent.mode !== "scholar",
-    isPeer: (intent) => intent.mode === "general" && !intent.comparison && !intent.zh && !intent.freshness && intent.domainFree,
+    isPeer: (intent) => intent.quality === "balanced"
+      && intent.mode === "general"
+      && !intent.comparison
+      && !intent.zh
+      && !intent.freshness
+      && intent.domainFree,
     buildArgs: (intent) => ({
       query: intent.hasDomains ? queryWithSiteOperators(intent.query, intent.includeDomains, intent.excludeDomains) : intent.query,
       limit: intent.requested,
-      ...(intent.zh || intent.mode === "code" ? braveLangFor(intent) : {}),
+      ...(intent.zh || intent.explicitLanguage || intent.mode === "code" ? braveLangFor(intent) : {}),
       ...(intent.quality === "max" ? { extraSnippets: true } : {}),
       ...(intent.freshness ? { freshness: braveFreshnessFor(intent.freshness) } : {}),
     }),
@@ -370,8 +428,6 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   brave_news_search: {
     name: "brave_news_search",
     provider: "brave",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => intent.mode === "current",
     buildArgs: (intent) => ({
       query: intent.hasDomains ? queryWithSiteOperators(intent.query, intent.includeDomains, intent.excludeDomains) : intent.query,
@@ -384,8 +440,6 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   brave_llm_context: {
     name: "brave_llm_context",
     provider: "brave",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => intent.mode === "context",
     buildArgs: (intent) => ({
       query: intent.hasDomains ? queryWithSiteOperators(intent.query, intent.includeDomains, intent.excludeDomains) : intent.query,
@@ -398,21 +452,17 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   serper_search: {
     name: "serper_search",
     provider: "serper",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => intent.mode !== "current" && intent.mode !== "context" && intent.mode !== "scholar",
     buildArgs: (intent) => ({
       query: intent.hasDomains ? queryWithSiteOperators(intent.query, intent.includeDomains, intent.excludeDomains) : intent.query,
       limit: intent.basePriceRequested,
-      ...(intent.zh || intent.mode === "code" ? serperLangFor(intent) : {}),
+      ...(intent.zh || intent.explicitLanguage || intent.mode === "code" ? serperLangFor(intent) : {}),
       ...(intent.freshness ? { tbs: serperFreshnessFor(intent.freshness) } : {}),
     }),
   },
   serper_news: {
     name: "serper_news",
     provider: "serper",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => intent.mode === "current",
     buildArgs: (intent) => ({
       query: intent.hasDomains ? queryWithSiteOperators(intent.query, intent.includeDomains, intent.excludeDomains) : intent.query,
@@ -424,9 +474,8 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   serper_scholar: {
     name: "serper_scholar",
     provider: "serper",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
-    eligible: (intent) => intent.mode === "scholar",
+    // Google Scholar through Serper does not support tbs/date-window filtering.
+    eligible: (intent) => intent.mode === "scholar" && !intent.freshness,
     buildArgs: (intent) => ({
       query: intent.hasDomains ? queryWithSiteOperators(intent.query, intent.includeDomains, intent.excludeDomains) : intent.query,
       limit: intent.basePriceRequested,
@@ -461,13 +510,14 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   tavily_search: {
     name: "tavily_search",
     provider: "tavily",
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => {
       if (intent.mode === "exact" && intent.zh) return false;
       if (intent.mode === "official" || intent.mode === "scholar") return false;
       return true;
     },
-    isPeer: (intent) => (intent.mode === "code" || intent.mode === "current") && intent.domainFree,
+    isPeer: (intent) => intent.quality === "balanced"
+      && (intent.mode === "code" || intent.mode === "current")
+      && intent.domainFree,
     buildArgs: (intent) => {
       const searchDepth = intent.quality === "max" ? "advanced" : "basic";
       const args: Record<string, unknown> = {
@@ -484,7 +534,7 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
         Object.assign(args, tavilyLangFor(intent));
       } else {
         if (intent.freshness) args.timeRange = intent.freshness;
-        if (intent.mode === "general") Object.assign(args, tavilyLangFor(intent));
+        if (intent.mode === "general" || intent.explicitLanguage) Object.assign(args, tavilyLangFor(intent));
       }
       return args;
     },
@@ -492,13 +542,14 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   tavily_tavily_search: {
     name: "tavily_tavily_search",
     provider: "tavily",
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => {
       if (intent.mode === "exact" && intent.zh) return false;
       if (intent.mode === "official" || intent.mode === "scholar") return false;
       return true;
     },
-    isPeer: (intent) => (intent.mode === "code" || intent.mode === "current") && intent.domainFree,
+    isPeer: (intent) => intent.quality === "balanced"
+      && (intent.mode === "code" || intent.mode === "current")
+      && intent.domainFree,
     buildArgs: (intent) => {
       const searchDepth = intent.quality === "max" ? "advanced" : "basic";
       const args: Record<string, unknown> = {
@@ -581,33 +632,34 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   deepseek_search: {
     name: "deepseek_search",
     provider: "deepseek",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => intent.mode !== "scholar",
-    buildArgs: (intent) => ({
-      query: deepseekOperatorQuery(intent.query, intent.includeDomains, intent.excludeDomains, intent.publishedSince),
-      limit: intent.requested,
-      ...(intent.quality === "max" ? { needContent: true } : {}),
-      ...(intent.zh ? { languages: ["zh"] } : {}),
-    }),
+    buildArgs: (intent) => {
+      const lang = isoLanguageFor(intent);
+      return {
+        query: deepseekOperatorQuery(intent.query, intent.includeDomains, intent.excludeDomains, intent.publishedSince),
+        limit: intent.requested,
+        ...(intent.quality === "max" ? { needContent: true } : {}),
+        ...(lang ? { languages: [lang] } : {}),
+      };
+    },
   },
   vercel_deepseek_search: {
     name: "vercel_deepseek_search",
     provider: "vercel_gateway",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => intent.mode !== "scholar",
-    buildArgs: (intent) => ({
-      query: deepseekOperatorQuery(intent.query, intent.includeDomains, intent.excludeDomains, intent.publishedSince),
-      limit: intent.requested,
-      ...(intent.quality === "max" ? { needContent: true } : {}),
-      ...(intent.zh ? { languages: ["zh"] } : {}),
-    }),
+    buildArgs: (intent) => {
+      const lang = isoLanguageFor(intent);
+      return {
+        query: deepseekOperatorQuery(intent.query, intent.includeDomains, intent.excludeDomains, intent.publishedSince),
+        limit: intent.requested,
+        ...(intent.quality === "max" ? { needContent: true } : {}),
+        ...(lang ? { languages: [lang] } : {}),
+      };
+    },
   },
   querit_search: {
     name: "querit_search",
     provider: "querit",
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => intent.mode === "general" || intent.mode === "code",
     buildArgs: (intent) => {
       const args: Record<string, unknown> = {
@@ -625,8 +677,6 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
   vercel_parallel_fast: {
     name: "vercel_parallel_fast",
     provider: "vercel_gateway",
-    supportsPathRules: true,
-    supportsMixedIncludeExclude: true,
     eligible: (intent) => intent.mode === "general" || (intent.mode === "official" && !intent.zh) || intent.mode === "scholar" || intent.mode === "code",
     buildArgs: (intent) => {
       const args: Record<string, unknown> = {
@@ -646,13 +696,16 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
     eligible: (intent) => intent.domainFree && intent.limit <= 10 && intent.query.length <= 400
       && intent.mode !== "context" && intent.mode !== "code"
       && !(intent.mode === "scholar" && intent.freshness),
-    buildArgs: (intent) => ({
-      query: intent.query,
-      limit: intent.limit,
-      ...(intent.zh ? { language: "zh" } : {}),
-      ...(intent.mode === "current" ? { domainType: "news" } : intent.mode === "scholar" ? { domainType: "research_paper" } : {}),
-      ...(intent.freshness ? { recencyMinutes: intent.windowSeconds! / 60 } : {}),
-    }),
+    buildArgs: (intent) => {
+      const lang = isoLanguageFor(intent);
+      return {
+        query: intent.query,
+        limit: intent.limit,
+        ...(lang ? { language: lang } : {}),
+        ...(intent.mode === "current" ? { domainType: "news" } : intent.mode === "scholar" ? { domainType: "research_paper" } : {}),
+        ...(intent.freshness ? { recencyMinutes: intent.windowSeconds! / 60 } : {}),
+      };
+    },
   },
   monid_tinyfish_search: {
     name: "monid_tinyfish_search",
@@ -660,13 +713,16 @@ export const SEARCH_TOOL_SPECS: Readonly<Record<string, SearchToolSpec>> = {
     eligible: (intent) => intent.domainFree && intent.limit <= 10 && intent.query.length <= 400
       && intent.mode !== "context" && intent.mode !== "code"
       && !(intent.mode === "scholar" && intent.freshness),
-    buildArgs: (intent) => ({
-      query: intent.query,
-      limit: intent.limit,
-      ...(intent.zh ? { language: "zh" } : {}),
-      ...(intent.mode === "current" ? { domainType: "news" } : intent.mode === "scholar" ? { domainType: "research_paper" } : {}),
-      ...(intent.freshness ? { recencyMinutes: intent.windowSeconds! / 60 } : {}),
-    }),
+    buildArgs: (intent) => {
+      const lang = isoLanguageFor(intent);
+      return {
+        query: intent.query,
+        limit: intent.limit,
+        ...(lang ? { language: lang } : {}),
+        ...(intent.mode === "current" ? { domainType: "news" } : intent.mode === "scholar" ? { domainType: "research_paper" } : {}),
+        ...(intent.freshness ? { recencyMinutes: intent.windowSeconds! / 60 } : {}),
+      };
+    },
   },
 };
 
@@ -735,7 +791,7 @@ export function selectSearchOrder(intent: NormalizedSearchIntent): string[] {
         ? [
             "exa_search", "exa_web_search_advanced_exa", "keenable_search", "parallel_search",
             "octen_search", "firecrawl_research_search_papers", "perplexity_search",
-            "you_search", "serper_scholar", "vercel_parallel_fast",
+            "you_search", "vercel_parallel_fast",
           ]
         : [
             "parallel_search", "octen_search", "firecrawl_research_search_papers", "serper_scholar",
@@ -787,7 +843,14 @@ export function selectSearchOrder(intent: NormalizedSearchIntent): string[] {
   }
 }
 
-export function buildSearchCandidates(intent: NormalizedSearchIntent): AutoCandidate[] {
+export function createSearchCandidateDiagnostics(): SearchCandidateDiagnostics {
+  return { droppedByQueryLimit: [], queryTooLong: false };
+}
+
+export function buildSearchCandidates(
+  intent: NormalizedSearchIntent,
+  diagnostics?: SearchCandidateDiagnostics,
+): AutoCandidate[] {
   const order = selectSearchOrder(intent);
   const built: AutoCandidate[] = [];
   for (const name of order) {
@@ -796,12 +859,31 @@ export function buildSearchCandidates(intent: NormalizedSearchIntent): AutoCandi
     if (spec.eligible && !spec.eligible(intent)) continue;
     const nativeArguments = spec.buildArgs(intent);
     if (!nativeArguments) continue;
-    if (!fitsQueryLimit(name, effectiveQueryForLimit(name, nativeArguments))) continue;
-    const candidate: AutoCandidate = { name, nativeArguments };
-    if (intent.keylessPolicy !== "prefer" && spec.isPeer?.(intent)) {
+    const effectiveQuery = effectiveQueryForLimit(name, nativeArguments);
+    if (!fitsQueryLimit(name, effectiveQuery)) {
+      if (diagnostics) {
+        const limit = queryLimitFor(name);
+        diagnostics.droppedByQueryLimit.push({
+          name,
+          provider: spec.provider,
+          queryLength: effectiveQuery.length,
+          ...(limit ? { limit } : {}),
+        });
+      }
+      continue;
+    }
+    const candidate: AutoCandidate = {
+      name,
+      nativeArguments,
+      tierGroup: spec.tierGroup?.(intent) ?? defaultSearchTierGroup(intent),
+    };
+    if (spec.isPeer?.(intent)) {
       candidate.peer = true;
     }
     built.push(candidate);
+  }
+  if (diagnostics) {
+    diagnostics.queryTooLong = built.length === 0 && diagnostics.droppedByQueryLimit.length > 0;
   }
   return built;
 }
@@ -827,7 +909,7 @@ export const FETCH_TOOL_SPECS: Readonly<Record<string, FetchToolSpec>> = {
       maxChars,
       ...(quality === "max" ? { maxAgeHours: 0 } : {}),
     }),
-    isPeer: (quality, keylessPolicy) => quality === "balanced" && keylessPolicy !== "prefer",
+    isPeer: (quality) => quality === "balanced",
   },
   parallel_extract: {
     name: "parallel_extract",
@@ -865,13 +947,13 @@ export const FETCH_TOOL_SPECS: Readonly<Record<string, FetchToolSpec>> = {
     name: "firecrawl_scrape",
     provider: "firecrawl",
     buildSingleArgs: (url) => ({ url, formats: ["markdown"], onlyMainContent: true }),
-    isPeer: (quality, keylessPolicy) => quality === "balanced" && keylessPolicy !== "prefer",
+    isPeer: (quality) => quality === "balanced",
   },
   firecrawl_firecrawl_scrape: {
     name: "firecrawl_firecrawl_scrape",
     provider: "firecrawl",
     buildSingleArgs: (url) => ({ url, formats: ["markdown"], onlyMainContent: true }),
-    isPeer: (quality, keylessPolicy) => quality === "balanced" && keylessPolicy !== "prefer",
+    isPeer: (quality) => quality === "balanced",
   },
   exa_contents: {
     name: "exa_contents",
@@ -995,6 +1077,13 @@ export const FETCH_TOOL_SPECS: Readonly<Record<string, FetchToolSpec>> = {
   },
 };
 
+const KEYLESS_FETCH_TOOL_SET = new Set([
+  "parallel_mcp_web_fetch",
+  "firecrawl_mcp_firecrawl_scrape",
+  "tavily_keyless_fetch",
+  "you_mcp_you_extract",
+]);
+
 export function selectFetchOrder(
   quality: AutoQuality,
   keyless: ReadonlySet<string> | undefined,
@@ -1087,20 +1176,24 @@ export function buildFetchCandidates(
   keylessPolicy: KeylessPolicy,
 ): AutoCandidate[] {
   const order = selectFetchOrder(quality, keyless, keylessPolicy);
+  const hasPrependedKeyless = quality === "balanced" && keylessPolicy === "prefer"
+    && order.some((name) => KEYLESS_FETCH_TOOL_SET.has(name));
   const candidates: AutoCandidate[] = [];
   for (const name of order) {
     const spec = FETCH_TOOL_SPECS[name];
     if (!spec) continue;
+    const isKeyless = KEYLESS_FETCH_TOOL_SET.has(name) || name === "direct_markdown_fetch";
     const candidate: AutoCandidate = {
       name,
       nativeArguments: spec.buildSingleArgs(url, quality, maxChars),
+      tierGroup: isKeyless ? "keyless" : `fetch:${quality}`,
       ...(spec.nativeBatch && spec.buildBatchArgs
         ? {
             nativeBatch: true,
             batchArguments: (urls: string[]) => spec.buildBatchArgs!(urls, quality, maxChars),
           }
         : {}),
-      ...(spec.isPeer?.(quality, keylessPolicy) ? { peer: true } : {}),
+      ...(!hasPrependedKeyless && spec.isPeer?.(quality) ? { peer: true } : {}),
     };
     candidates.push(candidate);
   }

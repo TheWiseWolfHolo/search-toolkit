@@ -6,7 +6,11 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { InvalidRequestError } from "../src/errors.js";
 import { parseFetchUrls } from "../src/fetching.js";
-import { chineseScript, cleanDomains } from "../src/routes.js";
+import {
+  chineseScript, cleanDomains, detectLangProfile, inferMode, isChineseQuery, isHongKongQuery,
+  SIMPLIFIED_ONLY_HAN_CHARS, TRADITIONAL_ONLY_HAN_CHARS,
+} from "../src/routes.js";
+import { createSearchCandidateDiagnostics } from "../src/route-registry.js";
 import { autoCandidates, fetchCandidates, imageCandidates, SearchToolkit } from "../src/toolkit.js";
 
 const fakeServer = fileURLToPath(new URL("./fixtures/fake-mcp.js", import.meta.url));
@@ -268,9 +272,9 @@ test("crossCheck merges two independent indexes and reports which provider found
       assert.equal(auto.crossCheck.corroborated, 1);
       assert.deepEqual(auto.crossCheck.failed, []);
       const rendered = text(output);
-      assert.match(rendered, /1\. Shared A\n/);
-      assert.doesNotMatch(rendered, /2026-09-30/);
-      assert.match(rendered, /found by: parallel, brave \(excerpt from brave\)/);
+      assert.match(rendered, /1\. Shared A \(2026-09-30\)\n/);
+      assert.match(rendered, /\[corroborated: parallel, brave\]/);
+      assert.doesNotMatch(rendered, /found by:/);
       assert.match(rendered, /brave text that is longer/);
       assert.doesNotMatch(rendered, /<strong>/);
       assert.equal((output as { structuredContent: { result: { items: unknown[] } } }).structuredContent.result.items.length, 3);
@@ -454,10 +458,10 @@ test("crossCheck keeps distinct Markdown and extensionless URLs across REST and 
       assert.deepEqual(auto.crossCheck.routes.map((item) => item.provider), ["parallel", "exa"]);
       assert.equal(auto.crossCheck.corroborated, 0);
       const rendered = text(output);
-      assert.doesNotMatch(rendered, /found by: parallel, exa/);
-      assert.match(rendered, /2025-11-25\n   found by: parallel\n   short/);
-      assert.match(rendered, /2025-11-25\.md\n   found by: exa/);
-      assert.match(rendered, /Exa highlight for the shared specification page/);
+      assert.doesNotMatch(rendered, /corroborated:/);
+      assert.doesNotMatch(rendered, /found by:/);
+      assert.match(rendered, /2025-11-25\n   short/);
+      assert.match(rendered, /2025-11-25\.md\n   Exa highlight for the shared specification page/);
     });
   } finally {
     restore();
@@ -689,7 +693,7 @@ test("cleanDomains preserves path case, Tavily gets Chinese language, LinkUp max
 
   // Keyless image & fetch candidates.
   const imgs = imageCandidates({ query: "golden retriever puppy" }, keylessSet).map((c) => c.name);
-  assert.ok(imgs.includes("parallel_mcp_image_search"));
+  assert.equal(imgs[0], "parallel_mcp_image_search");
   assert.equal(imageCandidates({ query: "golden retriever", language: "en" }, keylessSet).some((c) => c.name === "parallel_mcp_image_search"), false);
 
   const keylessFetch = fetchCandidates("balanced", { url: "https://example.com/doc" }, keylessSet).map((c) => c.name);
@@ -697,5 +701,171 @@ test("cleanDomains preserves path case, Tavily gets Chinese language, LinkUp max
   assert.ok(keylessFetch.includes("firecrawl_mcp_firecrawl_scrape"));
   assert.ok(keylessFetch.includes("tavily_keyless_fetch"));
   assert.ok(keylessFetch.includes("you_mcp_you_extract"));
+});
+
+test("inferMode matches real error stacks/codes and DOIs without letting CJK quotes hijack vertical intents", () => {
+  for (const exactQuery of [
+    "TypeError: cannot read properties of undefined",
+    "IOError: disk full",
+    "ERR_CONNECTION_REFUSED",
+    "SQLITE_BUSY database is locked",
+    "TS2322 type string is not assignable",
+    "ORA-00942 table or view does not exist",
+    '"database is locked" sqlite',
+  ]) {
+    assert.equal(inferMode(exactQuery), "exact", exactQuery);
+  }
+  assert.equal(inferMode("doi: 10.1038/s41586-024-07421-0"), "scholar");
+  assert.equal(inferMode("doi:10.1145/3613904.3642123"), "scholar");
+  assert.equal(inferMode("『深度學習』論文"), "scholar");
+  assert.equal(inferMode("「人工智能」最新报道"), "current");
+  assert.equal(inferMode("「人工智慧」最新報導"), "current");
+  assert.equal(inferMode("「Node.js」官方文件"), "official");
+  assert.equal(inferMode("「React」原始碼"), "code");
+  assert.equal(inferMode("“PostgreSQL” 對比 “MySQL”"), "general");
+  assert.equal(inferMode('"PostgreSQL" vs "MySQL"'), "general");
+  assert.equal(inferMode("「人工智慧」"), "general");
+});
+
+test("Traditional/Simplified Han sets are strictly disjoint, cover expanded vocabulary, and handle HK/mixed/Japanese queries", () => {
+  const tradSet = new Set(Array.from(TRADITIONAL_ONLY_HAN_CHARS));
+  const simpSet = new Set(Array.from(SIMPLIFIED_ONLY_HAN_CHARS));
+  const overlap = Array.from(tradSet).filter((ch) => simpSet.has(ch));
+  assert.deepEqual(overlap, [], `Overlap found: ${overlap.join("")}`);
+  for (const ambiguous of ["量", "防", "食", "繁"]) {
+    assert.equal(tradSet.has(ambiguous), false);
+    assert.equal(simpSet.has(ambiguous), false);
+  }
+
+  assert.equal(chineseScript("網站檔案評測系統資料庫代碼"), "zh-hant");
+  assert.equal(chineseScript("网站档案评测系统数据库代码"), "zh-hans");
+
+  // Simplified Hong Kong query still routes to HK region without forcing Traditional script.
+  assert.equal(isHongKongQuery("香港立法会最新议程"), true);
+  const hkSimp = new Map(autoCandidates("general", "balanced", { query: "香港立法会最新议程" }).map((c) => [c.name, c.nativeArguments]));
+  assert.equal(hkSimp.get("brave_web_search")?.country, "HK");
+  assert.equal(hkSimp.get("brave_web_search")?.searchLang, "zh-hans");
+  assert.equal(hkSimp.get("serper_search")?.gl, "hk");
+  assert.equal(hkSimp.get("serper_search")?.hl, "zh-cn");
+
+  // Bilingual technical queries stay zh-mixed and do not lock CN/zh filters.
+  const mixedQuery = "PostgreSQL 17 JSONB performance benchmark 对比";
+  assert.equal(detectLangProfile(mixedQuery), "zh-mixed");
+  const mixedMap = new Map(autoCandidates("general", "balanced", { query: mixedQuery }).map((c) => [c.name, c.nativeArguments]));
+  assert.equal(mixedMap.get("brave_web_search")?.country, undefined);
+  assert.equal(mixedMap.get("brave_web_search")?.searchLang, undefined);
+  assert.equal(mixedMap.get("deepseek_search")?.languages, undefined);
+  assert.equal(mixedMap.get("perplexity_search")?.languages, undefined);
+  assert.equal(mixedMap.get("octen_search")?.language, undefined);
+
+  // Kanji-only Japanese queries are classified as cjk-other rather than Chinese.
+  assert.equal(detectLangProfile("東京大学 経済学部"), "cjk-other");
+  assert.equal(isChineseQuery("東京大学 経済学部"), false);
+  assert.equal(chineseScript("東京大学 経済学部"), undefined);
+});
+
+test("explicit BCP-47 args.language overrides auto detection and propagates across language-aware providers", () => {
+  const enOverride = new Map(autoCandidates("general", "balanced", {
+    query: "深圳地铁16号线",
+    language: "en",
+  }).map((c) => [c.name, c.nativeArguments]));
+  assert.equal(enOverride.get("brave_web_search")?.searchLang, "en");
+  assert.equal(enOverride.get("brave_web_search")?.country, undefined);
+  assert.equal(enOverride.get("serper_search")?.hl, "en");
+  assert.deepEqual(enOverride.get("perplexity_search")?.languages, ["en"]);
+  assert.deepEqual(enOverride.get("octen_search")?.language, ["en"]);
+  assert.deepEqual(enOverride.get("deepseek_search")?.languages, ["en"]);
+  assert.equal(enOverride.get("tavily_search")?.language, "en");
+  assert.equal(enOverride.get("tinyfish_search")?.language, "en");
+
+  const deOverride = new Map(autoCandidates("general", "balanced", {
+    query: "PostgreSQL performance",
+    language: "de-DE",
+  }).map((c) => [c.name, c.nativeArguments]));
+  assert.deepEqual(deOverride.get("brave_web_search"), {
+    query: "PostgreSQL performance",
+    limit: 8,
+    searchLang: "de",
+    country: "DE",
+  });
+  assert.deepEqual(deOverride.get("serper_search"), {
+    query: "PostgreSQL performance",
+    limit: 8,
+    hl: "de",
+    gl: "de",
+  });
+  assert.equal(deOverride.get("you_search")?.language, "de-DE");
+  assert.equal(deOverride.get("you_search")?.country, "DE");
+
+  const twOverride = new Map(autoCandidates("general", "balanced", {
+    query: "OpenAI API",
+    language: "zh-TW",
+  }).map((c) => [c.name, c.nativeArguments]));
+  assert.equal(twOverride.get("brave_web_search")?.searchLang, "zh-hant");
+  assert.equal(twOverride.get("brave_web_search")?.country, "TW");
+  assert.equal(twOverride.get("tavily_search")?.language, "zh-tw");
+});
+
+test("path-prefix includeDomains prioritizes path-aware providers, scholar freshness skips serper_scholar, peers respect tier/economy, and diagnostics record length drops", () => {
+  const pathIncludeOnly = autoCandidates("general", "balanced", {
+    query: "responses api",
+    includeDomains: ["github.com/openai"],
+  }).map((c) => c.name);
+  assert.ok(pathIncludeOnly.indexOf("parallel_search") < pathIncludeOnly.indexOf("octen_search"));
+  assert.ok(pathIncludeOnly.indexOf("brave_web_search") < pathIncludeOnly.indexOf("octen_search"));
+  assert.ok(pathIncludeOnly.indexOf("exa_search") < pathIncludeOnly.indexOf("you_search"));
+
+  const scholarFresh = autoCandidates("scholar", "balanced", {
+    query: "sparse attention",
+    freshness: "year",
+  });
+  assert.equal(scholarFresh.some((c) => c.name === "serper_scholar"), false);
+
+  // keenable_search and tavily_search never hijack max quality or mismatched verticals as peers.
+  const maxGeneral = autoCandidates("general", "max", { query: "distributed consensus" });
+  assert.equal(maxGeneral.find((c) => c.name === "keenable_search")?.peer, undefined);
+  assert.equal(maxGeneral.find((c) => c.name === "keenable_search")?.tierGroup, "search:general:max");
+  const codeMax = autoCandidates("code", "max", { query: "tokio spawn" });
+  assert.equal(codeMax.find((c) => c.name === "tavily_search")?.peer, undefined);
+  assert.equal(codeMax.find((c) => c.name === "keenable_search")?.peer, undefined);
+  const scholarBal = autoCandidates("scholar", "balanced", { query: "attention mechanism" });
+  assert.equal(scholarBal.find((c) => c.name === "keenable_search")?.peer, undefined);
+
+  // Economy preset without keyless providers retains peer flags so renewable allowances can still be spent.
+  const economyNoKeyless = autoCandidates("general", "balanced", { query: "distributed consensus" }, new Set(), "prefer");
+  assert.equal(economyNoKeyless.find((c) => c.name === "keenable_search")?.peer, true);
+  assert.equal(economyNoKeyless.find((c) => c.name === "brave_web_search")?.peer, true);
+  // Economy preset WITH prepended keyless providers keeps keyless at the front by clearing paid peer flags.
+  const economyWithKeyless = autoCandidates("general", "balanced", { query: "distributed consensus" }, new Set(["parallel_mcp"]), "prefer");
+  assert.equal(economyWithKeyless[0]?.name, "parallel_mcp_web_search");
+  assert.equal(economyWithKeyless.find((c) => c.name === "brave_web_search")?.peer, undefined);
+
+  // Query-limit diagnostics capture dropped providers.
+  const diag = createSearchCandidateDiagnostics();
+  autoCandidates("general", "balanced", { query: "a".repeat(650) }, undefined, "standard", diag);
+  assert.ok(diag.droppedByQueryLimit.some((d) => d.name === "brave_web_search"));
+  assert.ok(diag.droppedByQueryLimit.some((d) => d.name === "deepseek_search"));
+  assert.equal(diag.queryTooLong, false);
+});
+
+test("imageCandidates respects keylessPolicy ordering, safesearch/language placement, and query limits", () => {
+  const keyless = new Set(["parallel_mcp"]);
+  const stdEn = imageCandidates({ query: "golden retriever" }, keyless, "standard").map((c) => c.name);
+  assert.equal(stdEn[0], "parallel_mcp_image_search");
+  assert.equal(stdEn[1], "parallel_image_search");
+
+  const fallbackEn = imageCandidates({ query: "golden retriever" }, keyless, "fallback").map((c) => c.name);
+  assert.equal(fallbackEn[0], "parallel_image_search");
+  assert.equal(fallbackEn.at(-1), "parallel_mcp_image_search");
+
+  const preferZh = imageCandidates({ query: "故宫雪景" }, keyless, "prefer").map((c) => c.name);
+  assert.equal(preferZh[0], "parallel_mcp_image_search");
+  const stdZh = imageCandidates({ query: "故宫雪景" }, keyless, "standard").map((c) => c.name);
+  assert.equal(stdZh[0], "serper_images");
+  assert.ok(stdZh.indexOf("parallel_mcp_image_search") < stdZh.indexOf("octen_image_search"));
+
+  const safeOnly = imageCandidates({ query: "golden retriever", safesearch: "off" }, keyless).map((c) => c.name);
+  assert.deepEqual(safeOnly.slice(0, 2), ["brave_image_search", "octen_image_search"]);
+  assert.equal(safeOnly.includes("parallel_mcp_image_search"), false);
 });
 
