@@ -151,7 +151,7 @@ export const PROVIDER_DEFINITIONS: Readonly<Record<string, ProviderDefinition>> 
       v1FetchCapable: true,
       cappedFetch: true,
       supportsRenewableAllowance: true,
-      curatedTools: ["keenable_search"],
+      curatedTools: ["keenable_time_machine_search"],
       domainFilters: {
         // site accepts single host/path prefix; exclude_domains accepts up to 1000 hosts/PSL (no path excludes)
         supportsPathRules: false,
@@ -173,7 +173,7 @@ export const PROVIDER_DEFINITIONS: Readonly<Record<string, ProviderDefinition>> 
       v1FetchCapable: true,
       cappedFetch: true,
       requireExactQuoteMatch: true,
-      curatedTools: ["exa_search", "exa_answer", "exa_web_search_advanced_exa"],
+      curatedTools: ["exa_answer"],
       domainFilters: {
         supportsPathRules: ["exa_search", "exa_web_search_advanced_exa", "exa_web_search_exa"],
         supportsMixedIncludeExclude: ["exa_search", "exa_web_search_advanced_exa", "exa_web_search_exa"],
@@ -216,9 +216,8 @@ export const PROVIDER_DEFINITIONS: Readonly<Record<string, ProviderDefinition>> 
       envelopeFetchReader: "mcp_only",
       supportsRenewableAllowance: true,
       curatedTools: [
-        "firecrawl_developer_search",
-        "firecrawl_research_search_papers",
         "firecrawl_gov_search",
+        "firecrawl_map",
       ],
       queryLimits: {
         firecrawl_search: { chars: 500 },
@@ -259,7 +258,6 @@ export const PROVIDER_DEFINITIONS: Readonly<Record<string, ProviderDefinition>> 
     },
     routing: {
       v1FetchCapable: true,
-      curatedTools: ["perplexity_search"],
       domainFilters: {
         supportsPathRules: ["perplexity_search"],
         supportsMixedIncludeExclude: ["perplexity_search"],
@@ -273,7 +271,6 @@ export const PROVIDER_DEFINITIONS: Readonly<Record<string, ProviderDefinition>> 
     routing: {
       v1FetchCapable: true,
       cappedFetch: true,
-      curatedTools: ["parallel_search"],
       domainFilters: {
         supportsPathRules: ["parallel_search"],
         supportsMixedIncludeExclude: ["parallel_search"],
@@ -293,7 +290,7 @@ export const PROVIDER_DEFINITIONS: Readonly<Record<string, ProviderDefinition>> 
     },
     routing: {
       nonItemTools: ["brave_llm_context"],
-      curatedTools: ["brave_llm_context", "brave_answer"],
+      curatedTools: ["brave_answer", "brave_llm_context", "brave_video_search"],
       queryLimits: {
         brave_web_search: { chars: 600, words: 75 },
         brave_llm_context: { chars: 600, words: 75 },
@@ -317,7 +314,7 @@ export const PROVIDER_DEFINITIONS: Readonly<Record<string, ProviderDefinition>> 
     transport: "rest",
     routing: {
       v1FetchCapable: true,
-      curatedTools: ["you_search", "you_answer"],
+      curatedTools: ["you_answer"],
       domainFilters: {
         supportsPathRules: false,
         supportsMixedIncludeExclude: false,
@@ -333,7 +330,7 @@ export const PROVIDER_DEFINITIONS: Readonly<Record<string, ProviderDefinition>> 
     transport: "rest",
     routing: {
       v1FetchCapable: true,
-      curatedTools: ["octen_broad_search", "octen_image_search"],
+      curatedTools: ["octen_broad_search"],
       queryLimits: {
         octen_search: { chars: 1000 },
         octen_news_search: { chars: 500 },
@@ -352,7 +349,7 @@ export const PROVIDER_DEFINITIONS: Readonly<Record<string, ProviderDefinition>> 
       allowed: ["scrapeBaseUrl"],
     },
     routing: {
-      curatedTools: ["serper_scholar"],
+      curatedTools: ["serper_patents"],
       queryLimits: {
         serper: { chars: 2_048, words: 32 },
       },
@@ -394,7 +391,6 @@ export const PROVIDER_DEFINITIONS: Readonly<Record<string, ProviderDefinition>> 
     },
     routing: {
       v1FetchCapable: true,
-      curatedTools: ["deepseek_search"],
       queryLimits: {
         deepseek_search: { codePoints: 128 },
       },
@@ -421,7 +417,6 @@ export const PROVIDER_DEFINITIONS: Readonly<Record<string, ProviderDefinition>> 
         return "vercel_gateway";
       },
       v1FetchCapable: true,
-      curatedTools: ["vercel_deepseek_search", "vercel_parallel_fast"],
       queryLimits: {
         vercel_deepseek_search: { codePoints: 128 },
       },

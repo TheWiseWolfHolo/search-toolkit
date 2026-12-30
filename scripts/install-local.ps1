@@ -20,8 +20,9 @@ if ($DataDir -eq $InstallDir -or $DataDir.StartsWith("$InstallDir\", [StringComp
 New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $DataDir "logs") -Force | Out-Null
 
-# Restrict runtime data directory strictly to current user (matches mcp-hub-ctl audit owner-only DACL invariant).
-icacls $DataDir /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" | Out-Null
+# Restrict runtime data directory strictly to current user SID (avoids domain/local username collisions; matches mcp-hub-ctl owner-only DACL invariant).
+$currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls $DataDir /inheritance:r /grant:r "*${currentSid}:(OI)(CI)F" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "icacls failed for $DataDir (exit $LASTEXITCODE)" }
 
 # Stage the complete runtime layout in a sibling directory before touching $InstallDir.
@@ -122,12 +123,19 @@ try {
     if ($stoppedViaHub) {
       & $mcpHubCtl restart search-toolkit --wait
       if ($LASTEXITCODE -ne 0) { throw "McpHub could not start a healthy Search Toolkit service" }
+    } else {
+      $smokeVersion = & node (Join-Path $InstallDir 'dist\src\cli.js') --version
+      if ($LASTEXITCODE -ne 0 -or -not "$smokeVersion".Trim()) {
+        throw "Installed CLI self-check (--version) failed (exit $LASTEXITCODE)"
+      }
     }
   } catch {
     $failure = $_.Exception.Message
     if ($swapped) {
-      & $mcpHubCtl stop search-toolkit
-      if ($LASTEXITCODE -ne 0) { throw "$failure. Cannot stop replacement. Previous installation kept at $backupDir" }
+      if ($stoppedViaHub) {
+        & $mcpHubCtl stop search-toolkit
+        if ($LASTEXITCODE -ne 0) { throw "$failure. Cannot stop replacement. Previous installation kept at $backupDir" }
+      }
       [IO.Directory]::Move($InstallDir, $stagingDir)
     }
     if ($backedUp) { [IO.Directory]::Move($backupDir, $InstallDir) }
@@ -138,6 +146,14 @@ try {
     throw "Installation failed. $failure"
   }
   if ($backedUp) { Write-Host "[search-toolkit] Previous installation kept at $backupDir" }
+  $prevBackups = @(
+    Get-ChildItem -LiteralPath $parentDir -Directory -Force |
+      Where-Object { $_.Name -match '^\.SearchToolkit\.prev-[a-f0-9]{32}$' } |
+      Sort-Object LastWriteTimeUtc -Descending
+  )
+  foreach ($oldBackup in ($prevBackups | Select-Object -Skip 2)) {
+    Remove-Item -LiteralPath $oldBackup.FullName -Recurse -Force
+  }
 } finally {
   if ((Test-Path -LiteralPath $stagingDir) -and
       (Split-Path -Parent (Resolve-Path -LiteralPath $stagingDir).Path) -eq $parentDir -and

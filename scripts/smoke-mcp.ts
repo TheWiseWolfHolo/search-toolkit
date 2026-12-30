@@ -56,11 +56,15 @@ try {
     const curated = await connect(["--profile", "curated"]);
     try {
       const curatedNames = (await curated.client.listTools()).tools.map((tool) => tool.name);
-      if (!curatedNames.includes("brave_llm_context") || !curatedNames.includes("doubao_search") || !curatedNames.includes("provider_call")) {
-        throw new Error(`Missing expected curated tools: ${curatedNames.join(", ")}`);
+      for (const expected of ["brave_llm_context", "brave_answer", "brave_video_search", "doubao_search", "you_answer", "provider_tools", "provider_call"]) {
+        if (!curatedNames.includes(expected)) {
+          throw new Error(`Missing expected curated tool ${expected}: ${curatedNames.join(", ")}`);
+        }
       }
-      if (curatedNames.includes("brave_web_search") || curatedNames.includes("querit_search")) {
-        throw new Error(`Curated profile must omit redundant basic search tools: ${curatedNames.join(", ")}`);
+      for (const omitted of ["brave_web_search", "querit_search", "you_search", "parallel_search"]) {
+        if (curatedNames.includes(omitted)) {
+          throw new Error(`Curated profile must omit redundant basic search tool ${omitted}: ${curatedNames.join(", ")}`);
+        }
       }
     } finally {
       await curated.transport.close();
