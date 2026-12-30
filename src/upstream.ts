@@ -1,9 +1,13 @@
+import { StringDecoder } from "node:string_decoder";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import {
   abortError,
+  classifyFailure,
+  ProviderFaultError,
+  retryAfterMsFromError,
   HttpError,
   isAbortError,
   isConnectionFailure,
@@ -18,8 +22,8 @@ import {
 } from "./errors.js";
 import { callWithRotation, failureFlags } from "./keys.js";
 import { dedupeItems } from "./merge.js";
-import { cleanError, routeBlock } from "./provenance.js";
-import { DEFAULT_FIRECRAWL_TOOLS, providerDefinitionFor } from "./providers/definitions.js";
+import { cleanError, redact, redactSnippet, routeBlock } from "./provenance.js";
+import { DEFAULT_FIRECRAWL_TOOLS, providerDefinitionFor, sanitizeName } from "./providers/definitions.js";
 import { renderPayload } from "./render.js";
 import { extractUpstreamSearchItems } from "./rest/normalize.js";
 import { keyFingerprint, maskKey, type RotationStore } from "./rotation.js";
@@ -27,7 +31,7 @@ import { hasUnresolvedHushkeyRef } from "./secrets.js";
 import type { CallOptions, KeySelection, ProviderConfig, ToolBinding } from "./types.js";
 import { PACKAGE_VERSION } from "./version.js";
 
-export { DEFAULT_FIRECRAWL_TOOLS } from "./providers/definitions.js";
+export { DEFAULT_FIRECRAWL_TOOLS, sanitizeName } from "./providers/definitions.js";
 
 const ANYSEARCH_SCRUBBED_402 = "anysearch HTTP 402: quota or credit exhausted (response body omitted for security)";
 const SHARED_LIMIT_CODES = new Set([
@@ -71,7 +75,7 @@ export function inferToolIntent(upstreamName: string): ToolIntent {
 
 function isLongRunningTool(upstreamName: string): boolean {
   const normalized = sanitizeName(upstreamName);
-  return /(?:^|_)(?:agent|crawl|research|batch)(?:_|$)/.test(normalized);
+  return !/_status$/.test(normalized) && /(?:^|_)(?:agent|crawl|research|batch)(?:_|$)/.test(normalized);
 }
 
 interface ClientEntry {
@@ -84,6 +88,10 @@ interface ClientEntry {
 
 export class UpstreamMcpProvider {
   private readonly clients = new Map<string, Promise<ClientEntry>>();
+  private readonly shutdown = new AbortController();
+  private readonly draining = new Set<Promise<ClientEntry>>();
+  private readonly connecting = new Map<Promise<ClientEntry>, AbortController>();
+  private readonly waiters = new Map<Promise<ClientEntry>, number>();
   private closed = false;
 
   constructor(
@@ -121,32 +129,36 @@ export class UpstreamMcpProvider {
 
   async close(): Promise<void> {
     this.closed = true;
-    const entries = await Promise.allSettled(this.clients.values());
+    this.shutdown.abort();
+    const entries = await Promise.allSettled(new Set([...this.clients.values(), ...this.draining]));
     this.clients.clear();
+    this.draining.clear();
     await Promise.allSettled(entries.flatMap((entry) => entry.status === "fulfilled" ? [entry.value.close()] : []));
   }
 
   /** List the live upstream catalog, falling back across keys so one bad key cannot hide a provider. */
-  async discover(): Promise<Tool[]> {
+  async discover(caller?: AbortSignal): Promise<Tool[]> {
+    const signal = caller ? AbortSignal.any([caller, this.shutdown.signal]) : this.shutdown.signal;
+    if (signal.aborted) throw abortError(signal.reason);
     const keylessRemote = this.config.integration.kind === "remote_mcp" && this.config.integration.auth.kind === "none" && this.config.keys.length === 0;
     if (keylessRemote) {
       const selection: KeySelection = { provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" };
       const pending = this.clientFor(selection);
       try {
-        const entry = await withTimeout(pending, this.connectTimeoutMs(), `${this.name} connect`);
-        this.beginUse(entry);
+        const entry = await this.acquire(selection, pending, signal);
         try {
-          return await withTimeout(listAllTools(entry.client), this.connectTimeoutMs(), `${this.name} tools/list`);
+          return await this.listCatalog(entry, signal);
         } finally {
           this.endUse(selection, pending, entry);
         }
       } catch (error) {
+        if (signal.aborted) throw abortError(signal.reason);
         await this.dropClient(selection, pending);
         throw error;
       }
     }
     if (this.ensureSecrets && hasUnresolvedHushkeyRef(this.config)) {
-      await this.ensureSecrets();
+      await this.ensureSecrets(signal);
     }
     const keys = this.config.keys;
     if (!keys.length) throw new Error(`${this.name} has no API key for MCP discovery`);
@@ -155,30 +167,25 @@ export class UpstreamMcpProvider {
     if (!order.length) throw new Error(`${this.name}: all keys are cooling down, discovery deferred`);
     let lastError: unknown;
     for (const slot of order.slice(0, DISCOVERY_MAX_KEYS)) {
+      if (signal.aborted) throw abortError(signal.reason);
       const key = keys[slot] as string;
       const selection = selectionFor(this.name, slot, key);
       const pending = this.clientFor(selection);
       try {
-        const entry = await withTimeout(pending, this.connectTimeoutMs(), `${this.name} connect`);
-        this.beginUse(entry);
+        const entry = await this.acquire(selection, pending, signal);
         try {
-          return await withTimeout(listAllTools(entry.client), this.connectTimeoutMs(), `${this.name} tools/list`);
+          return await this.listCatalog(entry, signal);
         } finally {
           this.endUse(selection, pending, entry);
         }
       } catch (error) {
+        if (signal.aborted) throw abortError(signal.reason);
         lastError = error;
         await this.dropClient(selection, pending);
         if (isPolicyBlock(error) || isSharedRateLimit(error)) throw error;
         const status = statusFromError(error);
         if (status === 401 || status === 402 || status === 403 || status === 429 || status === 432 || status === 433 || status === 434) {
-          this.safeRecord(selection, {
-            ok: false,
-            latencyMs: 0,
-            httpStatus: status,
-            ...failureFlags(error),
-            error: cleanError(error),
-          });
+          this.recordFailure(selection, error, 0, true, "other");
         }
         if (error instanceof Error && /timed out after/.test(error.message)) break;
       }
@@ -187,6 +194,7 @@ export class UpstreamMcpProvider {
   }
 
   private async call(upstreamName: string, arguments_: Record<string, unknown>, replay: "never" | "read" | "rejection-only", options: CallOptions = {}): Promise<unknown> {
+    options = { ...options, signal: options.signal ? AbortSignal.any([options.signal, this.shutdown.signal]) : this.shutdown.signal };
     if (options.signal?.aborted) throw abortError(options.signal.reason);
     if (this.config.keys.length === 0 && this.config.integration.kind === "remote_mcp" && this.config.integration.auth.kind === "none") {
       return this.callWith({ provider: this.name, slot: 0, key: "", masked: "none", fingerprint: "keyless" }, upstreamName, arguments_, false, replay === "read", options.signal);
@@ -210,12 +218,37 @@ export class UpstreamMcpProvider {
     );
   }
 
-  private safeRecord(selection: KeySelection, outcome: Parameters<RotationStore["record"]>[1]): void {
+  private safeRecord(selection: KeySelection, outcome: Parameters<RotationStore["record"]>[1],
+    propagation?: Parameters<RotationStore["recordWithPropagation"]>[2]): void {
     try {
-      this.rotation.record(selection, outcome);
+      this.rotation.recordWithPropagation(selection, { ...outcome, keyRef: this.config.keyRefs?.[selection.slot] }, propagation);
     } catch {
       // Rotation state is advisory; a busy state file must not discard a completed upstream tool call.
     }
+  }
+
+  private recordFailure(selection: KeySelection, error: unknown, latencyMs: number, idempotent: boolean, intent: ToolIntent): void {
+    if (error instanceof TargetPageError) {
+      this.safeRecord(selection, { ok: true, latencyMs, httpStatus: 200, toolError: true, error: cleanError(error) });
+      return;
+    }
+    const context = { idempotent, intent };
+    const { status, kind } = classifyFailure(error, context);
+    const retryAfterMs = retryAfterMsFromError(error);
+    const account = selection.account ?? this.config.keyMeta?.[selection.slot]?.account;
+    const accountScoped = error instanceof ProviderFaultError ? error.accountScoped
+      : providerDefinitionFor(this.name, this.config)?.quota?.accountScopedBalance;
+    const workspace = error instanceof ProviderFaultError && error.scope === "workspace" && !error.stopProviderFailover;
+    const propagate = account && (kind === "account_exhausted" || (kind === "quota_exhausted" && accountScoped)
+      || (workspace && (status === 402 || status === 429)));
+    this.safeRecord(selection, {
+      ok: false, latencyMs, error: cleanError(error), ...failureFlags(error, context),
+      ...(status ? { httpStatus: status } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    }, propagate ? {
+      siblings: this.config.keys.flatMap((key, slot) => this.config.keyMeta?.[slot]?.account === account
+        ? [{ key, keyRef: this.config.keyRefs?.[slot] }] : []),
+      ...(workspace ? { status: status === 429 ? 429 : 402 } : {}),
+    } : undefined);
   }
 
   private async callWith(
@@ -243,7 +276,7 @@ export class UpstreamMcpProvider {
           throw new ToolResultError(`${this.name} upstream limit: ${code}`, [], typeof detail?.status === "number" ? detail.status : 402);
         }
         if (detail?.status === 432 || detail?.status === 433 || detail?.status === 434) {
-          throw new ToolResultError(`${this.name} upstream limit: ${text.slice(0, 500)}`, [], detail.status);
+          throw new ToolResultError(`${this.name} upstream limit: ${redactSnippet(text, 500)}`, [], detail.status);
         }
         const keyFault = structuredKeyFault(result.structuredContent) ?? keyFaultStatusFromToolText(text, intent);
         if (keyFault) {
@@ -253,7 +286,7 @@ export class UpstreamMcpProvider {
           const rejected = !result.structuredContent && !/\b(?:run|job|task|receipt|billed|charged|accepted|submitted|executed)\b/i.test(text)
             && ((keyFault === 401 && /invalid[ _-]+api[ _-]*key|api[ _-]*key[ _-]+(?:is )?(?:invalid|revoked|expired)/i.test(text))
               || (keyFault === 429 && /rate[ _-]*limit|too many requests/i.test(text) && /retry|try again/i.test(text)));
-          throw new ToolResultError(`${this.name} upstream tool error: ${text.slice(0, 500)}`, result.content as unknown[], keyFault, rejected);
+          throw new ToolResultError(`${this.name} upstream tool error: ${redactSnippet(text, 500)}`, [{ type: "text", text: redactSnippet(text, 500) }], keyFault, rejected);
         }
         // The key and transport worked; the tool rejected this particular request or target page.
         if (trackRotation) this.safeRecord(selection, { ok: true, latencyMs, toolError: true, error: `tool error: ${cleanError(text)}` });
@@ -269,15 +302,7 @@ export class UpstreamMcpProvider {
       if (providerDefinitionFor(this.name, this.config)?.security?.scrub402Body && httpStatus === 402) {
         error = new HttpError(isPolicyBlock(error) ? `${this.name} HTTP 402: account budget limit` : ANYSEARCH_SCRUBBED_402, 402);
       }
-      if (trackRotation) {
-        this.safeRecord(selection, {
-          ok: false,
-          latencyMs,
-          ...(httpStatus ? { httpStatus } : {}),
-          ...failureFlags(error),
-          error: cleanError(error),
-        });
-      }
+      if (trackRotation) this.recordFailure(selection, error, latencyMs, idempotent, intent);
       throw error;
     }
   }
@@ -290,21 +315,19 @@ export class UpstreamMcpProvider {
     idempotent: boolean,
     signal?: AbortSignal,
   ) {
-    const connectTimeout = this.connectTimeoutMs();
     const rpcTimeout = this.callTimeoutMs(upstreamName);
     for (let attempt = 0; ; attempt += 1) {
       if (signal?.aborted) throw abortError(signal.reason);
       const pending = this.clientFor(selection);
       let entry: ClientEntry;
       try {
-        entry = await withTimeout(pending, connectTimeout, `${this.name} connect`, signal);
+        entry = await this.acquire(selection, pending, signal);
       } catch (error) {
         if (isAbortError(error, signal)) throw error;
         await this.dropClient(selection, pending);
         if (attempt > 0 || !isConnectionFailure(error)) throw error;
         continue;
       }
-      this.beginUse(entry);
       try {
         return await entry.client.callTool(
           { name: upstreamName, arguments: arguments_ },
@@ -350,6 +373,42 @@ export class UpstreamMcpProvider {
       : DEFAULT_IDLE_TIMEOUT_MS;
   }
 
+  private async listCatalog(entry: ClientEntry, signal: AbortSignal): Promise<Tool[]> {
+    const timeout = this.connectTimeoutMs();
+    const stop = new AbortController();
+    try {
+      return await withTimeout(listAllTools(entry.client, AbortSignal.any([signal, stop.signal])), timeout, `${this.name} tools/list`, signal);
+    } finally {
+      stop.abort();
+    }
+  }
+
+  private async acquire(selection: KeySelection, pending: Promise<ClientEntry>, signal?: AbortSignal): Promise<ClientEntry> {
+    this.waiters.set(pending, (this.waiters.get(pending) ?? 0) + 1);
+    try {
+      const entry = await withTimeout(pending, this.connectTimeoutMs(), `${this.name} connect`, signal);
+      if (signal?.aborted) throw abortError(signal.reason);
+      this.beginUse(entry);
+      return entry;
+    } catch (error) {
+      if (signal?.aborted && this.waiters.get(pending) === 1) {
+        if (this.connecting.has(pending)) {
+          await this.dropClient(selection, pending);
+        } else {
+          void pending.then((entry) => {
+            if (!entry.inFlight && !this.waiters.has(pending)) return this.dropClient(selection, pending);
+            return undefined;
+          }, () => undefined);
+        }
+      }
+      throw error;
+    } finally {
+      const count = this.waiters.get(pending)! - 1;
+      if (count) this.waiters.set(pending, count);
+      else this.waiters.delete(pending);
+    }
+  }
+
   private beginUse(entry: ClientEntry): void {
     entry.inFlight += 1;
     if (entry.idleTimer) {
@@ -361,7 +420,7 @@ export class UpstreamMcpProvider {
   private endUse(selection: KeySelection, pending: Promise<ClientEntry>, entry: ClientEntry): void {
     entry.inFlight = Math.max(0, entry.inFlight - 1);
     if (entry.closing) {
-      if (entry.inFlight === 0) void entry.close().catch(() => undefined);
+      if (entry.inFlight === 0) this.closeDraining(pending, entry);
       return;
     }
     const idleMs = this.idleTimeoutMs();
@@ -379,7 +438,10 @@ export class UpstreamMcpProvider {
     if (this.closed) return Promise.reject(new Error(`${this.name} upstream is closed`));
     let pending = this.clients.get(selection.fingerprint);
     if (!pending) {
-      const created = this.createClient(selection).then(async (entry) => {
+      const connecting = new AbortController();
+      const signal = AbortSignal.any([this.shutdown.signal, connecting.signal]);
+      const created = this.createClient(selection, signal).then(async (entry) => {
+        this.connecting.delete(created);
         if (this.closed) {
           await entry.close().catch(() => undefined);
           throw new Error(`${this.name} upstream is closed`);
@@ -394,10 +456,12 @@ export class UpstreamMcpProvider {
         };
         return entry;
       });
+      this.connecting.set(created, connecting);
       pending = created;
       this.clients.set(selection.fingerprint, created);
       // A failed connect must not poison the slot for the rest of the process.
       created.catch(() => {
+        this.connecting.delete(created);
         if (this.clients.get(selection.fingerprint) === created) this.clients.delete(selection.fingerprint);
       });
     }
@@ -409,6 +473,8 @@ export class UpstreamMcpProvider {
     if (expected && pending !== expected) return;
     this.clients.delete(selection.fingerprint);
     if (!pending) return;
+    this.draining.add(pending);
+    this.connecting.get(pending)?.abort();
     // Unlist immediately so new calls build a fresh transport, but wait for healthy sibling calls to finish before closing.
     void pending.then((entry) => {
       entry.closing = true;
@@ -416,12 +482,16 @@ export class UpstreamMcpProvider {
         clearTimeout(entry.idleTimer);
         delete entry.idleTimer;
       }
-      if (entry.inFlight === 0) return entry.close();
-      return undefined;
-    }).catch(() => undefined);
+      if (entry.inFlight === 0) this.closeDraining(pending, entry);
+    }, () => this.draining.delete(pending));
   }
 
-  private async createClient(selection: KeySelection): Promise<ClientEntry> {
+  private closeDraining(pending: Promise<ClientEntry>, entry: ClientEntry): void {
+    const done = () => this.draining.delete(pending);
+    void entry.close().then(done, done);
+  }
+
+  private async createClient(selection: KeySelection, signal: AbortSignal): Promise<ClientEntry> {
     const client = new Client(
       { name: `search-toolkit-${this.name}-${selection.slot}`, version: PACKAGE_VERSION },
       { capabilities: {} },
@@ -439,23 +509,21 @@ export class UpstreamMcpProvider {
       if (integration.auth.kind === "bearer") headers.set("Authorization", `Bearer ${selection.key}`);
       const transport = new StreamableHTTPClientTransport(url, { requestInit: { headers } });
       try {
-        await client.connect(transport, { timeout: this.connectTimeoutMs() });
+        await client.connect(transport, { timeout: this.connectTimeoutMs(), signal });
       } catch (error) {
         await transport.close().catch(() => undefined);
         throw error;
       }
-      let closed = false;
+      let closePromise: Promise<void> | undefined;
       const entry: ClientEntry = {
         client,
         inFlight: 0,
-        close: async () => {
-          if (closed) return;
-          closed = true;
+        close: () => {
           if (entry.idleTimer) {
             clearTimeout(entry.idleTimer);
             delete entry.idleTimer;
           }
-          await transport.close();
+          return closePromise ??= transport.close();
         },
       };
       return entry;
@@ -469,25 +537,31 @@ export class UpstreamMcpProvider {
         stderr: "pipe",
       });
       // Drain stderr before connecting so a chatty startup cannot fill the OS pipe buffer and stall handshake.
-      transport.stderr?.on("data", () => undefined);
+      let stderr = "";
+      const decoder = new StringDecoder("utf8");
+      transport.stderr?.on("data", (chunk: Buffer) => {
+        const safe = redact(stderr + decoder.write(chunk));
+        stderr = Buffer.from(safe).subarray(-2048).toString("utf8");
+      });
       try {
-        await client.connect(transport, { timeout: this.connectTimeoutMs() });
+        await client.connect(transport, { timeout: this.connectTimeoutMs(), signal });
       } catch (error) {
         await transport.close().catch(() => undefined);
+        if (stderr.trim() && !signal.aborted && error instanceof Error) {
+          error.message = `${cleanError(error)} (stderr: ${redact(stderr.trim())})`;
+        }
         throw error;
       }
-      let closed = false;
+      let closePromise: Promise<void> | undefined;
       const entry: ClientEntry = {
         client,
         inFlight: 0,
-        close: async () => {
-          if (closed) return;
-          closed = true;
+        close: () => {
           if (entry.idleTimer) {
             clearTimeout(entry.idleTimer);
             delete entry.idleTimer;
           }
-          await transport.close();
+          return closePromise ??= transport.close();
         },
       };
       return entry;
@@ -536,13 +610,18 @@ export function selectionFor(provider: string, slot: number, key: string): KeySe
   return { provider, slot, key, masked: maskKey(key), fingerprint: keyFingerprint(key) };
 }
 
-async function listAllTools(client: Client): Promise<Tool[]> {
+async function listAllTools(client: Client, signal: AbortSignal): Promise<Tool[]> {
+  const seen = new Set<string>();
   const tools: Tool[] = [];
   let cursor: string | undefined;
   do {
-    const page = await client.listTools(cursor ? { cursor } : {});
+    if (seen.size >= 20) throw new Error("MCP catalog exceeded 20 pages");
+    const page = await client.listTools(cursor ? { cursor } : {}, { signal });
+    if (tools.length + page.tools.length > 500) throw new Error("MCP catalog exceeded 500 tools");
     tools.push(...page.tools);
     cursor = page.nextCursor;
+    if (cursor && seen.has(cursor)) throw new Error("MCP catalog repeated a pagination cursor");
+    if (cursor) seen.add(cursor);
   } while (cursor);
   return tools;
 }
@@ -568,10 +647,6 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string, si
   }
 }
 
-export function sanitizeName(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
-}
-
 export function filterUpstreamTools(provider: string, config: ProviderConfig, tools: Tool[]): Tool[] {
   const mcpPolicy = providerDefinitionFor(provider, config)?.mcpPolicy;
   const defaultAllow = mcpPolicy?.defaultAllowTools ? [...mcpPolicy.defaultAllowTools] : undefined;
@@ -592,7 +667,9 @@ export function safeToolAnnotations(tool: Tool): Tool["annotations"] {
   const retrieval = /(?:^|_)(?:search|fetch|scrape|extract|map|list|get|status|check|read|inspect|related)(?:_|$)/.test(name);
   const explicitWrite = /(?:^|_)(?:create|update|patch|set|run|start|stop|feedback|interact)(?:_|$)/.test(name);
   const job = /(?:^|_)(?:agent|crawl|parse|research)(?:_|$)/.test(name);
-  if (destructive) return { ...annotations, readOnlyHint: false, destructiveHint: true };
+  if (destructive || annotations.destructiveHint === true) return { ...annotations, readOnlyHint: false, destructiveHint: true };
+  if (annotations.readOnlyHint === false) return { ...annotations, destructiveHint: false };
+  if (/(?:^|_)(?:run|start)_status$/.test(name)) return { ...annotations, readOnlyHint: true, destructiveHint: false };
   if (explicitWrite) return { ...annotations, readOnlyHint: false, destructiveHint: false };
   if (retrieval) return { ...annotations, readOnlyHint: true, destructiveHint: false };
   if (job) return { ...annotations, readOnlyHint: false, destructiveHint: false };

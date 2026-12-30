@@ -8,7 +8,7 @@ import test from "node:test";
 import { migrateConfig, normalizeConfig, resolveRoutingPolicy, sanitizedConfig } from "../src/config.js";
 import { createSearchToolkitHttpApp, parseHttpTokenPolicies } from "../src/http.js";
 import { RotationStore } from "../src/rotation.js";
-import { crossCheck } from "../src/routing-runner.js";
+import { crossCheck, runChain } from "../src/routing-runner.js";
 import { autoCandidates, fetchCandidates, SearchToolkit } from "../src/toolkit.js";
 import type { ToolBinding } from "../src/types.js";
 
@@ -433,4 +433,64 @@ test("HTTP token policies validate and isolate per-token routingPreset overrides
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test("an env preset replaces unrelated preset overrides and preserves matching explicit tuning", () => {
+  const tuning = { preset: "quality" as const, searchHedgeMs: 777, allowancePolicy: "off" as const };
+  assert.deepEqual(resolveRoutingPolicy(tuning, { envPreset: "balanced" }), resolveRoutingPolicy(tuning, { tokenPreset: "balanced" }));
+  assert.equal(resolveRoutingPolicy(tuning, { envPreset: "quality" }).searchHedgeMs, 777);
+  assert.equal(resolveRoutingPolicy(tuning).allowancePolicy, "off");
+});
+
+test("crossCheck skips alias votes and cuts off a slow second index while retaining upstream warnings", async (t) => {
+  const names = ["parallel", "mirror", "serper", "brave"];
+  const providers = Object.fromEntries(names.map((name) => [name, restProvider(name === "mirror" ? "parallel" : name)]));
+  await withToolkit(providers, async (toolkit) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const calls: string[] = [];
+    let stopped = false;
+    const bindings = new Map(names.map((provider): [string, ToolBinding] => [provider, {
+      provider, upstreamName: "search", exposed: { name: provider, inputSchema: { type: "object" } },
+      call: async (_, opts) => {
+        calls.push(provider);
+        if (provider === "serper") return new Promise((_, reject) => {
+          opts?.signal?.addEventListener("abort", () => { stopped = true; reject(new Error("cancelled")); }, { once: true });
+        });
+        return { structuredContent: { data: { warnings: ["limited by " + provider],
+          items: [{ url: "https://example.org/", title: "Shared" }] } } };
+      },
+    }]));
+    const checking = crossCheck({
+      rotation: toolkit.rotation, config: toolkit.config, bindings, noteOutcome: () => {},
+    }, names.map((name) => ({ name })), {
+      tool: "search_auto", capability: "search", meta: {}, emptyError: "none", hedgeAfterMs: 100, maxProviders: 3,
+    }, 5, 300, "query");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, ["parallel", "serper"]);
+    t.mock.timers.tick(2501);
+    const checked = await checking;
+    assert.deepEqual(calls, ["parallel", "serper", "brave"]);
+    assert.equal(checked?.summary.corroborated, 1);
+    assert.equal(stopped, true);
+    assert.match(JSON.stringify(checked?.output), /limited by parallel.*limited by brave/);
+  });
+});
+
+test("thin exact results fall through to verified hits within the routing budget", async () => {
+  const names = ["parallel", "serper"];
+  await withToolkit(Object.fromEntries(names.map((name) => [name, restProvider(name)])), async (toolkit) => {
+    const bindings = new Map(names.map((provider): [string, ToolBinding] => [provider, {
+      provider, upstreamName: "search", exposed: { name: provider, inputSchema: { type: "object" } },
+      call: async () => ({ structuredContent: { data: { items: [
+        { url: "https://example.org/", quoteMatch: provider === "parallel" ? "unverified" : "matched" },
+      ] } } }),
+    }]));
+    const result = await runChain({
+      rotation: toolkit.rotation, config: toolkit.config, bindings, noteOutcome: () => {},
+    }, names.map((name) => ({ name })), {
+      tool: "search_auto", capability: "search", meta: { mode: "exact" }, maxProviders: 2, emptyError: "none",
+    });
+    assert.equal(routeOf(result).provider, "serper");
+    assert.match(JSON.stringify(autoMeta(result)), /thin_fallback/);
+  });
 });

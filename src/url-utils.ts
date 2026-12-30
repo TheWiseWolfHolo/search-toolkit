@@ -16,3 +16,15 @@ export function cleanDomains(value: unknown): string[] {
 export function stripPageAnchor(url: URL): void {
   if (!url.hash.startsWith("#/") && !url.hash.startsWith("#!")) url.hash = "";
 }
+
+/** Uppercase percent-encoded hex octets without decoding reserved delimiters. */
+export function normalizePercentEncoding(value: string): string {
+  return value.replace(/%[0-9a-f]{2}/gi, (escaped) => escaped.toUpperCase());
+}
+
+/** Normalize a URL pathname for prefix matching / deduplication (strip trailing slashes except root). */
+export function normalizeNonRootPath(pathname: string): string {
+  if (pathname.length <= 1) return pathname;
+  const trimmed = pathname.replace(/\/+$/, "");
+  return trimmed || "/";
+}

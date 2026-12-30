@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { ParallelAdapter, YouAdapter } from "../src/rest/adapters.js";
 import { RestProvider } from "../src/rest/base.js";
-import { InvalidRequestError, TargetPageError } from "../src/errors.js";
+import { HttpError, InvalidRequestError, TargetPageError } from "../src/errors.js";
 import { RotationStore } from "../src/rotation.js";
 import { SearchToolkit } from "../src/toolkit.js";
 
@@ -829,6 +829,168 @@ test("You.com /v1/extract reads contents.full_page.{markdown,html}, validates pa
       knowledgeCount: 40,
     }, "you-key-123456", config);
     assert.deepEqual(requests[2]?.body.knowledge, { mode: "pro", count: 25 });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("you_contents fail-fasts on 401/429 without hammering queued URLs, classifies >500-char errors, passes date to formatted text, and avoids leaking terminal status on mixed batch failure", async () => {
+  const originalFetch = globalThis.fetch;
+  const config = {
+    enabled: true,
+    auto: ["search", "fetch"] as Array<"search" | "fetch">,
+    keys: ["you-key-123456"],
+    integration: { kind: "rest" as const, adapter: "you" as const },
+  };
+  const adapter = new YouAdapter();
+  try {
+    // 1. Fail-fast circuit breaker on 401 stops queued URLs 4..10 from being sent.
+    const calledUrls: string[] = [];
+    globalThis.fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { url: string };
+      calledUrls.push(body.url);
+      return new Response(JSON.stringify({ error: { code: "unauthorized", message: "Invalid API key" } }), { status: 401 });
+    };
+    const tenUrls = Array.from({ length: 10 }, (_, i) => `https://example.com/u-${i + 1}`);
+    await assert.rejects(
+      adapter.call("you_contents", { urls: tenUrls }, "bad-key", config),
+      (err: unknown) => err instanceof HttpError && err.status === 401,
+    );
+    assert.ok(calledUrls.length <= 3, `fail-fast on 401 should stop queued URLs (called ${calledUrls.length}/10)`);
+
+    // 2. Full-body (>600 char) JSON error code past char 500 still classifies as TargetPageError(404).
+    const padding = "x".repeat(600);
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      padding,
+      error: { code: "site_unreachable", details: { reason: "not_found" } },
+    }), { status: 422 });
+    await assert.rejects(
+      adapter.call("you_contents", { url: "https://example.com/long-err" }, "k", config),
+      (err: unknown) => err instanceof TargetPageError && err.pageStatus === 404,
+    );
+
+    // 3. Mixed-status all-failed batch (404 + 503) must NOT propagate terminal 404 as outer pageStatus.
+    globalThis.fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { url: string };
+      if (body.url.endsWith("/missing")) {
+        return new Response(JSON.stringify({ error: { code: "site_unreachable", details: { reason: "not_found" } } }), { status: 422 });
+      }
+      return new Response(JSON.stringify({ error: { code: "timeout", details: { reason: "timeout" } } }), { status: 504 });
+    };
+    await assert.rejects(
+      adapter.call("you_contents", { urls: ["https://example.com/missing", "https://example.com/slow"] }, "k", config),
+      (err: unknown) => err instanceof TargetPageError
+        && err.pageStatus === undefined
+        && err.pageErrors?.find((e) => e.url.endsWith("/missing"))?.status === 404
+        && err.pageErrors?.find((e) => e.url.endsWith("/slow"))?.status === undefined,
+    );
+
+    // 4. Date extracted in you_contents is rendered into formatted text AND returned in batchPages + top-level.
+    globalThis.fetch = async () => Response.json({
+      url: "https://example.com/dated",
+      title: "Dated Article",
+      publish_date: "2026-10-15T12:00:00Z",
+      contents: { full_page: { markdown: "Body with date." } },
+    });
+    const dated = await adapter.call("you_contents", { url: "https://example.com/dated" }, "k", config) as {
+      text: string;
+      date?: string;
+      batchPages: Array<{ date?: string }>;
+    };
+    assert.match(dated.text, /URL: https:\/\/example\.com\/dated \(2026-10-15\)/);
+    assert.equal(dated.date, "2026-10-15");
+    assert.equal(dated.batchPages[0]?.date, "2026-10-15");
+
+    // 5. you_search preserves highlights[], siteName, author and rejects blank queries.
+    globalThis.fetch = async () => Response.json({
+      results: {
+        web: [{
+          title: "Highlights Hit",
+          url: "https://blog.example.com/post",
+          site_name: "Example Engineering",
+          author: "Ada Lovelace",
+          contents: { highlights: ["Highlight A", "Highlight B"] },
+        }],
+        news: [],
+      },
+    });
+    const searched = await adapter.call("you_search", { query: "highlights", contentLevel: "highlights" }, "k", config) as {
+      items: Array<{ highlights?: string[]; siteName?: string; author?: string }>;
+    };
+    assert.deepEqual(searched.items[0]?.highlights, ["Highlight A", "Highlight B"]);
+    assert.equal(searched.items[0]?.siteName, "Example Engineering");
+    assert.equal(searched.items[0]?.author, "Ada Lovelace");
+
+    await assert.rejects(adapter.call("you_search", { query: "   " }, "k", config), InvalidRequestError);
+    await assert.rejects(adapter.call("you_answer", { query: "   " }, "k", config), InvalidRequestError);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Parallel extracts pickDate + excerpt coverage, filters empty imageUrl, and rejects blank queries and invalid calendar dates", async () => {
+  const originalFetch = globalThis.fetch;
+  const config = {
+    enabled: true,
+    auto: ["search", "images", "fetch"] as Array<"search" | "images" | "fetch">,
+    keys: ["par-key"],
+    integration: { kind: "rest" as const, adapter: "parallel" as const },
+  };
+  const adapter = new ParallelAdapter();
+  try {
+    await assert.rejects(adapter.call("parallel_search", { query: "  " }, "k", config), InvalidRequestError);
+    await assert.rejects(adapter.call("parallel_image_search", { query: "  " }, "k", config), InvalidRequestError);
+    await assert.rejects(
+      adapter.call("parallel_search", { query: "dates", afterDate: "2026-02-30" }, "k", config),
+      InvalidRequestError,
+    );
+
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/v1/extract")) {
+        return Response.json({
+          extract_id: "ext-cov",
+          results: [{
+            url: "https://example.com/guide/",
+            title: "Excerpt Guide",
+            published_at: "2026-11-05T08:00:00Z",
+            excerpts: ["Focused excerpt only."],
+          }],
+          errors: [],
+        });
+      }
+      return Response.json({
+        results: [
+          { title: "Broken", image_url: "", source_page_url: "https://example.com/broken" },
+          { title: "Good", image_url: "https://cdn.example.com/good.png", source_page_url: "https://example.com/good" },
+        ],
+      });
+    };
+
+    const extracted = await adapter.call("parallel_extract", {
+      url: "https://example.com/guide",
+      fullContent: false,
+    }, "k", config) as {
+      text: string;
+      date?: string;
+      excerptOnly?: boolean;
+      coverage?: string;
+      batchPages: Array<{ url: string; date?: string; excerptOnly?: boolean; coverage?: string }>;
+      batchErrors?: unknown[];
+    };
+    assert.equal(extracted.date, "2026-11-05");
+    assert.equal(extracted.excerptOnly, true);
+    assert.equal(extracted.coverage, "excerpt");
+    assert.equal(extracted.batchPages[0]?.url, "https://example.com/guide");
+    assert.equal(extracted.batchPages[0]?.coverage, "excerpt");
+    assert.equal(extracted.batchErrors, undefined);
+    assert.match(extracted.text, /URL: https:\/\/example\.com\/guide \(2026-11-05\)/);
+
+    const images = await adapter.call("parallel_image_search", { query: "chart", limit: 1 }, "k", config) as {
+      items: Array<{ imageUrl: string }>;
+    };
+    assert.equal(images.items.length, 1);
+    assert.equal(images.items[0]?.imageUrl, "https://cdn.example.com/good.png");
   } finally {
     globalThis.fetch = originalFetch;
   }

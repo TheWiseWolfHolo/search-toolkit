@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { abortError, HttpError, InvalidRequestError, isAbortError } from "../src/errors.js";
+import { abortError, HttpError, InvalidRequestError, isAbortError, ProviderFaultError } from "../src/errors.js";
 import { callWithRotation } from "../src/keys.js";
 import { RestProvider, searchTool } from "../src/rest/base.js";
 import { keyFingerprint, penaltyFor, RotationStore } from "../src/rotation.js";
@@ -266,12 +266,12 @@ test("half-open recovery leases a single canary probe under drain and sticky str
     t.mock.timers.tick(31_000);
     assert.deepEqual(store.slotSummary("serper", keys).healthy, [0, 1]);
 
-    // A benched backup cannot take traffic, so a recovering primary must stay selectable.
+    // A sole recovering slot still admits exactly one canary.
     store.record(store.select("serper", keys, { pin: 1 }), { ok: false, latencyMs: 5, httpStatus: 401 });
     const sole = store.select("serper", keys, { strategy: "drain" });
     assert.equal(sole.slot, 0);
-    assert.equal(sole.probeUntil, undefined);
-    assert.equal(store.select("serper", keys, { strategy: "drain" }).slot, 0);
+    assert.equal(sole.probeUntil, Date.now() + 30_000);
+    assert.throws(() => store.select("serper", keys, { strategy: "drain" }), /no healthy/);
   });
 });
 
@@ -480,5 +480,58 @@ test("an older positive quota read does not restore a newly exhausted key", (t) 
     assert.equal(store.status("vercel_gateway", keys).keys[0]?.status.status, "healthy");
     assert.equal(store.status("vercel_gateway", keys).keys[0]?.status.quota_stale, undefined);
   });
+});
+
+test("single-slot canary backs off from 30s to 5m on repeated transport failures and clears on success", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  withStore((store) => {
+    const keys = ["test-probe"];
+    store.record(store.select("p", keys), { ok: false, httpStatus: 429, latencyMs: 1 });
+    t.mock.timers.tick(61_000);
+    for (const seconds of [30, 60, 120, 240, 300, 300]) {
+      const probe = store.select("p", keys);
+      assert.throws(() => store.select("p", keys), /no healthy/);
+      store.record(probe, { ok: false, latencyMs: 2_000, ...(seconds === 30 ? { httpStatus: 503 } : {}) });
+      assert.equal(store.slotStates("p", keys)[0]?.until, Date.now() + seconds * 1000);
+      t.mock.timers.tick(seconds * 1000);
+    }
+    store.record(store.select("p", keys), { ok: true, latencyMs: 10 });
+    assert.equal(store.select("p", keys).probeUntil, undefined);
+  });
+});
+
+test("drain skips non-renewable depleted credits and non-idempotent calls avoid sunk keys", () => {
+  withStore((store) => {
+    const keys = ["spent", "backup"];
+    store.recordQuota("p", keys[0]!, 0);
+    store.database().exec("UPDATE key_state SET cooldown_until=0");
+    assert.equal(store.select("p", keys, { strategy: "drain", keyMeta: [{ renewable: false }] }).slot, 1);
+    assert.equal(store.select("p", keys, { strategy: "drain", idempotent: false }).slot, 1);
+    assert.throws(() => store.select("p", [keys[0]!], { idempotent: false }), /no healthy/);
+  });
+});
+
+test("only independent accounts can retry account exhaustion or workspace throttling", async (t) => {
+  const rotation = new RotationStore(":memory:");
+  t.after(() => rotation.close());
+  const config: ProviderConfig = {
+    enabled: true, auto: [], strategy: "drain", integration: { kind: "rest", adapter: "exa" },
+    keys: ["a", "b", "unknown", "c"], keyMeta: [{ account: "one" }, { account: "one" }, {}, { account: "two" }],
+  };
+  for (const status of [402, 429]) {
+    const tried: number[] = [];
+    const run = (none: boolean) => callWithRotation(rotation, "exa", config, { tools: ["exa_search"] }, async (selection) => {
+      tried.push(selection.slot);
+      if (selection.slot !== 3) throw new ProviderFaultError("workspace", {
+        scope: "workspace", acceptance: "not_accepted", status, benchScope: none ? "none" : "account",
+      });
+      return selection.slot;
+    });
+    assert.equal(await run(false), 3);
+    assert.deepEqual(tried, [0, 3]);
+    tried.length = 0;
+    await assert.rejects(run(true), /workspace/);
+    assert.deepEqual(tried, [0]);
+  }
 });
 

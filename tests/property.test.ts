@@ -87,7 +87,7 @@ property("failure matrix preserves cancellation, key attribution, and retry guar
   const genericKinds = {
     400: "invalid_request", 401: "key_auth", 402: "quota_exhausted", 403: "key_auth", 404: "invalid_request",
     408: "timeout", 410: "transient_upstream", 422: "invalid_request", 425: "transient_upstream", 429: "rate_limit",
-    432: "policy_block", 433: "policy_block", 434: "shared_rate_limit", 451: "policy_block",
+    432: "account_exhausted", 433: "account_exhausted", 434: "shared_rate_limit", 451: "policy_block",
     500: "transient_upstream", 502: "transient_upstream", 503: "transient_upstream",
   } as Record<number, ReturnType<typeof classifyFailure>["kind"]>;
   const quiet = { benchKey: false, retryNextKey: false, failoverProvider: false, penalizeProvider: false };
@@ -113,9 +113,9 @@ property("failure matrix preserves cancellation, key attribution, and retry guar
             assert.equal(shouldFailoverProvider(error), classifyFailure(error).failoverProvider);
             if (!callerAborted && bodyClass === "generic") {
               assert.equal(classified.kind, status === undefined ? "tool_error" : genericKinds[status]);
-              assert.equal(classified.failoverProvider, idempotent && status !== undefined && ![400, 404, 410, 422, 432, 433, 451].includes(status));
+              assert.equal(classified.failoverProvider, idempotent && status !== undefined && ![400, 404, 410, 422, 451].includes(status));
             }
-            if (classified.kind === "quota_exhausted") assert.deepEqual(flags, { exhausted: true });
+            if (classified.kind === "quota_exhausted" || classified.kind === "account_exhausted") assert.deepEqual(flags, { exhausted: true });
             if (classified.kind === "plan_limit") assert.deepEqual(flags, { planLimit: true });
             if (callerAborted) {
               assert.equal(classified.kind, "caller_abort");
@@ -125,11 +125,17 @@ property("failure matrix preserves cancellation, key attribution, and retry guar
               assert.equal(classified.benchKey, false);
               assert.equal(classified.retryNextKey, false);
               assert.deepEqual(flags, { nonKeyError: true });
-            } else if ((bodyClass === "policyBlock" && status === 403) || (bodyClass !== "targetPage" && (status === 433 || status === 451))) {
+            } else if ((bodyClass === "policyBlock" && status === 403) || (bodyClass !== "targetPage" && status === 451)) {
               assert.equal(classified.kind, "policy_block");
               assert.deepEqual(actions(classified), quiet);
               assert.deepEqual(flags, { nonKeyError: true });
               assert.equal(shouldFailoverProvider(error), false);
+            } else if (bodyClass !== "targetPage" && status === 433) {
+              assert.equal(classified.kind, "account_exhausted");
+              assert.equal(classified.benchKey, true);
+              assert.equal(classified.retryNextKey, false);
+              assert.equal(classified.failoverProvider, idempotent);
+              assert.deepEqual(flags, { exhausted: true });
             } else if (error instanceof TargetPageError) {
               assert.equal(classified.kind, "target_page");
               const terminal = status !== undefined && [401, 403, 404, 410, 429, 451].includes(status);
@@ -174,10 +180,11 @@ type Slot = {
   health_version: number;
   health_changed_at: number | null;
   quota_checked_at: number | null;
+  last_success_at: number | null;
 };
 const healthySlot = (): Slot => ({
   status: "healthy", cooldown_until: null, strikes: 0, last_penalty_at: null, probe_until: null,
-  health_version: 0, health_changed_at: null, quota_checked_at: null,
+  health_version: 0, health_changed_at: null, quota_checked_at: null, last_success_at: null,
 });
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -193,7 +200,7 @@ property("rotation agrees with a seeded state machine across all strategies", (t
   const store = new RotationStore(":memory:");
   t.after(() => store.close());
   const read = store.database().prepare(
-    "SELECT status, cooldown_until, strikes, last_penalty_at, probe_until, health_version, health_changed_at, quota_checked_at FROM key_state WHERE provider = ? AND fp = ?",
+    "SELECT status, cooldown_until, strikes, last_penalty_at, probe_until, health_version, health_changed_at, quota_checked_at, last_success_at FROM key_state WHERE provider = ? AND fp = ?",
   );
   function changeHealth(row: Slot, status: Slot["status"]) {
     row.health_version += 1;
@@ -251,7 +258,7 @@ property("rotation agrees with a seeded state machine across all strategies", (t
           assert.equal(chosen.slot, expected);
           assert.ok((selected.cooldown_until ?? 0) <= now || (allowExhausted && selected.status === "exhausted"));
           const recovering = selected.status !== "healthy" && !(allowExhausted && selected.status === "exhausted");
-          const lease = recovering && candidates.length > 1 ? now + 30_000 : undefined;
+          const lease = recovering ? now + 30_000 : undefined;
           assert.equal(chosen.probeUntil, lease);
           if (recovering && candidates.length === 1) coverage.onlyRecovering += 1;
           if (lease !== undefined) {
@@ -277,16 +284,20 @@ property("rotation agrees with a seeded state machine across all strategies", (t
         if (op === "quotaAuth") store.recordQuotaAuthError(provider, selection.key, status, "advisory billing error");
         else store.record(selection, { ok, latencyMs: 1, httpStatus: status, planLimit, nonKeyError, preserveExhausted: kind === "preserveExhausted" });
 
+        if (ok) state.last_success_at = now;
         if (!nonKeyError && now - (state.last_penalty_at ?? now) > 24 * HOUR) state.strikes = 0;
         if (ok && !(kind === "preserveExhausted" && before.status === "exhausted")) {
           if (before.status !== "healthy") changeHealth(state, "healthy");
         } else if (status !== 500) {
           const penalty = testPenalties[status];
           const until = now + penalty.windows[Math.min(state.strikes, 2)]!;
-          changeHealth(state, penalty.status);
-          state.strikes += 1;
-          state.cooldown_until = op === "quotaAuth" ? Math.max(before.cooldown_until ?? 0, until) : until;
-          state.last_penalty_at = now;
+          const severity = { healthy: 0, cooldown: 1, exhausted: 2, disabled: 3 };
+          if ((before.cooldown_until ?? 0) <= now || severity[penalty.status] >= severity[before.status]) {
+            changeHealth(state, penalty.status);
+            state.strikes += 1;
+            state.cooldown_until = Math.max(before.cooldown_until ?? 0, until);
+            state.last_penalty_at = now;
+          }
         }
       } else if (op === "quota") {
         const remaining = step === 1 ? 1 : random.coin() ? 0 : random.int(50) + 1;
@@ -298,7 +309,7 @@ property("rotation agrees with a seeded state machine across all strategies", (t
         const checkedAt = Math.min(readStartedAt, now);
         const current = checkedAt >= Math.max(before.health_changed_at ?? 0, before.quota_checked_at ?? 0);
         state.quota_checked_at = Math.max(before.quota_checked_at ?? 0, checkedAt);
-        if (remaining === 0 && exhaustOnZero && current && (before.status === "healthy" || before.status === "exhausted")) {
+        if (remaining === 0 && exhaustOnZero && current && checkedAt >= (before.last_success_at ?? 0) && (before.status === "healthy" || before.status === "exhausted")) {
           changeHealth(state, "exhausted");
           state.cooldown_until = Math.max(before.cooldown_until ?? 0, now + 6 * HOUR);
           state.last_penalty_at = now;
@@ -385,7 +396,8 @@ property("private IP detection agrees with BlockList across address families and
     compare(address, deniedV4);
     compare(`::ffff:${address}`, ipv4.check(`::ffff:${address}`, "ipv6"), address);
     compare(`::ffff:${hex}`, deniedV4, address);
-    compare(`::${random.coin() ? address : hex}`, deniedV4, address);
+    // Deprecated RFC 4291 IPv4-compatible ::/96 addresses are always treated as non-public.
+    compare(`::${random.coin() ? address : hex}`, true, address);
     compare(`2002:${hex}::${random.int(0x10000).toString(16)}`, deniedV4, address);
 
     // Expand the fixture prefix before varying its host bits.
@@ -663,12 +675,12 @@ property("search and fetch share equivalent cache keys and isolate different key
         assert.equal(jsonResult(await toolkit.callTool("search_auto", search, { routingPreset: preset })).isError, undefined);
         assert.equal(requests, before + 1);
         const cachedSearch = jsonResult(await toolkit.callTool("search_auto", searchVariant, { routingPreset: preset }));
-        assert.match(cachedSearch.content?.[0]?.text ?? "", /"cached":/);
+        assert.match(cachedSearch.content?.[0]?.text ?? "", /\| cached \d+[sm]\]$/);
         assert.equal(requests, before + 1);
         assert.equal(jsonResult(await toolkit.callTool("fetch_auto", fetchArgs, { routingPreset: preset })).isError, undefined);
         assert.equal(requests, before + 2);
         const cachedFetch = jsonResult(await toolkit.callTool("fetch_auto", { ...fetchArgs, url: `${fetchArgs.url}#section` }, { routingPreset: preset }));
-        assert.match(cachedFetch.content?.[0]?.text ?? "", /"cached":/);
+        assert.match(cachedFetch.content?.[0]?.text ?? "", /\| cached \d+[sm]\]$/);
         assert.equal(requests, before + 2);
       }
       assert.equal(routeKeys.size, 3);
@@ -958,7 +970,11 @@ property("MCP strips internal output and redacts registered secrets without losi
       rejectedText = internal;
       const denied = await client.callTool({ name: "search_pool_status", arguments: {} });
       assert.equal(denied.isError, true);
-      assert.deepEqual(denied.content, [{ type: "text", text: `${visible} <redacted> <redacted>` }]);
+      const deniedText = String((denied.content as Array<{ text?: string }>)[0]?.text ?? "");
+      assert.match(deniedText, /^\[error: [A-Z_]+ \| retryable=(?:yes|no)\]\n/);
+      assert.ok(deniedText.includes(`${visible} <redacted> <redacted>`), `missing redacted text in: ${deniedText}`);
+      assert.equal(deniedText.includes(secret), false);
+      assert.equal(deniedText.includes(encoded), false);
       assert.equal(redact(internal), `${visible} <redacted> <redacted>`);
     }
   } finally {

@@ -3,24 +3,67 @@ import { HttpError, InvalidRequestError, PlanLimitError } from "../../errors.js"
 import { redact } from "../../provenance.js";
 import type { ProviderConfig, SearchItem } from "../../types.js";
 import {
-  DEFAULT_MAX_JSON_BYTES, endpointOf, getJson, parseRateLimitResetMs, rateLimitWindows, READ_ONLY_OPEN,
-  readLimitedText, requestJson, searchTool, timeoutOf,
-  type RequestJsonOptions, type RestAdapter, type RestAdapterContext,
+  parseRateLimitResetMs, rateLimitWindows, READ_ONLY_OPEN, searchTool, timeoutOf,
+  type RestAdapter, type RestAdapterContext,
 } from "../base.js";
-import { normalizeBraveImage, normalizeItem, numberArg, objectRecord, stringArg, stringValue } from "../normalize.js";
+import {
+  getProviderJson, postProviderJson, postProviderSse, resolveProviderEndpoint, type HttpErrorContext,
+} from "../http.js";
+import {
+  cleanHighlightText, normalizeBraveImage, normalizeItem, numberArg, numberValue, objectRecord, stringArg, stringValue,
+} from "../normalize.js";
+import { requireNonBlankQuery } from "../schema.js";
+
+const BRAVE_ROOT = "https://api.search.brave.com";
+const BRAVE_KNOWN_SUFFIXES = [
+  "/res/v1/web/search",
+  "/res/v1/news/search",
+  "/res/v1/images/search",
+  "/res/v1/videos/search",
+  "/res/v1/llm/context",
+  "/res/v1/chat/completions",
+  "/res/v1",
+] as const;
+
+const BRAVE_ERROR_CODE_RE = /\b(SUBSCRIPTION_TOKEN_INVALID|SUBSCRIPTION_NOT_FOUND|QUOTA_LIMITED|OPTION_NOT_IN_PLAN|RESOURCE_NOT_ALLOWED)\b/i;
+
+function parseBraveMonthlyQuota(headers: Headers): { limit: number; remaining?: number; reset?: number } | undefined {
+  const limit = rateLimitWindows(headers.get("x-ratelimit-limit") ?? headers.get("ratelimit-limit"))[1];
+  if (limit === undefined) return undefined;
+  const remaining = rateLimitWindows(headers.get("x-ratelimit-remaining") ?? headers.get("ratelimit-remaining"))[1];
+  const reset = rateLimitWindows(headers.get("x-ratelimit-reset") ?? headers.get("ratelimit-reset"))[1];
+  return {
+    limit,
+    ...(remaining !== undefined ? { remaining } : {}),
+    ...(reset !== undefined ? { reset } : {}),
+  };
+}
+
+function isBraveMonthlyQuotaExhausted(headers: Headers): boolean {
+  const monthly = parseBraveMonthlyQuota(headers);
+  return monthly !== undefined && monthly.limit > 0 && monthly.remaining === 0;
+}
 
 function observeBraveQuota(headers: Headers, context?: RestAdapterContext): void {
   if (!context?.recordMonthlyRequestQuota) return;
-  const limit = rateLimitWindows(headers.get("x-ratelimit-limit") ?? headers.get("ratelimit-limit"))[1];
-  if (limit === undefined) return;
-  const remaining = rateLimitWindows(headers.get("x-ratelimit-remaining") ?? headers.get("ratelimit-remaining"))[1];
-  const reset = rateLimitWindows(headers.get("x-ratelimit-reset") ?? headers.get("ratelimit-reset"))[1];
+  const monthly = parseBraveMonthlyQuota(headers);
+  if (!monthly) return;
   context.recordMonthlyRequestQuota({
-    limit,
-    remaining: limit > 0 ? remaining ?? null : null,
-    ...(limit > 0 && reset !== undefined ? { resetsAt: Date.now() + reset * 1000 } : {}),
+    limit: monthly.limit,
+    remaining: monthly.limit > 0 ? monthly.remaining ?? null : null,
+    ...(monthly.limit > 0 && monthly.reset !== undefined ? { resetsAt: Date.now() + monthly.reset * 1000 } : {}),
     scope: context.account ? "account" : "key",
   });
+}
+
+function extractBraveErrorCodeFromBody(parsed: Record<string, unknown> | undefined, rawText: string): string {
+  if (parsed) {
+    const nested = objectRecord(parsed.error);
+    const code = stringValue(nested.code) ?? stringValue(parsed.code);
+    if (code) return code.trim().toUpperCase();
+  }
+  const match = rawText.match(BRAVE_ERROR_CODE_RE);
+  return match?.[1]?.toUpperCase() ?? "";
 }
 
 function extractBraveErrorCode(message: string): string {
@@ -35,7 +78,7 @@ function extractBraveErrorCode(message: string): string {
       // Truncated or non-JSON error body; fall back to known Brave error codes below.
     }
   }
-  const match = message.match(/\b(SUBSCRIPTION_TOKEN_INVALID|SUBSCRIPTION_NOT_FOUND|QUOTA_LIMITED|OPTION_NOT_IN_PLAN|RESOURCE_NOT_ALLOWED)\b/i);
+  const match = message.match(BRAVE_ERROR_CODE_RE);
   return match?.[1]?.toUpperCase() ?? "";
 }
 
@@ -62,28 +105,76 @@ export function classifyBraveError(error: unknown): unknown {
   return error;
 }
 
-async function braveGetJson(
-  url: string,
-  headers: Record<string, string>,
-  options: RequestJsonOptions,
-): Promise<Record<string, unknown>> {
-  try {
-    return await getJson(url, headers, options);
-  } catch (error) {
-    throw classifyBraveError(error);
+/** Classify Brave HTTP failures on the FULL untrimmed body + response headers before truncation. */
+function classifyBraveHttpError(ctx: HttpErrorContext): Error | undefined {
+  const code = extractBraveErrorCodeFromBody(ctx.parsed, ctx.rawText);
+  const safe = redact(ctx.rawText).slice(0, 500);
+  const message = `HTTP ${ctx.status}: ${safe}`;
+
+  if (ctx.status === 422 && code === "SUBSCRIPTION_TOKEN_INVALID") {
+    return new HttpError(message, 401);
   }
+  if (ctx.status === 404 && code === "SUBSCRIPTION_NOT_FOUND") {
+    return new PlanLimitError(new HttpError(message, 404));
+  }
+  if (ctx.status === 429 && (code === "QUOTA_LIMITED" || isBraveMonthlyQuotaExhausted(ctx.headers))) {
+    return new HttpError(message, 402, ctx.retryAfterMs);
+  }
+  if ((ctx.status === 400 && code === "OPTION_NOT_IN_PLAN")
+    || (ctx.status === 403 && code === "RESOURCE_NOT_ALLOWED")) {
+    return new PlanLimitError(new HttpError(message, ctx.status));
+  }
+  return undefined;
 }
 
-async function braveRequestJson(
-  url: string,
-  init: RequestInit,
-  options: RequestJsonOptions,
-): Promise<Record<string, unknown>> {
-  try {
-    return await requestJson(url, init, options);
-  } catch (error) {
-    throw classifyBraveError(error);
+/** Classify mid-stream `chunk.error` or `event: error` frames in Brave Answers SSE so key rotation works. */
+function classifyBraveSseChunkError(
+  chunk: Record<string, unknown>,
+  headers: Headers | undefined,
+): Error {
+  const rawErr = chunk.error;
+  const errObj = rawErr && typeof rawErr === "object" && !Array.isArray(rawErr)
+    ? rawErr as Record<string, unknown>
+    : chunk;
+  const code = (stringValue(errObj.code) ?? stringValue(chunk.code) ?? "").trim().toUpperCase();
+  const type = (stringValue(errObj.type) ?? stringValue(chunk.type) ?? "").trim().toLowerCase();
+  const rawMessage = stringValue(errObj.message)
+    ?? (typeof rawErr === "string" ? rawErr : undefined)
+    ?? stringValue(chunk.message)
+    ?? JSON.stringify(rawErr ?? chunk);
+  const safe = redact(rawMessage).slice(0, 500);
+  const rawStatus = numberValue(errObj.status)
+    ?? numberValue(errObj.status_code)
+    ?? numberValue(errObj.statusCode)
+    ?? numberValue(chunk.status);
+  const status = rawStatus !== undefined && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599
+    ? rawStatus
+    : undefined;
+  const retryAfterMs = headers ? parseRateLimitResetMs(headers) : undefined;
+
+  if (code === "SUBSCRIPTION_TOKEN_INVALID") {
+    return new HttpError(`HTTP 401 (SUBSCRIPTION_TOKEN_INVALID): ${safe}`, 401);
   }
+  if (code === "SUBSCRIPTION_NOT_FOUND" || code === "OPTION_NOT_IN_PLAN" || code === "RESOURCE_NOT_ALLOWED") {
+    return new PlanLimitError(new HttpError(`HTTP ${status ?? 403} (${code}): ${safe}`, status ?? 403));
+  }
+  if (code === "QUOTA_LIMITED") {
+    return new HttpError(`HTTP 402 (QUOTA_LIMITED): ${safe}`, 402, retryAfterMs);
+  }
+  if (status === 429 || type.includes("rate_limit") || code.includes("RATE_LIMIT")) {
+    const mappedStatus = headers && isBraveMonthlyQuotaExhausted(headers) ? 402 : 429;
+    return new HttpError(`HTTP ${mappedStatus}${code ? ` (${code})` : ""}: ${safe}`, mappedStatus, retryAfterMs);
+  }
+  if (status !== undefined) {
+    return new HttpError(`HTTP ${status}${code ? ` (${code})` : ""}: ${safe}`, status, retryAfterMs);
+  }
+  if (/unauthori[sz]ed|invalid[\s_-]+(?:token|api[\s_-]?key)|authentication/i.test(`${type} ${safe}`)) {
+    return new HttpError(`HTTP 401: ${safe}`, 401);
+  }
+  if (/quota|credit|insufficient[\s_-]+balance|payment/i.test(`${type} ${safe}`)) {
+    return new HttpError(`HTTP 402: ${safe}`, 402, retryAfterMs);
+  }
+  return new HttpError(`HTTP 502: Brave Answers SSE error: ${safe}`, 502);
 }
 
 interface BraveVideoSearchItem extends SearchItem {
@@ -122,6 +213,47 @@ function normalizeBraveVideo(row: unknown): BraveVideoSearchItem {
     ...(publisher ? { publisher } : {}),
     ...(thumbnailUrl ? { thumbnailUrl } : {}),
   };
+}
+
+function extractBraveWebAnswer(data: Record<string, unknown>): string | undefined {
+  const sections: string[] = [];
+
+  const infobox = objectRecord(data.infobox);
+  const boxEntry = Array.isArray(infobox.results) && infobox.results.length
+    ? objectRecord(infobox.results[0])
+    : infobox;
+  const boxTitle = cleanHighlightText(stringValue(boxEntry.title)?.trim() ?? "");
+  const boxDesc = cleanHighlightText(
+    stringValue(boxEntry.long_desc)?.trim()
+    || stringValue(boxEntry.description)?.trim()
+    || "",
+  );
+  const attrs: string[] = [];
+  if (Array.isArray(boxEntry.attributes)) {
+    for (const pair of boxEntry.attributes.slice(0, 4)) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const k = cleanHighlightText(String(pair[0] ?? "").trim());
+      const v = cleanHighlightText(String(pair[1] ?? "").trim());
+      if (k && v) attrs.push(`${k}: ${v}`);
+    }
+  }
+  if (boxDesc || attrs.length) {
+    sections.push([boxTitle, boxDesc, attrs.join(" · ")].filter(Boolean).join("\n"));
+  }
+
+  const faq = objectRecord(data.faq);
+  if (Array.isArray(faq.results) && faq.results.length) {
+    const qaLines: string[] = [];
+    for (const entry of faq.results.slice(0, 3)) {
+      const rec = objectRecord(entry);
+      const q = cleanHighlightText(stringValue(rec.question)?.trim() ?? "");
+      const a = cleanHighlightText(stringValue(rec.answer)?.trim() ?? "");
+      if (q && a) qaLines.push(`Q: ${q}\nA: ${a}`);
+    }
+    if (qaLines.length) sections.push(qaLines.join("\n\n"));
+  }
+
+  return sections.length ? sections.join("\n\n") : undefined;
 }
 
 interface BraveAnswerCitation {
@@ -177,6 +309,20 @@ function extractBraveAnswerCitations(
     }
   }
   return citations;
+}
+
+/** Remove inline `<citation>{...}</citation>` JSON blocks from answer prose without mangling surrounding spacing or indentation. */
+function stripBraveCitationTags(content: string): string {
+  return content
+    .replace(/([ \t]*)(?:<citation>[\s\S]*?<\/citation>[ \t]*)+/gi, (match, before: string, offset: number, full: string) => {
+      const prevChar = offset > 0 ? full[offset - 1] ?? "" : "";
+      const nextChar = full[offset + match.length] ?? "";
+      const hasTrailingSpace = /[ \t]$/.test(match);
+      if (!prevChar || prevChar === "\n" || prevChar === "\r") return "";
+      if (!nextChar || /^[\n\r.,;:!?)\]]/.test(nextChar)) return "";
+      return before || hasTrailingSpace ? " " : "";
+    })
+    .trim();
 }
 
 export class BraveAdapter implements RestAdapter {
@@ -332,13 +478,14 @@ export class BraveAdapter implements RestAdapter {
     if (tool !== "brave_web_search" && tool !== "brave_news_search") {
       throw new InvalidRequestError(`Unsupported Brave tool: ${tool}`);
     }
+    const query = requireNonBlankQuery(args, "query", tool);
     const kind = tool === "brave_news_search" ? "news" : "web";
     const maxLimit = kind === "news" ? 50 : 20;
     const limit = Math.min(maxLimit, Math.max(1, Math.round(numberArg(args, "limit", 6))));
-    const url = new URL(endpointOf(config, "https://api.search.brave.com", `/res/v1/${kind}/search`));
+    const url = new URL(resolveProviderEndpoint(config, BRAVE_ROOT, `/res/v1/${kind}/search`, BRAVE_KNOWN_SUFFIXES));
     // Plain text on Web Search (News Search does not accept text_decorations).
     if (kind === "web") url.searchParams.set("text_decorations", "false");
-    url.searchParams.set("q", stringArg(args, "query"));
+    url.searchParams.set("q", query);
     url.searchParams.set("count", String(limit));
     const country = stringArg(args, "country").trim();
     if (country) url.searchParams.set("country", country.toUpperCase());
@@ -362,17 +509,36 @@ export class BraveAdapter implements RestAdapter {
         if (typeof goggle === "string" && goggle) url.searchParams.append("goggles", goggle);
       }
     }
-    const data = await braveGetJson(url.toString(), { Accept: "application/json", "X-Subscription-Token": key }, {
-      timeoutMs: timeoutOf(config, 15_000),
-      signal: context?.signal,
-      onHeaders: (headers) => observeBraveQuota(headers, context),
-    });
+    const data = await getProviderJson(
+      url.toString(),
+      { Accept: "application/json", "X-Subscription-Token": key },
+      {
+        timeoutMs: timeoutOf(config, 15_000),
+        signal: context?.signal,
+        providerLabel: "Brave",
+        onHeaders: (headers) => observeBraveQuota(headers, context),
+        classifyHttpError: classifyBraveHttpError,
+      },
+    );
     const container = data[kind] as Record<string, unknown> | undefined;
     const rows = container?.results ?? data.results;
+    const items: SearchItem[] = Array.isArray(rows)
+      ? rows.slice(0, limit).map((row) => {
+          const rec = objectRecord(row);
+          const item = normalizeItem(rec, { html: true, dateKeys: ["page_age", "age"] });
+          if (kind === "web") {
+            const profile = objectRecord(rec.profile);
+            const rawSiteName = stringValue(profile.long_name)?.trim() || stringValue(profile.name)?.trim();
+            const siteName = rawSiteName ? cleanHighlightText(rawSiteName) : undefined;
+            if (siteName) return { ...item, siteName };
+          }
+          return item;
+        })
+      : [];
+    const answer = kind === "web" ? extractBraveWebAnswer(data) : undefined;
     return {
-      items: Array.isArray(rows)
-        ? rows.slice(0, limit).map((row) => normalizeItem(row, { html: true, dateKeys: ["page_age", "age"] }))
-        : [],
+      items,
+      ...(answer ? { answer } : {}),
     };
   }
 
@@ -382,9 +548,10 @@ export class BraveAdapter implements RestAdapter {
     config?: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
+    const query = requireNonBlankQuery(args, "query", "brave_image_search");
     const limit = Math.min(200, Math.max(1, Math.round(numberArg(args, "limit", 10))));
-    const url = new URL(endpointOf(config, "https://api.search.brave.com", "/res/v1/images/search"));
-    url.searchParams.set("q", stringArg(args, "query"));
+    const url = new URL(resolveProviderEndpoint(config, BRAVE_ROOT, "/res/v1/images/search", BRAVE_KNOWN_SUFFIXES));
+    url.searchParams.set("q", query);
     url.searchParams.set("count", String(limit));
     url.searchParams.set("country", stringArg(args, "country", "ALL").trim().toUpperCase() || "ALL");
     for (const [source, target] of [["searchLang", "search_lang"], ["safesearch", "safesearch"]] as const) {
@@ -392,12 +559,29 @@ export class BraveAdapter implements RestAdapter {
       if (value) url.searchParams.set(target, value);
     }
     if (typeof args.spellcheck === "boolean") url.searchParams.set("spellcheck", String(args.spellcheck));
-    const data = await braveGetJson(url.toString(), { Accept: "application/json", "X-Subscription-Token": key }, {
-      timeoutMs: timeoutOf(config, 15_000),
-      signal: context?.signal,
-      onHeaders: (headers) => observeBraveQuota(headers, context),
-    });
-    return { items: Array.isArray(data.results) ? data.results.slice(0, limit).map(normalizeBraveImage) : [] };
+    const data = await getProviderJson(
+      url.toString(),
+      { Accept: "application/json", "X-Subscription-Token": key },
+      {
+        timeoutMs: timeoutOf(config, 15_000),
+        signal: context?.signal,
+        providerLabel: "Brave",
+        onHeaders: (headers) => observeBraveQuota(headers, context),
+        classifyHttpError: classifyBraveHttpError,
+      },
+    );
+    const rawResults = Array.isArray(data.results) ? data.results : [];
+    const items = rawResults
+      .map((row) => {
+        const normalized = normalizeBraveImage(row);
+        if (normalized.imageUrl) return normalized;
+        const rec = objectRecord(row);
+        const directUrl = stringValue(rec.imageUrl)?.trim() || stringValue(rec.image_url)?.trim() || "";
+        return directUrl ? { ...normalized, imageUrl: directUrl } : normalized;
+      })
+      .filter((item) => Boolean(item.imageUrl))
+      .slice(0, limit);
+    return { items };
   }
 
   private async callVideoSearch(
@@ -406,9 +590,10 @@ export class BraveAdapter implements RestAdapter {
     config?: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
+    const query = requireNonBlankQuery(args, "query", "brave_video_search");
     const limit = Math.min(50, Math.max(1, Math.round(numberArg(args, "limit", 10))));
-    const url = new URL(endpointOf(config, "https://api.search.brave.com", "/res/v1/videos/search"));
-    url.searchParams.set("q", stringArg(args, "query"));
+    const url = new URL(resolveProviderEndpoint(config, BRAVE_ROOT, "/res/v1/videos/search", BRAVE_KNOWN_SUFFIXES));
+    url.searchParams.set("q", query);
     url.searchParams.set("count", String(limit));
     const country = stringArg(args, "country").trim();
     if (country) url.searchParams.set("country", country.toUpperCase());
@@ -422,11 +607,17 @@ export class BraveAdapter implements RestAdapter {
     }
     if (typeof args.spellcheck === "boolean") url.searchParams.set("spellcheck", String(args.spellcheck));
     if (typeof args.offset === "number" && Number.isFinite(args.offset)) url.searchParams.set("offset", String(args.offset));
-    const data = await braveGetJson(url.toString(), { Accept: "application/json", "X-Subscription-Token": key }, {
-      timeoutMs: timeoutOf(config, 15_000),
-      signal: context?.signal,
-      onHeaders: (headers) => observeBraveQuota(headers, context),
-    });
+    const data = await getProviderJson(
+      url.toString(),
+      { Accept: "application/json", "X-Subscription-Token": key },
+      {
+        timeoutMs: timeoutOf(config, 15_000),
+        signal: context?.signal,
+        providerLabel: "Brave",
+        onHeaders: (headers) => observeBraveQuota(headers, context),
+        classifyHttpError: classifyBraveHttpError,
+      },
+    );
     const rows = data.results;
     return {
       items: Array.isArray(rows) ? rows.slice(0, limit).map(normalizeBraveVideo) : [],
@@ -439,8 +630,7 @@ export class BraveAdapter implements RestAdapter {
     config?: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
-    const query = stringArg(args, "query").trim();
-    if (!query) throw new InvalidRequestError("brave_answer requires a non-empty query");
+    const query = requireNonBlankQuery(args, "query", "brave_answer");
     const model = stringArg(args, "model", "brave").trim() || "brave";
     const wantsStream = args.enableEntities === true || args.enableCitations === true || args.enableResearch === true;
     const body: Record<string, unknown> = {
@@ -459,25 +649,24 @@ export class BraveAdapter implements RestAdapter {
     const safesearch = stringArg(args, "safesearch").trim();
     if (safesearch) body.safesearch = safesearch;
 
-    const url = endpointOf(config, "https://api.search.brave.com", "/res/v1/chat/completions");
+    const url = resolveProviderEndpoint(config, BRAVE_ROOT, "/res/v1/chat/completions", BRAVE_KNOWN_SUFFIXES);
     const timeoutMs = timeoutOf(config, wantsStream && args.enableResearch === true ? 90_000 : 45_000);
     if (wantsStream) {
       return this.callAnswerSse(url, key, body, timeoutMs, context);
     }
 
-    const data = await braveRequestJson(url, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-        "X-Subscription-Token": key,
+    const data = await postProviderJson(
+      url,
+      { Accept: "application/json", "X-Subscription-Token": key },
+      body,
+      {
+        timeoutMs,
+        signal: context?.signal,
+        providerLabel: "Brave",
+        onHeaders: (headers) => observeBraveQuota(headers, context),
+        classifyHttpError: classifyBraveHttpError,
       },
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs,
-      ...(context?.signal ? { signal: context.signal } : {}),
-      onHeaders: (headers) => observeBraveQuota(headers, context),
-    });
+    );
 
     const choices = Array.isArray(data.choices) ? data.choices : [];
     const firstChoice = objectRecord(choices[0]);
@@ -487,12 +676,13 @@ export class BraveAdapter implements RestAdapter {
       throw new HttpError("HTTP 502: Brave Answers returned no answer content", 502, undefined, { noKeyRetry: true });
     }
     const citations = extractBraveAnswerCitations(data, message, content);
+    const cleaned = stripBraveCitationTags(content);
     const responseModel = stringValue(data.model);
     const usage = data.usage && typeof data.usage === "object" && !Array.isArray(data.usage)
       ? data.usage as Record<string, unknown>
       : undefined;
     return {
-      text: content.trim(),
+      text: cleaned,
       ...(citations.length ? { citations } : {}),
       ...(responseModel ? { model: responseModel } : {}),
       ...(usage ? { usage } : {}),
@@ -506,112 +696,72 @@ export class BraveAdapter implements RestAdapter {
     timeoutMs: number,
     context?: RestAdapterContext,
   ): Promise<unknown> {
-    const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const signal = context?.signal ? AbortSignal.any([context.signal, timeoutSignal]) : timeoutSignal;
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        Accept: "text/event-stream, application/json",
-        "Content-Type": "application/json",
-        "X-Subscription-Token": key,
-      },
-      body: JSON.stringify(body),
-      redirect: "error",
-      signal,
-    });
-    try {
-      observeBraveQuota(response.headers, context);
-    } catch {
-      // Advisory quota header hook must never abort a live response.
-    }
-    const rawText = await readLimitedText(response, DEFAULT_MAX_JSON_BYTES, { throwOnLimit: response.ok });
-    if (!response.ok) {
-      const safe = redact(rawText).slice(0, 500);
-      throw classifyBraveError(new HttpError(`HTTP ${response.status}: ${safe}`, response.status, parseRateLimitResetMs(response.headers)));
-    }
-    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-    const trimmed = rawText.trim();
-    if (contentType.includes("application/json") || trimmed.startsWith("{")) {
-      let data: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new HttpError("HTTP 502: unexpected non-object JSON response", 502, undefined, { noKeyRetry: true });
-        }
-        data = parsed as Record<string, unknown>;
-      } catch (error) {
-        if (error instanceof HttpError) throw error;
-        throw new HttpError(
-          `HTTP 502: non-JSON response (${redact(rawText).replace(/\s+/g, " ").slice(0, 120)})`,
-          502,
-          undefined,
-          { noKeyRetry: true },
-        );
-      }
-      const choices = Array.isArray(data.choices) ? data.choices : [];
-      const message = objectRecord(objectRecord(choices[0]).message);
-      const content = stringValue(message.content) ?? stringValue(data.answer);
-      if (content === undefined) {
-        throw new HttpError("HTTP 502: Brave Answers returned no answer content", 502, undefined, { noKeyRetry: true });
-      }
-      const citations = extractBraveAnswerCitations(data, message, content);
-      const responseModel = stringValue(data.model);
-      const usage = data.usage && typeof data.usage === "object" && !Array.isArray(data.usage)
-        ? data.usage as Record<string, unknown>
-        : undefined;
-      return {
-        text: content.trim(),
-        ...(citations.length ? { citations } : {}),
-        ...(responseModel ? { model: responseModel } : {}),
-        ...(usage ? { usage } : {}),
-      };
-    }
-
     const parts: string[] = [];
     const rawCitations: unknown[] = [];
+    let responseHeaders: Headers | undefined;
     let responseModel: string | undefined;
     let usage: Record<string, unknown> | undefined;
     let parsedEvents = 0;
-    for (const rawLine of rawText.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line.startsWith("data:")) continue;
-      const payload = line.slice(5).trim();
-      if (!payload || payload === "[DONE]") continue;
-      let chunk: Record<string, unknown>;
-      try {
-        chunk = objectRecord(JSON.parse(payload));
-      } catch {
-        continue;
-      }
-      parsedEvents += 1;
-      const chunkModel = stringValue(chunk.model);
-      if (chunkModel) responseModel = chunkModel;
-      if (chunk.usage && typeof chunk.usage === "object" && !Array.isArray(chunk.usage)) {
-        usage = chunk.usage as Record<string, unknown>;
-      }
-      if (Array.isArray(chunk.citations)) rawCitations.push(...chunk.citations);
-      const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
-      const firstChoice = objectRecord(choices[0]);
-      const delta = objectRecord(firstChoice.delta);
-      const message = objectRecord(firstChoice.message);
-      const piece = typeof delta.content === "string"
-        ? delta.content
-        : typeof message.content === "string"
-          ? message.content
-          : undefined;
-      if (piece) parts.push(piece);
-      if (Array.isArray(delta.citations)) rawCitations.push(...delta.citations);
-      if (Array.isArray(delta.annotations)) rawCitations.push(...delta.annotations);
-      if (Array.isArray(message.citations)) rawCitations.push(...message.citations);
-      if (Array.isArray(message.annotations)) rawCitations.push(...message.annotations);
-    }
+
+    await postProviderSse(
+      url,
+      { Accept: "text/event-stream, application/json", "X-Subscription-Token": key },
+      body,
+      {
+        timeoutMs,
+        signal: context?.signal,
+        providerLabel: "Brave",
+        onHeaders: (headers) => {
+          responseHeaders = headers;
+          observeBraveQuota(headers, context);
+        },
+        classifyHttpError: classifyBraveHttpError,
+        onData: (payload, eventType) => {
+          let chunk: Record<string, unknown>;
+          try {
+            chunk = objectRecord(JSON.parse(payload));
+          } catch {
+            if (eventType === "error") {
+              throw new HttpError(`HTTP 502: Brave Answers SSE error: ${redact(payload).slice(0, 500)}`, 502);
+            }
+            return;
+          }
+          if ((chunk.error !== undefined && chunk.error !== null) || eventType === "error") {
+            throw classifyBraveSseChunkError(chunk, responseHeaders);
+          }
+          parsedEvents += 1;
+          const chunkModel = stringValue(chunk.model);
+          if (chunkModel) responseModel = chunkModel;
+          if (chunk.usage && typeof chunk.usage === "object" && !Array.isArray(chunk.usage)) {
+            usage = chunk.usage as Record<string, unknown>;
+          }
+          if (Array.isArray(chunk.citations)) rawCitations.push(...chunk.citations);
+          const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
+          const firstChoice = objectRecord(choices[0]);
+          const delta = objectRecord(firstChoice.delta);
+          const message = objectRecord(firstChoice.message);
+          const piece = typeof delta.content === "string"
+            ? delta.content
+            : typeof message.content === "string"
+              ? message.content
+              : undefined;
+          if (piece) parts.push(piece);
+          if (Array.isArray(delta.citations)) rawCitations.push(...delta.citations);
+          if (Array.isArray(delta.annotations)) rawCitations.push(...delta.annotations);
+          if (Array.isArray(message.citations)) rawCitations.push(...message.citations);
+          if (Array.isArray(message.annotations)) rawCitations.push(...message.annotations);
+        },
+      },
+    );
+
     const content = parts.join("");
     if (parsedEvents === 0 || !content.trim()) {
       throw new HttpError("HTTP 502: Brave Answers SSE stream returned no answer content", 502, undefined, { noKeyRetry: true });
     }
     const citations = extractBraveAnswerCitations({ citations: rawCitations }, {}, content);
+    const cleaned = stripBraveCitationTags(content);
     return {
-      text: content.trim(),
+      text: cleaned,
       ...(citations.length ? { citations } : {}),
       ...(responseModel ? { model: responseModel } : {}),
       ...(usage ? { usage } : {}),
@@ -624,8 +774,9 @@ export class BraveAdapter implements RestAdapter {
     config?: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
+    const query = requireNonBlankQuery(args, "query", "brave_llm_context");
     const body: Record<string, unknown> = {
-      q: stringArg(args, "query"),
+      q: query,
       maximum_number_of_tokens: numberArg(args, "maximumNumberOfTokens", 8192),
     };
     const country = stringArg(args, "country").trim();
@@ -652,7 +803,6 @@ export class BraveAdapter implements RestAdapter {
     const headers: Record<string, string> = {
       Accept: "application/json",
       "Accept-Encoding": "gzip",
-      "Content-Type": "application/json",
       "X-Subscription-Token": key,
       "Api-Version": "2026-07-31",
     };
@@ -672,15 +822,18 @@ export class BraveAdapter implements RestAdapter {
       }
       if (typeof value === "number" && Number.isFinite(value)) headers[target] = String(value);
     }
-    const data = await braveRequestJson(endpointOf(config, "https://api.search.brave.com", "/res/v1/llm/context"), {
-      method: "POST",
+    const data = await postProviderJson(
+      resolveProviderEndpoint(config, BRAVE_ROOT, "/res/v1/llm/context", BRAVE_KNOWN_SUFFIXES),
       headers,
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs: timeoutOf(config, 30_000),
-      ...(context?.signal ? { signal: context.signal } : {}),
-      onHeaders: (responseHeaders) => observeBraveQuota(responseHeaders, context),
-    });
+      body,
+      {
+        timeoutMs: timeoutOf(config, 30_000),
+        signal: context?.signal,
+        providerLabel: "Brave",
+        onHeaders: (responseHeaders) => observeBraveQuota(responseHeaders, context),
+        classifyHttpError: classifyBraveHttpError,
+      },
+    );
     if (!data.grounding || typeof data.grounding !== "object") {
       throw new HttpError("HTTP 502: Brave LLM Context returned no grounding payload", 502);
     }

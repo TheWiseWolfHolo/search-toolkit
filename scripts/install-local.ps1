@@ -20,8 +20,9 @@ if ($DataDir -eq $InstallDir -or $DataDir.StartsWith("$InstallDir\", [StringComp
 New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $DataDir "logs") -Force | Out-Null
 
-# Restrict runtime data directory strictly to current user (matches mcp-hub-ctl audit owner-only DACL invariant).
-icacls $DataDir /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" | Out-Null
+# Restrict runtime data directory strictly to current user SID (avoids domain/local username collisions; matches mcp-hub-ctl owner-only DACL invariant).
+$currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls $DataDir /inheritance:r /grant:r "*${currentSid}:(OI)(CI)F" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "icacls failed for $DataDir (exit $LASTEXITCODE)" }
 
 # Stage the complete runtime layout in a sibling directory before touching $InstallDir.
@@ -37,6 +38,12 @@ function Get-Sha256Hex([string]$Path) {
     try { return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace("-", "").ToLowerInvariant() }
     finally { $stream.Dispose() }
   } finally { $sha.Dispose() }
+}
+
+function Normalize-InstallPath([string]$Path) {
+  if ([string]::IsNullOrWhiteSpace($Path)) { return "" }
+  try { return [IO.Path]::GetFullPath($Path.Trim()).TrimEnd('\') }
+  catch { return "" }
 }
 
 function Find-RunningInstallProcesses([string]$TargetDir) {
@@ -122,12 +129,19 @@ try {
     if ($stoppedViaHub) {
       & $mcpHubCtl restart search-toolkit --wait
       if ($LASTEXITCODE -ne 0) { throw "McpHub could not start a healthy Search Toolkit service" }
+    } else {
+      $smokeVersion = & node (Join-Path $InstallDir 'dist\src\cli.js') --version
+      if ($LASTEXITCODE -ne 0 -or -not "$smokeVersion".Trim()) {
+        throw "Installed CLI self-check (--version) failed (exit $LASTEXITCODE)"
+      }
     }
   } catch {
     $failure = $_.Exception.Message
     if ($swapped) {
-      & $mcpHubCtl stop search-toolkit
-      if ($LASTEXITCODE -ne 0) { throw "$failure. Cannot stop replacement. Previous installation kept at $backupDir" }
+      if ($stoppedViaHub) {
+        & $mcpHubCtl stop search-toolkit
+        if ($LASTEXITCODE -ne 0) { throw "$failure. Cannot stop replacement. Previous installation kept at $backupDir" }
+      }
       [IO.Directory]::Move($InstallDir, $stagingDir)
     }
     if ($backedUp) { [IO.Directory]::Move($backupDir, $InstallDir) }
@@ -138,6 +152,35 @@ try {
     throw "Installation failed. $failure"
   }
   if ($backedUp) { Write-Host "[search-toolkit] Previous installation kept at $backupDir" }
+  $normalizedBackupDir = Normalize-InstallPath $backupDir
+  $olderBackups = @(
+    Get-ChildItem -LiteralPath $parentDir -Directory -Force |
+      Where-Object {
+        if ($_.Name -notmatch '^\.SearchToolkit\.prev-[a-f0-9]{32}$') { return $false }
+        if (($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        $candidatePath = Normalize-InstallPath $_.FullName
+        if (-not $candidatePath -or [string]::Equals($candidatePath, $normalizedBackupDir, [StringComparison]::OrdinalIgnoreCase)) {
+          return $false
+        }
+        $candidateReceiptPath = Join-Path $_.FullName "installation.json"
+        if (-not (Test-Path -LiteralPath $candidateReceiptPath -PathType Leaf)) { return $false }
+        try {
+          $candidateReceiptItem = Get-Item -LiteralPath $candidateReceiptPath -Force
+          if (($candidateReceiptItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+          $candidateReceipt = Get-Content -LiteralPath $candidateReceiptPath -Raw | ConvertFrom-Json
+          $candidateInstallDir = Normalize-InstallPath ([string]$candidateReceipt.installDir)
+          return (-not [string]::IsNullOrEmpty($candidateInstallDir)) -and
+            [string]::Equals($candidateInstallDir, $InstallDir, [StringComparison]::OrdinalIgnoreCase)
+        } catch {
+          return $false
+        }
+      } |
+      Sort-Object LastWriteTimeUtc -Descending
+  )
+  $keepOlderCount = if ($backedUp) { 1 } else { 2 }
+  foreach ($oldBackup in ($olderBackups | Select-Object -Skip $keepOlderCount)) {
+    Remove-Item -LiteralPath $oldBackup.FullName -Recurse -Force
+  }
 } finally {
   if ((Test-Path -LiteralPath $stagingDir) -and
       (Split-Path -Parent (Resolve-Path -LiteralPath $stagingDir).Path) -eq $parentDir -and

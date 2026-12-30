@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { InvalidRequestError, isAbortError } from "../src/errors.js";
+import { AutoFailure, InvalidRequestError, isAbortError, toActionableError } from "../src/errors.js";
+import { probeArguments } from "../src/probe.js";
+import { AUTO_TOOL, FETCH_TOOL, IMAGES_TOOL, STATUS_TOOL } from "../src/tools.js";
 import { isChineseQuery } from "../src/routes.js";
 import { attachRouteMetadata, autoCandidates, filterBindings, imageCandidates, SearchToolkit } from "../src/toolkit.js";
 import type { ProviderConfig, ToolBinding } from "../src/types.js";
@@ -42,6 +44,7 @@ test("search_auto results preserve content and expose an auditable route", () =>
     route: { provider: "exa", tool: "exa_web_search_exa", upstreamTool: "web_search_exa" },
   });
   assert.equal((output.content as Array<{ text: string }>).length, 2);
+  assert.equal((output.content as Array<{ text: string }>)[0]?.text, "[route exa/exa_web_search_exa]");
   assert.equal((output.content as Array<{ text: string }>)[1]?.text, "result body");
 });
 
@@ -899,7 +902,14 @@ test("keyless cooldown_until benches rate-limited keyless search providers and f
     assert.equal(tavilySearchHits, 1, "cooling keyless provider must be skipped while cooldown_until > now");
 
     // 2. A target refusal terminates fetch even when a free probe has not spent a paid attempt.
-    await assert.rejects(toolkit.callTool("fetch_auto", { url: "https://target.example/a" }), /403 Forbidden/);
+    await assert.rejects(toolkit.callTool("fetch_auto", { url: "https://target.example/a" }), (error: unknown) => {
+      assert.ok(error instanceof AutoFailure);
+      assert.match(error.message, /403 Forbidden/);
+      const fault = toActionableError(error, error.message);
+      assert.equal(fault.code, "TARGET_BLOCKED");
+      assert.equal(fault.retryable, false);
+      return true;
+    });
     assert.equal(parallelFetchHits, 0);
     assert.equal(octenFetchHits, 0);
     targetDenied = false;
@@ -914,5 +924,110 @@ test("keyless cooldown_until benches rate-limited keyless search providers and f
     globalThis.fetch = original;
     await toolkit.close();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("unified schemas compile, avoid route-changing defaults and enforce exclusive inputs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-schema-contract-"));
+  const path = join(dir, "config.json");
+  writeFileSync(path, JSON.stringify({ version: 2, statePath: join(dir, "state.db"), providers: {
+    brave: { enabled: true, keys: ["demo"], auto: ["search"], integration: { kind: "rest", adapter: "brave" } },
+  } }));
+  const toolkit = new SearchToolkit(path, { profile: "lean", lifecycle: "oneshot" });
+  try {
+    await toolkit.initialize();
+    assert.equal(STATUS_TOOL.annotations?.openWorldHint, true);
+    for (const [tool, field] of [[IMAGES_TOOL, "safesearch"], [AUTO_TOOL, "maximumNumberOfTokens"]] as const) {
+      const prop = tool.inputSchema.properties?.[field] as { default?: unknown };
+      assert.equal(prop.default, undefined);
+    }
+    for (const [tool, args] of [
+      [IMAGES_TOOL, { query: "x", imageUrl: "https://example.org" }], [IMAGES_TOOL, {}],
+      [FETCH_TOOL, { url: "a", urls: ["b"] }], [FETCH_TOOL, {}], [AUTO_TOOL, { query: "x", language: "en_US" }],
+    ] as const) await assert.rejects(() => toolkit.validateArguments(tool, args), InvalidRequestError);
+    await assert.doesNotReject(() => toolkit.validateArguments(AUTO_TOOL, { query: "news", language: "zh-Hant-TW" }));
+    const listing = await toolkit.callTool("provider_tools", { query: "web_search" }) as { content: { text: string }[] };
+    assert.match(listing.content[0]!.text, /brave_web_search\(query\*.*\) \[read\]/);
+    const names = toolkit.listProviderToolsStructured("brave").slice(0, 2).map((tool) => tool.name);
+    const described = await toolkit.callTool("provider_tools", { names }) as { structuredContent: { tools: { name: string }[] } };
+    assert.deepEqual(described.structuredContent.tools.map((tool) => tool.name), names);
+    await assert.rejects(toolkit.callTool("provider_tools", { name: "brave_web_seach" }), /Did you mean brave_web_search/);
+    const client = toolkit.status(false, { isOwner: false }) as Record<string, unknown>;
+    for (const key of ["secretCooldowns", "adapterContractDrifts", "planAllowances", "monidRuns"]) assert.equal(client[key], undefined);
+    assert.deepEqual(probeArguments({ name: "read", inputSchema: { type: "object", properties: { urls: {} } } },
+      "https://example.org", 1), { urls: ["https://example.org"] });
+  } finally {
+    await toolkit.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("search bypasses caches on demand and serves stale results only on temporary non-current failures", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const dir = mkdtempSync(join(tmpdir(), "st-stale-"));
+  const path = join(dir, "config.json");
+  writeFileSync(path, JSON.stringify({
+    version: 2, statePath: join(dir, "state.db"), cache: { searchTtlSeconds: 10, newsTtlSeconds: 10 },
+    providers: { serper: { enabled: true, keys: ["demo"], auto: ["search"], integration: { kind: "rest", adapter: "serper" } } },
+  }));
+  const toolkit = new SearchToolkit(path, { lifecycle: "oneshot" });
+  const original = globalThis.fetch;
+  let status = 200;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    return status === 200 ? Response.json({ organic: [{ title: "Result " + calls, link: "https://example.org" }] })
+      : new Response(status === 403 ? "safety policy blocked" : "unavailable", { status });
+  };
+  const search = (args = {}) => toolkit.callTool("search_auto", { query: "testing", mode: "general", ...args });
+  try {
+    await toolkit.initialize();
+    await search();
+    await search();
+    assert.equal(calls, 1);
+    await search({ noCache: true });
+    assert.equal(calls, 2);
+    assert.match(JSON.stringify(await search()), /Result 1/);
+    await search({ mode: "current" });
+    t.mock.timers.tick(11_000);
+    status = 503;
+    assert.match(JSON.stringify(await search()), /"stale":true/);
+    await assert.rejects(search({ noCache: true }));
+    await assert.rejects(search({ mode: "current" }));
+    status = 403;
+    await assert.rejects(search(), /policy/);
+  } finally {
+    globalThis.fetch = original;
+    await toolkit.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("context search derives the Brave token budget from quality unless explicitly provided", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-brave-context-"));
+  const path = join(dir, "config.json");
+  writeFileSync(path, JSON.stringify({
+    version: 2, statePath: join(dir, "state.db"),
+    providers: { brave: { enabled: true, keys: ["demo"], auto: ["search"], integration: { kind: "rest", adapter: "brave" } } },
+  }));
+  const toolkit = new SearchToolkit(path, { lifecycle: "oneshot" });
+  const original = globalThis.fetch;
+  const budgets: number[] = [];
+  globalThis.fetch = async (_, init) => {
+    const body = JSON.parse(String(init?.body)) as { maximum_number_of_tokens: number };
+    budgets.push(body.maximum_number_of_tokens);
+    return Response.json({ grounding: { generic: [], map: [] }, sources: {} });
+  };
+  try {
+    await toolkit.initialize();
+    const args = { mode: "context", query: "context budget" };
+    await toolkit.callTool("search_auto", args);
+    await toolkit.callTool("search_auto", { ...args, quality: "max" });
+    await toolkit.callTool("search_auto", { ...args, quality: "max", maximumNumberOfTokens: 2048 });
+    assert.deepEqual(budgets, [4096, 8192, 2048]);
+  } finally {
+    globalThis.fetch = original;
+    await toolkit.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

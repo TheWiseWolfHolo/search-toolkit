@@ -4,7 +4,7 @@ import { slotTier } from "./keys.js";
 import { redact, registerKnownSecrets } from "./provenance.js";
 import { providerDefinitionFor } from "./providers/definitions.js";
 import { KNOWN_ENDPOINT_SUFFIX, readLimitedText } from "./rest/base.js";
-import { keyFingerprint, maskKey, type QuotaUnit, type RotationStore } from "./rotation.js";
+import { keyFingerprint, maskKey, observationTime, type QuotaUnit, type RotationStore } from "./rotation.js";
 import { hasUnresolvedHushkeyRef, isUnresolvedSecretRef, parseHushkeyRef, resolveBillingCredentials } from "./secrets.js";
 import type { ProviderConfig, SecretsConfig } from "./types.js";
 
@@ -15,6 +15,11 @@ const MAX_QUOTA_RESPONSE_BYTES = 1024 * 1024;
 /** Tavily /usage allows 10 requests per 10 minutes; guard repeated non-forced refreshes. */
 const TAVILY_MIN_COOLDOWN_MS = 65_000;
 
+interface ScopedBalance {
+  remaining: number;
+  scope: "key" | "account";
+}
+
 /** A provider's own balance or usage endpoint. Reading it costs no credits. */
 export interface QuotaEndpoint {
   url: string;
@@ -24,7 +29,7 @@ export interface QuotaEndpoint {
   unit: QuotaUnit;
   headers(key: string, config?: ProviderConfig): Record<string, string>;
   /** What is left, in the provider's own unit (credits, USD, cents); undefined when the answer does not say. */
-  remaining(data: unknown): number | undefined;
+  remaining(data: unknown): number | ScopedBalance | undefined;
   /** Optional override of `unit` derived from the response payload (e.g. non-USD DeepSeek wallet). */
   resolveUnit?(data: unknown): QuotaUnit | undefined;
   /** Optional human-friendly display conversion (e.g. cents -> USD, or DeepSeek primary currency). */
@@ -83,6 +88,9 @@ export interface QuotaRow {
   /** Balance, usage, limit, plan, and billing-period fields, flattened to dotted paths. */
   quota?: Record<string, string | number | boolean>;
   error?: string;
+  scope?: "key" | "account";
+  lastError?: string;
+  lastErrorAt?: number;
 }
 
 export interface ReadQuotaOptions {
@@ -149,7 +157,7 @@ function extractErrorMessage(data: unknown): string | undefined {
 }
 
 /** Tavily: plan monthly allowance left plus PAYGO room, capped by any per-key limit. */
-function tavilyRemaining(data: unknown): number | undefined {
+function tavilyRemaining(data: unknown): ScopedBalance | undefined {
   const limit = numberAt(data, "account.plan_limit");
   const used = numberAt(data, "account.plan_usage");
   const keyLimit = numberAt(data, "key.limit");
@@ -168,10 +176,10 @@ function tavilyRemaining(data: unknown): number | undefined {
     keyRemaining = Math.max(0, keyLimit - keyUsed);
   }
 
-  if (accountRemaining !== undefined && keyRemaining !== undefined) {
-    return Math.min(accountRemaining, keyRemaining);
+  if (keyRemaining !== undefined && (accountRemaining === undefined || keyRemaining < accountRemaining)) {
+    return { remaining: keyRemaining, scope: "key" };
   }
-  return accountRemaining ?? keyRemaining;
+  return accountRemaining === undefined ? undefined : { remaining: accountRemaining, scope: "account" };
 }
 
 function tavilyPlanLimit(data: unknown): number | undefined {
@@ -280,10 +288,11 @@ export function accountQuotaStatus(provider: string, config: ProviderConfig, rot
   if (!accounts) return [];
   const rows = rotation.readBillingAccounts(provider);
   const result: QuotaRow[] = [];
-  for (const { account, reading } of rows) {
+  for (const { account, reading, last_error, last_error_at } of rows) {
     if (!Object.hasOwn(accounts, account)) continue;
     const parsed = parseAccountRow(reading);
-    if (parsed) result.push(parsed);
+    if (parsed) result.push(last_error && last_error_at != null
+      ? { ...parsed, lastError: last_error, lastErrorAt: last_error_at } : parsed);
   }
   return result;
 }
@@ -294,24 +303,19 @@ async function readAccountQuotas(
   endpoint: QuotaEndpoint,
   rotation: RotationStore | undefined,
   options: ReadQuotaOptions,
+  resolveAccounts: typeof resolveBillingCredentials = resolveBillingCredentials,
 ): Promise<QuotaRow[]> {
   const force = options.force ?? (options.maxAgeMs === undefined);
   const effectiveCooldownMs = force ? 0 : (options.maxAgeMs ?? 0);
   const memCache = rotation ? memCacheFor(rotation) : undefined;
   const persistedByAccount = new Map<string, { row: QuotaRow; checkedAt: number }>();
   if (rotation) {
-    for (const entry of rotation.readBillingAccounts(name)) {
-      const parsed = parseAccountRow(entry.reading);
-      if (parsed) {
-        persistedByAccount.set(entry.account, {
-          row: parsed,
-          checkedAt: typeof parsed.checkedAt === "number" ? parsed.checkedAt : entry.checked_at,
-        });
-      }
+    for (const row of accountQuotaStatus(name, config, rotation)) {
+      if (row.account) persistedByAccount.set(row.account, { row, checkedAt: row.checkedAt ?? 0 });
     }
   }
 
-  const pendingAccounts: Array<{ account: string; reference: string; existing?: { row: QuotaRow; checkedAt: number } }> = [];
+  const pendingAccounts: Array<{ account: string; reference: string; checkedAt: number }> = [];
   const rows: QuotaRow[] = [];
   for (const [account, reference] of Object.entries(config.billingAccounts ?? {})) {
     if (options.signal?.aborted) throw abortError(options.signal.reason);
@@ -321,7 +325,8 @@ async function readAccountQuotas(
     if (effectiveCooldownMs > 0 && rotation) {
       const now = Date.now();
       const memEntry = memCache?.get(cacheKey);
-      if (memEntry && memEntry.row.ok && now - memEntry.checkedAt < effectiveCooldownMs) {
+      if (memEntry && memEntry.row.ok && memEntry.checkedAt > (existing?.checkedAt ?? 0)
+        && now - memEntry.checkedAt < effectiveCooldownMs) {
         rows.push({ ...memEntry.row, ...base, cached: true });
         continue;
       }
@@ -330,11 +335,11 @@ async function readAccountQuotas(
         continue;
       }
     }
-    pendingAccounts.push({ account, reference, ...(existing ? { existing } : {}) });
+    pendingAccounts.push({ account, reference, checkedAt: observationTime() });
   }
 
   const credentials = pendingAccounts.length
-    ? await resolveBillingCredentials(
+    ? await resolveAccounts(
         pendingAccounts.map((item) => ({
           provider: name,
           account: item.account,
@@ -347,12 +352,11 @@ async function readAccountQuotas(
       )
     : new Map<string, { ok: true; value: string } | { ok: false; error: string }>();
 
-  for (const { account, existing } of pendingAccounts) {
+  for (const { account, checkedAt } of pendingAccounts) {
     if (options.signal?.aborted) throw abortError(options.signal.reason);
     const base = { provider: name, slot: null, account, masked: "<account>" };
     const cacheKey = `${name}:account:${account}`;
     let row: QuotaRow;
-    const checkedAt = Date.now();
     try {
       const cred = credentials.get(`${name}:${account}`);
       if (!cred) throw new Error(`Missing billing credential for ${account}`);
@@ -368,7 +372,8 @@ async function readAccountQuotas(
       if (options.signal?.aborted) throw abortError(options.signal.reason);
       if (!response.ok) throw new Error(`HTTP ${response.status}: ${redact(text).slice(0, 160)}`);
       const data = JSON.parse(text) as unknown;
-      const remaining = endpoint.remaining(data);
+      const balance = endpoint.remaining(data);
+      const remaining = typeof balance === "object" ? balance.remaining : balance;
       const display = remaining === undefined ? undefined : endpoint.display?.(data, remaining);
       const invoice = endpoint === ACCOUNT_QUOTA_ENDPOINTS.parallel && valueAt(data, "will_invoice") === true;
       if (remaining === undefined && !invoice) throw new Error("unexpected account balance response schema");
@@ -382,14 +387,11 @@ async function readAccountQuotas(
         quota: quotaFields(data),
       };
       rotation?.saveBillingAccount(name, account, JSON.stringify(row), checkedAt);
-      memCache?.set(cacheKey, { checkedAt, row });
+      remember(memCache, cacheKey, checkedAt, row);
     } catch (error) {
       if (options.signal?.aborted) throw abortError(options.signal.reason);
       row = { ...base, ok: false, checkedAt, error: formatQuotaError(error) };
-      // Preserve the last known good balance in SQLite when a live refresh fails transiently.
-      if (!existing?.row.ok) {
-        rotation?.saveBillingAccount(name, account, JSON.stringify(row), checkedAt);
-      }
+      rotation?.saveBillingAccount(name, account, JSON.stringify(row), checkedAt, row.error);
     }
     rows.push(row);
   }
@@ -630,11 +632,17 @@ export function isLowBalance(
   return false;
 }
 
-interface DbQuotaSnapshot {
+function remember(cache: Map<string, CachedQuotaEntry> | undefined, key: string, checkedAt: number, row: QuotaRow): void {
+  if (cache && checkedAt >= (cache.get(key)?.checkedAt ?? 0)) cache.set(key, { checkedAt, row });
+}
+
+type DbQuotaSnapshot = {
+  quota_plan_limit: number | null;
+  quota_resets_at: number | null;
   quota_remaining: number | null;
   quota_checked_at: number | null;
   quota_unit: QuotaUnit | null;
-}
+};
 
 function parseQuotaUnit(value: unknown): QuotaUnit | null {
   return value === "credits" || value === "USD" || value === "cents" || value === "CNY" ? value : null;
@@ -646,20 +654,9 @@ function readDbQuotaSnapshots(rotation: RotationStore | undefined, provider: str
   try {
     const rows = rotation
       .database()
-      .prepare("SELECT fp, quota_remaining, quota_checked_at, quota_unit FROM key_state WHERE provider = ?")
-      .all(provider) as Array<{
-      fp: string;
-      quota_remaining: number | null;
-      quota_checked_at: number | null;
-      quota_unit?: unknown;
-    }>;
-    for (const row of rows) {
-      snapshots.set(row.fp, {
-        quota_remaining: row.quota_remaining,
-        quota_checked_at: row.quota_checked_at,
-        quota_unit: parseQuotaUnit(row.quota_unit),
-      });
-    }
+      .prepare("SELECT fp, quota_remaining, quota_checked_at, quota_unit, quota_plan_limit, quota_resets_at FROM key_state WHERE provider = ?")
+      .all(provider) as Array<DbQuotaSnapshot & { fp: string }>;
+    for (const row of rows) snapshots.set(row.fp, { ...row, quota_unit: parseQuotaUnit(row.quota_unit) });
   } catch {
     // Advisory lookup only; fall through to live query.
   }
@@ -679,15 +676,15 @@ function buildCachedRow(
   endpoint: QuotaEndpoint,
   base: { provider: string; slot: number; masked: string; tier?: string; label?: string },
   remaining: number,
-  storedUnit?: QuotaUnit | null,
+  snapshot: DbQuotaSnapshot,
 ): QuotaRow {
-  const unit = storedUnit ?? endpoint.unit;
+  const unit = snapshot.quota_unit ?? endpoint.unit;
   const display = endpoint.display?.({}, remaining)
     ?? (unit === "CNY" ? { remaining, unit: "CNY" } : undefined);
   const lowBalance = isLowBalance(
     remaining,
     unit,
-    undefined,
+    snapshot.quota_plan_limit ?? undefined,
     display?.remaining,
     display?.unit,
   );
@@ -695,6 +692,8 @@ function buildCachedRow(
     ...base,
     ok: true,
     cached: true,
+    ...(snapshot.quota_plan_limit != null ? { planLimit: snapshot.quota_plan_limit } : {}),
+    ...(snapshot.quota_resets_at != null ? { billingPeriodEnd: new Date(snapshot.quota_resets_at).toISOString() } : {}),
     remaining,
     unit,
     ...(display ? { displayRemaining: display.remaining, displayUnit: display.unit } : {}),
@@ -830,24 +829,24 @@ export async function readQuota(
       const cacheKey = `${name}:${fp}`;
       const now = Date.now();
       const memEntry = memCache?.get(cacheKey);
-      if (memEntry && now - memEntry.checkedAt < effectiveCooldownMs) {
+      const dbSnap = dbSnapshots?.get(fp);
+      if (memEntry && memEntry.checkedAt >= (dbSnap?.quota_checked_at ?? 0) && now - memEntry.checkedAt < effectiveCooldownMs) {
         rows.push({ ...memEntry.row, ...base, cached: true });
         continue;
       }
-      const dbSnap = dbSnapshots?.get(fp);
       if (
         dbSnap
         && typeof dbSnap.quota_checked_at === "number"
         && now - dbSnap.quota_checked_at < effectiveCooldownMs
         && typeof dbSnap.quota_remaining === "number"
       ) {
-        rows.push(buildCachedRow(endpoint, base, dbSnap.quota_remaining, dbSnap.quota_unit));
+        rows.push(buildCachedRow(endpoint, base, dbSnap.quota_remaining, dbSnap));
         continue;
       }
     }
 
     try {
-      const readStartedAt = Date.now();
+      const readStartedAt = observationTime();
       const signal = quotaDeadline(timeoutMs, options.signal);
       const response = await fetch(url, {
         headers: { Accept: "application/json", ...endpoint.headers(key, config) },
@@ -859,7 +858,7 @@ export async function readQuota(
       if (!response.ok) {
         const safeError = `HTTP ${response.status}: ${redact(text).slice(0, 160)}`;
         if ((response.status === 401 || response.status === 402) && !ignoreAuthStatuses.has(response.status)) {
-          rotation?.recordQuotaAuthError(name, key, response.status, safeError, readStartedAt);
+          rotation?.recordQuotaAuthError(name, key, response.status, safeError, readStartedAt, config.keyRefs?.[slot]);
         }
         rows.push({ ...base, ok: false, error: safeError });
         continue;
@@ -872,7 +871,8 @@ export async function readQuota(
         continue;
       }
 
-      const remaining = endpoint.remaining(parsed);
+      const balance = endpoint.remaining(parsed);
+      const remaining = typeof balance === "object" ? balance.remaining : balance;
       const fields = { ...quotaFields(parsed), ...(endpoint.extraFields?.(parsed) ?? {}) };
       if (remaining === undefined) {
         rows.push({
@@ -889,9 +889,12 @@ export async function readQuota(
       const planLimit = endpoint.planLimit?.(parsed);
       const billingPeriodEnd = endpoint.billingPeriodEnd?.(parsed);
       const allowance = endpoint.includedAllowance?.(parsed, remaining, tier);
-      const targetKeys = accountScoped && account
-        ? config.keys.filter((candidateKey, idx) => config.keyMeta?.[idx]?.account === account && !isUnresolvedSecretRef(candidateKey))
-        : [key];
+      const scope = typeof balance === "object" ? balance.scope : accountScoped ? "account" : "key";
+      // A positive Tavily account balance cannot establish another key's independent spending limit.
+      const share = account && scope === "account" && (endpoint !== QUOTA_ENDPOINTS.tavily || remaining <= 0);
+      const targets = share
+        ? [...config.keys.entries()].filter(([idx, candidate]) => config.keyMeta?.[idx]?.account === account && !isUnresolvedSecretRef(candidate))
+        : [[slot, key] as const];
       const lowBalance = endpoint.isLowBalance
         ? endpoint.isLowBalance(parsed, remaining)
         : isLowBalance(remaining, unit, planLimit, display?.remaining, display?.unit);
@@ -899,6 +902,8 @@ export async function readQuota(
       const row: QuotaRow = {
         ...base,
         ok: true,
+        checkedAt: readStartedAt,
+        scope,
         remaining,
         ...(unit !== undefined ? { unit } : {}),
         ...(display ? { displayRemaining: display.remaining, displayUnit: display.unit } : {}),
@@ -908,8 +913,9 @@ export async function readQuota(
         quota: fields,
       };
 
-      const checkedAt = Date.now();
-      for (const targetKey of targetKeys) {
+      const resetsAt = billingPeriodEnd ? Date.parse(billingPeriodEnd) : NaN;
+      for (const [idx, targetKey] of targets) {
+        const keyRef = config.keyRefs?.[idx];
         try {
           if (rotation && allowance) {
             recordIncludedCredits(
@@ -921,20 +927,22 @@ export async function readQuota(
               readStartedAt,
               allowance.renewsAt,
               allowance.unit ?? unit ?? "credits",
+              keyRef,
             );
           }
           rotation?.recordQuota(name, targetKey, remaining, {
             exhaustOnZero: endpoint.exhaustOnZero !== false,
             preserveStatusOnPositive: endpoint.preserveStatusOnPositive ?? false,
-            readStartedAt,
+            readStartedAt, keyRef, planLimit,
+            ...(Number.isFinite(resetsAt) ? { resetsAt } : {}),
             ...(unit !== undefined ? { unit } : {}),
           });
         } catch {
           // Persisting a fresh quota reading is advisory; a busy SQLite DB must not turn a live HTTP 200 into an error.
         }
-        memCache?.set(`${name}:${keyFingerprint(targetKey)}`, { checkedAt, row });
+        remember(memCache, `${name}:${keyFingerprint(targetKey)}`, readStartedAt, row);
       }
-      if (accountScoped && account) fetchedAccounts.set(account, row);
+      if (share && account) fetchedAccounts.set(account, row);
       rows.push(row);
     } catch (error) {
       if (options.signal?.aborted) throw abortError(options.signal.reason);
@@ -976,6 +984,14 @@ export async function readAllQuotas(
     ...(options.legacyMonidCli ? { legacyMonidCli: options.legacyMonidCli } : {}),
   };
 
+  // Each provider checks its cache synchronously. Batch only the remaining billing references on the next microtask.
+  const pending: Array<Parameters<typeof resolveBillingCredentials>[0][number]> = [];
+  let batch: ReturnType<typeof resolveBillingCredentials> | undefined;
+  const collect: typeof resolveBillingCredentials = (requests) => {
+    pending.push(...requests);
+    return batch ??= Promise.resolve().then(() =>
+      resolveBillingCredentials(pending, options.secrets, options.legacyMonidCli, options.signal));
+  };
   const settled = await Promise.all(
     requested.map(async (provider): Promise<QuotaRow[]> => {
       const config = configs[provider];
@@ -1006,9 +1022,11 @@ export async function readAllQuotas(
           error: `${provider} has no known balance endpoint (supported: ${supportedQuotaProviders()})`,
         }];
       }
-      if (accountEndpointFor(provider, config) && !Object.keys(config.billingAccounts ?? {}).length) {
+      const accountEndpoint = accountEndpointFor(provider, config);
+      if (accountEndpoint && !Object.keys(config.billingAccounts ?? {}).length) {
         return [{ provider, slot: null, masked: "<account>", ok: false, error: "no separate billingAccounts credential configured" }];
       }
+      if (accountEndpoint) return readAccountQuotas(provider, config, accountEndpoint, rotation, perProviderOptions, collect);
       return readQuota(provider, config, rotation, {
         ...perProviderOptions,
         ...(options.ensureProviderSecrets

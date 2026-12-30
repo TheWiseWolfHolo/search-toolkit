@@ -249,6 +249,66 @@ test("DeepSeek multi-currency lowBalance and is_available:false handling", async
   }
 });
 
+test("a Tavily per-key cap never exhausts or borrows the balance of its account siblings", async (t) => {
+  const store = new RotationStore(":memory:");
+  const config = mcpProvider({ keys: ["first", "second"], keyMeta: [{ account: "shared" }, { account: "shared" }] });
+  t.after(() => store.close());
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    return Response.json({ account: { plan_limit: 1000, plan_usage: 800 }, key: { limit: 300, usage: calls === 1 ? 300 : 0 } });
+  });
+  const rows = await readQuota("tavily", config, store);
+  assert.equal(calls, 2);
+  assert.deepEqual(rows.map((row) => [row.scope, row.remaining]), [["key", 0], ["account", 200]]);
+  assert.deepEqual(store.status("tavily", config.keys).keys.map(({ status }) => status.status), ["exhausted", "healthy"]);
+});
+
+test("slower positive responses cannot replace a newer zero in either slot or account caches", async (t) => {
+  const store = new RotationStore(":memory:");
+  const env = "ST_TEST_DELAY_ACCOUNT";
+  process.env[env] = "test-billing-only";
+  t.after(() => { store.close(); delete process.env[env]; });
+  let send!: (response: Response) => void;
+  let started!: () => void;
+  let slow = true;
+  const payload = (remaining: number) => Response.json({ credits_usd: remaining, account: { plan_limit: 100, plan_usage: 100 - remaining } });
+  t.mock.method(globalThis, "fetch", async () => {
+    if (!slow) return payload(0);
+    slow = false;
+    started();
+    return new Promise<Response>((resolve) => { send = resolve; });
+  });
+  for (const name of ["tavily", "exa"]) {
+    const config = name === "exa" ? mcpProvider({ billingAccounts: { team: "env:" + env } }) : mcpProvider();
+    slow = true;
+    const first = new Promise<void>((resolve) => { started = resolve; });
+    const late = readQuota(name, config, store);
+    await first;
+    await readQuota(name, config, store);
+    send(payload(80));
+    await late;
+    const cached = await readQuota(name, config, store, { maxAgeMs: 60_000 });
+    assert.equal(cached[0]?.cached, true);
+    assert.equal(cached[0]?.remaining, 0);
+    const persisted = name === "exa" ? accountQuotaStatus(name, config, store)[0]?.remaining
+      : store.status(name, config.keys).keys[0]?.status.quota_remaining;
+    assert.equal(persisted, 0);
+  }
+});
+
+test("billing prewarm isolates missing Hushkey references from healthy accounts", async (t) => {
+  const store = new RotationStore(":memory:");
+  process.env.ST_TEST_VALID_ADMIN = "test-billing-only";
+  t.after(() => { store.close(); delete process.env.ST_TEST_VALID_ADMIN; });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ credits_usd: 51 }));
+  const rows = await readAllQuotas({ exa: mcpProvider({ billingAccounts: {
+    invalid: "hushkey:ST_TEST_MISSING_ADMIN", valid: "hushkey:ST_TEST_VALID_ADMIN",
+  } }) }, store, { secrets: { hushkeyMode: "env" } });
+  assert.equal(rows[0]?.ok, false);
+  assert.equal(rows[1]?.remaining, 51);
+});
+
 test("Firecrawl HTTP 200 {success:false}, schema drift, and redirect errors fail cleanly while preserving cached quota", async () => {
   const dir = mkdtempSync(join(tmpdir(), "search-toolkit-fc-quota-"));
   const store = new RotationStore(join(dir, "state.db"));
@@ -654,6 +714,8 @@ test("account billing (Exa & Parallel) supports prepaid, invoice, caching, trans
     assert.equal(preserved.length, 1);
     assert.equal(preserved[0]?.ok, true);
     assert.equal(preserved[0]?.remaining, 42.5);
+    assert.match(preserved[0]?.lastError ?? "", /HTTP 503/);
+    assert.ok(preserved[0]?.lastErrorAt);
 
     // Schema drift returns clean error on an uncached account.
     mode = "bad_schema";

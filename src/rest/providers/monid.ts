@@ -11,6 +11,7 @@ import {
   searchTool, timeoutOf, validateFetchTargetUrl,
 } from "../base.js";
 import { normalizeItem, objectRecord, pickDate, stringValue } from "../normalize.js";
+import { assertDateRange, validateIsoCalendarDate } from "../schema.js";
 import { isPrivateIp } from "./direct-markdown.js";
 
 type Fields = Record<string, unknown>;
@@ -140,8 +141,12 @@ function inputFor(tool: MonidTool, args: Fields): Fields {
       for (const [source, target] of [["publishedAfter", "published_after"], ["publishedBefore", "published_before"]] as const) {
         if (args[source] === undefined) continue;
         if (!/^(?:\d{4}-\d\d-\d\d|\d+(?:min|h|d|w|mo|y))$/.test(String(args[source]))) invalid("Invalid publication date or period");
-        input[target] = args[source];
+        const value = String(args[source]);
+        input[target] = value.includes("-") ? validateIsoCalendarDate(value, source) : value;
       }
+      const after = String(input.published_after ?? "");
+      const before = String(input.published_before ?? "");
+      if (after.includes("-") && before.includes("-")) assertDateRange(after, before, "publishedAfter", "publishedBefore");
       return input;
     }
     case "monid_youtube_search":
@@ -254,6 +259,11 @@ export class MonidAdapter implements RestAdapter {
     }
     let accepted = false;
     try {
+      args = { ...args };
+      for (const field of ["language", "location", "site", "publishedAfter", "publishedBefore"]) {
+        const value = args[field];
+        if (typeof value === "string") args[field] = value.trim();
+      }
       validate(tool, args);
       const operation = name as MonidTool;
       const fields = inputFor(operation, args);

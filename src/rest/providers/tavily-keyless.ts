@@ -1,14 +1,19 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { InvalidRequestError } from "../../errors.js";
-import type { ProviderConfig } from "../../types.js";
+import { InvalidRequestError, TargetPageError } from "../../errors.js";
+import type { NormalizedFetchPageError, ProviderConfig } from "../../types.js";
 import {
-  collectValidatedUrls, endpointOf, MAX_FETCH_URL_LENGTH, READ_ONLY_OPEN, requestJson, searchTool, timeoutOf,
+  collectValidatedUrls, MAX_FETCH_URL_LENGTH, searchTool, timeoutOf,
   type RestAdapter, type RestAdapterContext,
 } from "../base.js";
+import { postProviderJson, resolveProviderEndpoint, type HttpErrorContext } from "../http.js";
+import { READ_ONLY_OPEN, requireNonBlankQuery } from "../schema.js";
 import {
   buildTavilySearchBody, normalizeTavilySearchResults, parseTavilyExtractResponse, rethrowTargetUnsupported,
   TAVILY_API_ROOT,
 } from "./tavily.js";
+
+const TAVILY_KEYLESS_SUFFIXES = ["/search", "/extract"] as const;
+const UNSUPPORTED_URL_PATTERN = /url\s+is\s+not\s+supported/i;
 
 const FETCH_TOOL: Tool = {
   name: "tavily_keyless_fetch",
@@ -24,6 +29,20 @@ const FETCH_TOOL: Tool = {
   },
   annotations: READ_ONLY_OPEN,
 };
+
+function classifyKeylessExtractHttpError(
+  ctx: HttpErrorContext,
+  urls: readonly string[],
+): Error | undefined {
+  if (ctx.status === 403 && UNSUPPORTED_URL_PATTERN.test(ctx.rawText)) {
+    const reason = "Tavily Keyless Extract does not support this target URL";
+    const pageErrors: NormalizedFetchPageError[] | undefined = urls.length
+      ? urls.map((url) => ({ url, error: reason }))
+      : undefined;
+    return new TargetPageError(reason, undefined, pageErrors);
+  }
+  return undefined;
+}
 
 export class TavilyKeylessAdapter implements RestAdapter {
   tools(): Tool[] {
@@ -57,8 +76,9 @@ export class TavilyKeylessAdapter implements RestAdapter {
     let includeRawContent = false;
     let extractUrls: string[] = [];
     if (search) {
+      const query = requireNonBlankQuery(args, "query", tool);
       const keylessArgs: Record<string, unknown> = {
-        query: args.query,
+        query,
         ...(args.limit !== undefined ? { limit: args.limit } : {}),
         ...(args.searchDepth !== undefined ? { searchDepth: args.searchDepth } : {}),
         ...(args.topic === "general" || args.topic === "news" ? { topic: args.topic } : {}),
@@ -77,14 +97,17 @@ export class TavilyKeylessAdapter implements RestAdapter {
     }
     let data: Record<string, unknown>;
     try {
-      data = await requestJson(endpointOf(config, TAVILY_API_ROOT, search ? "/search" : "/extract"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Tavily-Access-Mode": "keyless" },
-        body: JSON.stringify(body),
-      }, {
-        timeoutMs: timeoutOf(config, search ? 15_000 : 30_000),
-        ...(context?.signal ? { signal: context.signal } : {}),
-      });
+      data = await postProviderJson(
+        resolveProviderEndpoint(config, TAVILY_API_ROOT, search ? "/search" : "/extract", TAVILY_KEYLESS_SUFFIXES),
+        { "X-Tavily-Access-Mode": "keyless" },
+        body,
+        {
+          timeoutMs: timeoutOf(config, search ? 15_000 : 30_000),
+          signal: context?.signal,
+          providerLabel: "Tavily Keyless",
+          ...(!search ? { classifyHttpError: (ctx) => classifyKeylessExtractHttpError(ctx, extractUrls) } : {}),
+        },
+      );
     } catch (error) {
       if (!search) rethrowTargetUnsupported(error, "Tavily Keyless Extract", extractUrls);
       throw error;

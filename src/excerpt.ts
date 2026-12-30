@@ -1,8 +1,17 @@
 import { escapeRegExp } from "./regex.js";
 import { safeSlice, trimText } from "./shape.js";
 
-// Lines that are page furniture rather than content: copy buttons, anchors, table rules, TOC labels.
-const FURNITURE_LINE = /^(?:copy|copied|#|¶|edit|编辑|目录|table of contents|skip to (?:main )?content|on this page|[\s|:*#=_\-–—]+)$/i;
+// Lines that are page furniture rather than content: copy buttons, anchors, standalone rules, TOC labels.
+const FURNITURE_LINE = /^(?:copy|copied|#|¶|edit|编辑|編輯|目录|目錄|table of contents|skip to (?:main )?content|on this page|[\s|:*#=_\-–—]+)$/i;
+const TABLE_SEPARATOR_LINE = /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/;
+const TABLE_ROW_LINE = /^\s*\|?[^|\n]*\|[^|\n]*\|?\s*$/;
+const FENCE_OPEN_RE = /^(\s*)(`{3,}|~{3,})/;
+
+// Supports one level of balanced parentheses inside Markdown URLs (e.g. Wikipedia links).
+const MARKDOWN_IMAGE = /!\[[^\]]*\]\((?:[^()]|\([^()]*\))*\)/g;
+const MARKDOWN_EMPTY_LINK = /\[[ \t]*\]\((?:[^()]|\([^()]*\))*\)/g;
+const MARKDOWN_LINK = /\[([^\]]+)\]\((?:https?:|\/|#)(?:[^()]|\([^()]*\))*\)/g;
+
 const STOPWORDS = new Set([
   // 2-char English stopwords (kept out so 2-char technical terms like go/ai/ts/js/db/ip/v2/c# stay).
   "is", "in", "on", "at", "to", "of", "or", "as", "by", "be", "do", "an", "if", "it",
@@ -11,21 +20,144 @@ const STOPWORDS = new Set([
   "the", "and", "for", "how", "what", "why", "does", "with", "from", "this", "that", "are", "was", "were",
   "you", "your", "can", "use", "using", "about", "into", "when", "which", "who", "best", "via",
 ]);
+
+// High-frequency Chinese function words stripped before bigram generation so core technical terms win.
+const CJK_STOPWORD_PHRASES = [
+  "为什么", "為什麼", "是不是", "有没有", "有沒有", "怎么样", "怎麼樣", "怎么用", "怎麼用",
+  "如何", "怎么", "怎麼", "怎样", "怎樣", "可以", "能够", "能夠", "使用", "进行", "進行",
+  "什么", "什麼", "哪些", "哪个", "哪個", "关于", "關於", "是否", "请问", "請問",
+  "以及", "或者", "但是", "因为", "因為", "所以", "如果", "这个", "這個", "那个", "那個",
+  "这些", "這些", "那些", "一些", "一下", "一个", "一個", "不是", "没有", "沒有",
+  "就是", "还是", "還是", "已经", "已經", "应该", "應該", "可能",
+];
+const CJK_STOPWORD_SET = new Set(CJK_STOPWORD_PHRASES);
+const CJK_STOPWORD_REGEX = new RegExp(CJK_STOPWORD_PHRASES.map(escapeRegExp).join("|"), "g");
+
 const SEARCH_OPERATOR = /(?<=^|\s)-?(?:site|inurl|intitle|filetype|ext|after|before|lang|language):(?:"[^"]*"|\S+)/g;
 const LATIN_TERM = /[a-z0-9][a-z0-9._+#-]*[a-z0-9+#]/g;
 const CJK_RUN = /[㐀-鿿]+/g;
 const IS_CJK_TERM = /[㐀-鿿]/;
 
-/** Remove page furniture from a search excerpt: images, link syntax, anchors, copy buttons, and padded spacing. */
+const ABBREVIATIONS = new Set([
+  "e.g", "i.e", "etc", "vs", "dr", "mr", "mrs", "ms", "prof", "sr", "jr",
+  "inc", "ltd", "corp", "st", "fig", "no", "vol", "eq", "ref", "sec", "ch",
+  "pp", "cf", "al", "approx", "u.s", "u.k", "u.n", "a.m", "p.m",
+]);
+const WINDOW_BOUNDARY_CHAR = /[，。！？；：、\s]/;
+const SENTENCE_END_CJK = /[。！？]/;
+
+interface StructuralBlock {
+  kind: "code" | "table" | "text";
+  lines: string[];
+  startLine: number;
+}
+
+function isTableContentRow(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || !trimmed.includes("|")) return false;
+  if (TABLE_SEPARATOR_LINE.test(trimmed)) return false;
+  if (FURNITURE_LINE.test(trimmed)) return false;
+  return TABLE_ROW_LINE.test(trimmed);
+}
+
+/** Partition Markdown text into fenced code blocks, Markdown table blocks, and prose lines. */
+function parseStructuralBlocks(rawLines: readonly string[]): StructuralBlock[] {
+  const blocks: StructuralBlock[] = [];
+  let i = 0;
+  while (i < rawLines.length) {
+    const line = rawLines[i] ?? "";
+    const fenceMatch = line.match(FENCE_OPEN_RE);
+    if (fenceMatch?.[2]) {
+      const marker = fenceMatch[2];
+      const fenceChar = marker[0]!;
+      const fenceLen = marker.length;
+      const startLine = i;
+      const codeLines = [line];
+      i += 1;
+      while (i < rawLines.length) {
+        const nextLine = rawLines[i] ?? "";
+        codeLines.push(nextLine);
+        i += 1;
+        const trimmed = nextLine.trim();
+        if (trimmed.length >= fenceLen && trimmed.startsWith(fenceChar.repeat(fenceLen))
+          && new RegExp(`^\\${fenceChar}{${fenceLen},}$`).test(trimmed)) {
+          break;
+        }
+      }
+      blocks.push({ kind: "code", lines: codeLines, startLine });
+      continue;
+    }
+
+    // Real Markdown table: header row followed by a `| --- |` separator row and 0+ body rows.
+    if (
+      i + 1 < rawLines.length
+      && isTableContentRow(line)
+      && TABLE_SEPARATOR_LINE.test(rawLines[i + 1] ?? "")
+    ) {
+      const startLine = i;
+      const tableLines = [line, rawLines[i + 1]!];
+      i += 2;
+      while (i < rawLines.length && (isTableContentRow(rawLines[i] ?? "") || TABLE_SEPARATOR_LINE.test(rawLines[i] ?? ""))) {
+        tableLines.push(rawLines[i]!);
+        i += 1;
+      }
+      blocks.push({ kind: "table", lines: tableLines, startLine });
+      continue;
+    }
+
+    blocks.push({ kind: "text", lines: [line], startLine: i });
+    i += 1;
+  }
+  return blocks;
+}
+
+function cleanProseLine(line: string): string {
+  return line
+    .replace(MARKDOWN_IMAGE, "")
+    .replace(MARKDOWN_EMPTY_LINK, "")
+    .replace(MARKDOWN_LINK, "$1")
+    .replace(/\s+(?:#|¶)\s*$/, "")
+    .replace(/[ \t\u00a0]{2,}/g, " ")
+    .trim();
+}
+
+function cleanTableRow(line: string): string {
+  if (TABLE_SEPARATOR_LINE.test(line)) return line.trim();
+  return line
+    .replace(MARKDOWN_IMAGE, "")
+    .replace(MARKDOWN_EMPTY_LINK, "")
+    .replace(MARKDOWN_LINK, "$1")
+    .trim();
+}
+
+/**
+ * Remove page furniture from a search excerpt while preserving fenced code block
+ * indentation, Markdown table structure/separators, and parenthesized URLs.
+ */
 export function cleanExcerpt(text: string): string {
-  return text
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
-    .replace(/\[\s*\]\([^)]*\)/g, "")
-    .replace(/\[([^\]]+)\]\((?:https?:|\/|#)[^)]*\)/g, "$1")
-    .split(/\r?\n/)
-    .map((line) => line.replace(/\s+(?:#|¶)\s*$/, "").replace(/[ \t\u00a0]{2,}/g, " ").trim())
-    .filter((line) => line && !FURNITURE_LINE.test(line))
-    .join("\n");
+  const rawLines = text.replace(/\r\n?/g, "\n").split("\n");
+  const blocks = parseStructuralBlocks(rawLines);
+  const out: string[] = [];
+
+  for (const block of blocks) {
+    if (block.kind === "code") {
+      // Preserve exact indentation and content inside fenced code blocks.
+      out.push(...block.lines.map((line) => line.replace(/[ \t]+$/, "")));
+      continue;
+    }
+    if (block.kind === "table") {
+      for (const row of block.lines) {
+        const cleaned = cleanTableRow(row);
+        if (cleaned) out.push(cleaned);
+      }
+      continue;
+    }
+    const cleaned = cleanProseLine(block.lines[0] ?? "");
+    if (cleaned && !FURNITURE_LINE.test(cleaned)) {
+      out.push(cleaned);
+    }
+  }
+  return out.join("\n");
 }
 
 function sampleEvenly(items: string[], maxCount: number): string[] {
@@ -40,16 +172,44 @@ function sampleEvenly(items: string[], maxCount: number): string[] {
   return picked;
 }
 
+function extractCjkBigrams(runs: readonly string[], filterStopwords: boolean): string[] {
+  const effectiveRuns: string[] = [];
+  for (const run of runs) {
+    if (!filterStopwords) {
+      effectiveRuns.push(run);
+      continue;
+    }
+    const stripped = run.replace(CJK_STOPWORD_REGEX, " ").trim();
+    for (const part of stripped.split(/\s+/)) {
+      if (part) effectiveRuns.push(part);
+    }
+  }
+  const all = new Set<string>();
+  for (const run of effectiveRuns) {
+    if (run.length === 1) {
+      if (!filterStopwords || effectiveRuns.length === 1) all.add(run);
+      continue;
+    }
+    for (let index = 0; index + 1 < run.length; index += 1) {
+      const gram = run.slice(index, index + 2);
+      if (filterStopwords && CJK_STOPWORD_SET.has(gram)) continue;
+      all.add(gram);
+    }
+  }
+  return Array.from(all);
+}
+
 /**
  * Words worth matching: Latin/technical terms of 2+ characters (excluding
- * stopwords and search operators) and CJK character pairs. In bilingual
- * queries, CJK bigram count is bounded so English terms are not drowned out.
+ * stopwords and search operators) and CJK character pairs (excluding high-frequency
+ * Chinese function words). In bilingual queries, CJK bigram count is bounded so
+ * English terms are not drowned out.
  */
 export function queryTerms(query: string): string[] {
   const plain = query
     .toLowerCase()
     .replace(SEARCH_OPERATOR, " ")
-    .replace(/["“”'()]/g, " ");
+    .replace(/["“”'()「」『』]/g, " ");
 
   const latinTerms = new Set<string>();
   for (const word of plain.match(LATIN_TERM) ?? []) {
@@ -57,20 +217,20 @@ export function queryTerms(query: string): string[] {
   }
 
   const runs = plain.match(CJK_RUN) ?? [];
-  const allCjkTerms = new Set<string>();
-  for (const run of runs) {
-    if (run.length === 1) allCjkTerms.add(run);
-    for (let index = 0; index + 1 < run.length; index += 1) {
-      allCjkTerms.add(run.slice(index, index + 2));
-    }
+  let cjkTerms = extractCjkBigrams(runs, true);
+  // Fallback when the entire query consists solely of Chinese function words.
+  if (cjkTerms.length === 0 && latinTerms.size === 0 && runs.length > 0) {
+    cjkTerms = extractCjkBigrams(runs, false);
   }
 
-  let cjkTerms = Array.from(allCjkTerms);
   if (latinTerms.size > 0 && cjkTerms.length > 0) {
     const maxCjk = Math.max(6, latinTerms.size * 3);
     if (cjkTerms.length > maxCjk) {
-      // Prefer non-overlapping stride-2 bigrams round-robin across CJK runs so every run is represented.
-      const runBuckets = runs.map((run) => {
+      const cleanedRuns = runs
+        .flatMap((run) => run.replace(CJK_STOPWORD_REGEX, " ").split(/\s+/))
+        .filter(Boolean);
+      const sourceRuns = cleanedRuns.length ? cleanedRuns : runs;
+      const runBuckets = sourceRuns.map((run) => {
         if (run.length === 1) return [run];
         const pairs: string[] = [];
         for (let i = 0; i + 1 < run.length; i += 2) {
@@ -101,14 +261,20 @@ export function queryTerms(query: string): string[] {
   return [...latinTerms, ...cjkTerms];
 }
 
-interface TermMatcher {
-  id: number;
-  term: string;
-  weight: number;
-  regex: RegExp;
+export interface TermMatcher {
+  readonly id: number;
+  readonly term: string;
+  readonly weight: number;
+  readonly regex: RegExp;
 }
 
-function buildTermMatchers(terms: string[]): TermMatcher[] {
+export interface CompiledQueryMatcher {
+  readonly query: string;
+  readonly terms: readonly string[];
+  readonly matchers: readonly TermMatcher[];
+}
+
+function buildTermMatchers(terms: readonly string[]): TermMatcher[] {
   const latinCount = terms.filter((term) => !IS_CJK_TERM.test(term)).length;
   const cjkCount = terms.length - latinCount;
   // In bilingual queries, cap total CJK bigram weight below the Latin term total
@@ -137,7 +303,19 @@ function buildTermMatchers(terms: string[]): TermMatcher[] {
   });
 }
 
-function matchScoreForText(text: string, matchers: TermMatcher[]): number {
+/** Compile query terms and regex matchers once so renderItems can reuse them across all results. */
+export function compileQueryMatcher(query: string | undefined): CompiledQueryMatcher | undefined {
+  if (!query || !query.trim()) return undefined;
+  const terms = queryTerms(query);
+  if (!terms.length) return undefined;
+  return {
+    query,
+    terms,
+    matchers: buildTermMatchers(terms),
+  };
+}
+
+function matchScoreForText(text: string, matchers: readonly TermMatcher[]): number {
   let total = 0;
   for (const matcher of matchers) {
     matcher.regex.lastIndex = 0;
@@ -152,40 +330,134 @@ interface Segment {
   text: string;
   line: number;
   index: number;
+  atomic?: boolean;
 }
 
 function trimExcerpt(text: string, max: number): string {
   return max <= 2 ? safeSlice(text.trim(), 0, max) : trimText(text, max - 2);
 }
 
+function isAbbreviationBeforePeriod(line: string, dotIndex: number): boolean {
+  const before = line.slice(0, dotIndex);
+  // Ordered list marker at start of line (e.g. "1. First item")
+  if (/^\s*\d+$/.test(before)) return true;
+  // Common abbreviations like "e.g.", "i.e.", "Dr.", "etc.", "v1."
+  const tokenMatch = before.match(/(?:^|[\s([{"'“‘])([A-Za-z](?:\.[A-Za-z])+|[A-Za-z]{1,6})$/);
+  if (!tokenMatch?.[1]) return false;
+  const token = tokenMatch[1].toLowerCase();
+  if (ABBREVIATIONS.has(token)) return true;
+  // Single capital initial (e.g. "J. Smith")
+  if (/^[A-Z]$/.test(tokenMatch[1])) return true;
+  return false;
+}
+
 /**
- * Fit an excerpt into `max` characters. When it is too long, keep the
- * sentences that mention the query (plus the opening one, which usually says
- * what the page is, as long as at least one matching sentence fits) in their
- * original order, instead of only the head.
+ * Split one prose line into sentences while skipping abbreviations (e.g., i.e., Dr., etc.),
+ * version numbers/domains (v1.2, api-docs.deepseek.com), ordered list numbers (1. ...),
+ * and unspaced ASCII semicolons.
  */
-export function focusExcerpt(text: string, query: string | undefined, max: number): string {
+function splitProseSentences(line: string): string[] {
+  const pieces: string[] = [];
+  let start = 0;
+  const len = line.length;
+  for (let i = 0; i < len; i += 1) {
+    const ch = line[i]!;
+    if (ch === "。" || ch === "！" || ch === "？" || ch === "；") {
+      let end = i + 1;
+      while (end < len && /[”’"'」）\]）】]/.test(line[end]!)) end += 1;
+      const piece = line.slice(start, end).trim();
+      if (piece) pieces.push(piece);
+      start = end;
+      i = end - 1;
+      continue;
+    }
+    if (ch === "." || ch === "!" || ch === "?") {
+      let end = i + 1;
+      while (end < len && /[”’"'）\]]/.test(line[end]!)) end += 1;
+      const next = line[end];
+      // Period/exclamation/question splits only at end-of-line or before whitespace (keeps v1.2 & URLs intact).
+      if (next !== undefined && !/\s/.test(next)) continue;
+      if (ch === "." && isAbbreviationBeforePeriod(line, i)) continue;
+      const piece = line.slice(start, end).trim();
+      if (piece) pieces.push(piece);
+      start = end;
+      while (start < len && /\s/.test(line[start]!)) start += 1;
+      i = start - 1;
+    }
+  }
+  const tail = line.slice(start).trim();
+  if (tail) pieces.push(tail);
+  return pieces;
+}
+
+function segmentExcerpt(text: string): Segment[] {
+  const rawLines = text.replace(/\r\n?/g, "\n").split("\n");
+  const blocks = parseStructuralBlocks(rawLines);
+  const segments: Segment[] = [];
+  for (const block of blocks) {
+    if (block.kind === "code" || block.kind === "table") {
+      const joined = block.lines.join("\n").trim();
+      if (joined) {
+        segments.push({ text: joined, line: block.startLine, index: segments.length, atomic: true });
+      }
+      continue;
+    }
+    const line = block.lines[0] ?? "";
+    for (const piece of splitProseSentences(line)) {
+      segments.push({ text: piece, line: block.startLine, index: segments.length });
+    }
+  }
+  return segments;
+}
+
+function assembleSegments(picked: readonly Segment[], totalSegments: number): string {
+  const sorted = [...picked].sort((a, b) => a.index - b.index);
+  let output = "";
+  sorted.forEach((segment, position) => {
+    const previous = sorted[position - 1];
+    if (!previous) {
+      output = segment.index > 0 ? `… ${segment.text}` : segment.text;
+    } else if (segment.index === previous.index + 1) {
+      output += segment.line === previous.line && !segment.atomic && !previous.atomic
+        ? ` ${segment.text}`
+        : `\n${segment.text}`;
+    } else {
+      output += ` … ${segment.text}`;
+    }
+  });
+  const last = sorted[sorted.length - 1];
+  if (last && last.index < totalSegments - 1) output = `${output} …`;
+  return output;
+}
+
+/**
+ * Fit an excerpt into `max` characters. When it is too long, keep the sentences
+ * (or intact code/table blocks) that mention the query, plus the immediately preceding
+ * sentence when budget permits (preserving negative qualifiers), and the opening
+ * sentence, in their original order.
+ */
+export function focusExcerpt(
+  text: string,
+  queryOrMatcher: string | CompiledQueryMatcher | undefined,
+  max: number,
+): string {
   if (max <= 0) return "";
   if (text.length <= max) return text;
   if (max <= 4) return trimExcerpt(text, max);
-  const terms = query ? queryTerms(query) : [];
-  if (!terms.length) return trimExcerpt(text, max);
-  const matchers = buildTermMatchers(terms);
+  const compiled = typeof queryOrMatcher === "string"
+    ? compileQueryMatcher(queryOrMatcher)
+    : queryOrMatcher;
+  if (!compiled || !compiled.matchers.length) return trimExcerpt(text, max);
+  const { matchers } = compiled;
 
-  const segments: Segment[] = [];
-  text.split("\n").forEach((line, lineNumber) => {
-    for (const piece of line.split(/(?<=[.!?])(?:\s+|$)|(?<=[。！？；;])/)) {
-      if (piece.trim()) segments.push({ text: piece.trim(), line: lineNumber, index: segments.length });
-    }
-  });
-  const scored = segments.map((segment) => {
-    const matchScore = matchScoreForText(segment.text, matchers);
-    return { segment, matchScore };
-  });
+  const segments = segmentExcerpt(text);
+  const scored = segments.map((segment) => ({
+    segment,
+    matchScore: matchScoreForText(segment.text, matchers),
+  }));
   if (!scored.some((entry) => entry.matchScore > 0)) return trimExcerpt(text, max);
 
   const ranked = [...scored].sort((a, b) => {
-    // Any matching segment strictly outranks a 0-hit opening segment.
     const aHas = a.matchScore > 0 ? 1 : 0;
     const bHas = b.matchScore > 0 ? 1 : 0;
     if (bHas !== aHas) return bHas - aHas;
@@ -196,20 +468,49 @@ export function focusExcerpt(text: string, query: string | undefined, max: numbe
   });
 
   const picked: Segment[] = [];
-  // Each segment budgets three separator characters; the outer ellipses may use four.
-  let used = 1;
+  const pickedIndices = new Set<number>();
+  // Reserve 2 chars for outer ellipses (`… ` / ` …`) and 3 chars separator per segment.
+  let used = 2;
   let pickedMatches = 0;
-  for (const entry of ranked) {
-    if (entry.matchScore <= 0) {
-      // Only keep a 0-hit opening segment when at least one real query match fits.
-      if (entry.segment.index !== 0 || pickedMatches === 0) continue;
-    }
-    const cost = entry.segment.text.length + 3;
-    if (used + cost > max) continue;
-    picked.push(entry.segment);
+
+  const tryPick = (segment: Segment): boolean => {
+    if (pickedIndices.has(segment.index)) return false;
+    const cost = segment.text.length + 3;
+    if (used + cost > max) return false;
+    const candidate = [...picked, segment];
+    if (assembleSegments(candidate, segments.length).length > max) return false;
+    picked.push(segment);
+    pickedIndices.add(segment.index);
     used += cost;
-    if (entry.matchScore > 0) pickedMatches += 1;
+    return true;
+  };
+
+  // First pass: pick matching segments by relevance.
+  const matchedPicked: Segment[] = [];
+  for (const entry of ranked) {
+    if (entry.matchScore <= 0) break;
+    if (tryPick(entry.segment)) {
+      pickedMatches += 1;
+      matchedPicked.push(entry.segment);
+    }
   }
+
+  // Second pass: preserve the immediately preceding sentence of matched segments when budget allows
+  // (e.g. "Do NOT enable this in production." right before a matching benchmark sentence).
+  for (const matchSeg of matchedPicked) {
+    if (matchSeg.index > 0) {
+      const prev = segments[matchSeg.index - 1];
+      if (prev && !prev.atomic && !pickedIndices.has(prev.index)) {
+        tryPick(prev);
+      }
+    }
+  }
+
+  // Third pass: keep the opening segment if at least one real query match fit and budget remains.
+  if (pickedMatches > 0 && segments[0] && !pickedIndices.has(0)) {
+    tryPick(segments[0]);
+  }
+
   const best = ranked.find((entry) => entry.matchScore > 0);
   const pickedScore = pickedMatches > 0
     ? matchScoreForText(picked.map((segment) => segment.text).join("\n"), matchers)
@@ -218,16 +519,8 @@ export function focusExcerpt(text: string, query: string | undefined, max: numbe
     if (best) return windowAroundMatch(best.segment.text, matchers, max);
     return trimExcerpt(text, max);
   }
-  picked.sort((a, b) => a.index - b.index);
-  let output = "";
-  picked.forEach((segment, position) => {
-    const previous = picked[position - 1];
-    if (!previous) output = segment.index > 0 ? `… ${segment.text}` : segment.text;
-    else if (segment.index === previous.index + 1) output += segment.line === previous.line ? ` ${segment.text}` : `\n${segment.text}`;
-    else output += ` … ${segment.text}`;
-  });
-  const last = picked[picked.length - 1] as Segment;
-  return last.index < segments.length - 1 ? `${output} …` : output;
+  const output = assembleSegments(picked, segments.length);
+  return output.length <= max ? output : trimExcerpt(output, max);
 }
 
 interface Occurrence {
@@ -237,7 +530,7 @@ interface Occurrence {
   weight: number;
 }
 
-function windowAroundMatch(segment: string, matchers: TermMatcher[], max: number): string {
+function windowAroundMatch(segment: string, matchers: readonly TermMatcher[], max: number): string {
   const occurrences: Occurrence[] = [];
   for (const matcher of matchers) {
     matcher.regex.lastIndex = 0;
@@ -258,7 +551,7 @@ function windowAroundMatch(segment: string, matchers: TermMatcher[], max: number
   if (!occurrences.length) return trimExcerpt(segment, max);
   occurrences.sort((a, b) => a.pos - b.pos || a.end - b.end);
 
-  const budget = max - 4;
+  const budget = Math.max(1, max - 4);
   const termCounts = new Map<number, number>();
   let distinctWeight = 0;
   let totalWeight = 0;
@@ -316,18 +609,33 @@ function windowAroundMatch(segment: string, matchers: TermMatcher[], max: number
   if (start > bestStart) start = bestStart;
 
   if (start > 0) {
-    const boundary = segment.indexOf(" ", start);
-    if (boundary > start && boundary - start < 20 && boundary + 1 <= bestStart) {
-      start = boundary + 1;
+    // Advance past a partial word or CJK clause fragment to the next whitespace or Chinese punctuation boundary.
+    const searchLimit = Math.min(bestStart, start + 20);
+    for (let idx = start; idx < searchLimit; idx += 1) {
+      if (WINDOW_BOUNDARY_CHAR.test(segment[idx]!)) {
+        if (idx + 1 <= bestStart) start = idx + 1;
+        break;
+      }
     }
   }
+
   let end = Math.min(segment.length, start + budget);
   if (end < segment.length) {
-    const boundary = segment.lastIndexOf(" ", end);
-    if (boundary > start + budget * 0.6 && boundary >= bestEnd) {
-      end = boundary;
+    // Pull back to the nearest whitespace or Chinese punctuation boundary without dropping the matched cluster.
+    const floor = Math.max(bestEnd, Math.floor(start + budget * 0.55));
+    for (let idx = end - 1; idx >= floor; idx -= 1) {
+      const ch = segment[idx]!;
+      if (WINDOW_BOUNDARY_CHAR.test(ch)) {
+        const candidateEnd = SENTENCE_END_CJK.test(ch) ? idx + 1 : idx;
+        if (candidateEnd >= bestEnd && candidateEnd <= start + budget) {
+          end = candidateEnd;
+          break;
+        }
+      }
     }
   }
+
   const core = safeSlice(segment, start, end).trim();
-  return `${start > 0 ? "… " : ""}${core}${end < segment.length ? " …" : ""}`;
+  const out = `${start > 0 ? "… " : ""}${core}${end < segment.length ? " …" : ""}`;
+  return out.length <= max ? out : safeSlice(out, 0, max);
 }

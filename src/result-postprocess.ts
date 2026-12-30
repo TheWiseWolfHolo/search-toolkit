@@ -3,7 +3,19 @@ import { bodyText } from "./fetching.js";
 import { isRouteContentBlock, isToolErrorResult } from "./provenance.js";
 import { renderPayload } from "./render.js";
 import { objectRecord, stringValue } from "./rest/normalize.js";
+import type { AutoMode } from "./routes.js";
 import type { SearchItem } from "./types.js";
+import { normalizeNonRootPath, normalizePercentEncoding } from "./url-utils.js";
+
+export type SearchQualityTier = "good" | "thin_fallback" | "unusable";
+
+export interface SearchQualityAssessment {
+  tier: SearchQualityTier;
+  reason?: string;
+  citableCount: number;
+  verifiedQuoteCount?: number;
+  withinWindowCount?: number;
+}
 
 /** A routed answer whose last attempt succeeded and is not an error result; thin fetch fallbacks and failures are not reused. */
 export function succeeded(output: unknown): boolean {
@@ -43,7 +55,7 @@ export function payloadRecordOf(output: unknown): Record<string, unknown> | unde
 }
 
 function normalizePath(path: string): string {
-  return path.replace(/\/+$/, "").replace(/%[0-9a-f]{2}/gi, (escaped) => escaped.toUpperCase());
+  return normalizePercentEncoding(normalizeNonRootPath(path)).replace(/\/+$/, "");
 }
 
 export function matchesDomainRule(urlString: string, rule: string): boolean {
@@ -82,7 +94,7 @@ export function filterItemsByDomains<T extends SearchItem>(items: T[], includeDo
 
 /**
  * Replace structured items AND rebuild rendered text content when content blocks are present,
- * so fallback evaluators (e.g. `isBetterFallback`) never inspect stale unfiltered text.
+ * unless `options.renderContent === false` defers rendering until the final presentation step.
  */
 export function replaceStructuredItems(output: unknown, nextItems: SearchItem[], options: { renderContent?: boolean } = {}): unknown {
   if (!output || typeof output !== "object") return output;
@@ -126,19 +138,50 @@ export function replaceStructuredItems(output: unknown, nextItems: SearchItem[],
   };
 }
 
-export function filterOutputByDomains(output: unknown, includeDomains: string[], excludeDomains: string[]): unknown {
+function replaceStructuredData(
+  output: unknown,
+  nextData: Record<string, unknown>,
+): unknown {
+  if (!output || typeof output !== "object") return output;
+  const record = output as Record<string, unknown>;
+  const structured = record.structuredContent && typeof record.structuredContent === "object"
+    ? record.structuredContent as Record<string, unknown>
+    : undefined;
+  if (!structured) return output;
+
+  if (structured.data && typeof structured.data === "object") {
+    return { ...record, structuredContent: { ...structured, data: nextData } };
+  }
+  if (structured.result && typeof structured.result === "object") {
+    const res = structured.result as Record<string, unknown>;
+    if (res.data && typeof res.data === "object") {
+      return { ...record, structuredContent: { ...structured, result: { ...res, data: nextData } } };
+    }
+    return { ...record, structuredContent: { ...structured, result: nextData } };
+  }
+  return { ...record, structuredContent: { ...structured, data: nextData } };
+}
+
+export function filterOutputByDomains(
+  output: unknown,
+  includeDomains: string[],
+  excludeDomains: string[],
+  options: { renderContent?: boolean } = {},
+): unknown {
   const items = itemsOf(output);
-  if (items) return replaceStructuredItems(output, filterItemsByDomains(items as SearchItem[], includeDomains, excludeDomains));
+  if (items) {
+    return replaceStructuredItems(output, filterItemsByDomains(items as SearchItem[], includeDomains, excludeDomains), options);
+  }
 
   const record = objectRecord(output);
   const structured = objectRecord(record.structuredContent);
-  const data = objectRecord(structured.data);
+  const data = payloadRecordOf(output) ?? objectRecord(structured.data);
   const firstBlock = Array.isArray(record.content) ? record.content[0] : undefined;
   const route = isRouteContentBlock(firstBlock) ? [firstBlock] : [];
   if (!data.grounding || typeof data.grounding !== "object") {
     return {
       ...record,
-      content: [...route, { type: "text", text: "No results with verifiable URLs." }],
+      ...(options.renderContent === false ? {} : { content: [...route, { type: "text", text: "No results with verifiable URLs." }] }),
       structuredContent: { ...structured, data: { items: [] } },
     };
   }
@@ -161,13 +204,16 @@ export function filterOutputByDomains(output: unknown, includeDomains: string[],
     grounding: filtered,
     sources: Object.fromEntries(Object.entries(objectRecord(data.sources)).filter(([url]) => urls.has(url))),
   };
+  const updated = replaceStructuredData(output, filteredData) as Record<string, unknown>;
+  if (options.renderContent === false || !Array.isArray(record.content)) {
+    return updated;
+  }
   return {
-    ...record,
+    ...updated,
     content: [
       ...route,
       { type: "text", text: renderPayload(filteredData) },
     ],
-    structuredContent: { ...structured, data: filteredData },
   };
 }
 
@@ -175,19 +221,35 @@ function normalizePhrase(text: string): string {
   return text.normalize("NFC").toLowerCase().replace(/\s+/gu, " ").trim();
 }
 
-type DateWindow = { since: string; today: string };
+export type DateWindow = { since: string; today: string };
 
+function addUtcDays(isoDay: string, days: number): string {
+  const time = Date.parse(`${isoDay}T00:00:00Z`);
+  if (!Number.isFinite(time)) return isoDay;
+  return new Date(time + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+/**
+ * Validate a calendar date (accepting YYYY-MM-DD or ISO-8601 timestamps) against a UTC date window.
+ * Allows +1 day above `window.today` so same-day news in UTC+8..+14 timezones is never demoted as "outside".
+ */
 function checkDate(date: string | undefined, window: DateWindow): NonNullable<SearchItem["dateWindow"]> {
-  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return "unknown";
-  const time = Date.parse(date);
-  if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 10) !== date) return "unknown";
+  if (!date || !/^\d{4}-\d{2}-\d{2}(?:$|[T\s])/.test(date)) return "unknown";
+  const day = date.slice(0, 10);
+  const time = Date.parse(`${day}T00:00:00Z`);
+  if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 10) !== day) return "unknown";
   // The provider may supply a page age or update date. A day alone cannot resolve the cutoff hour.
-  if (date === window.since) return "unknown";
-  return date < window.since || date > window.today ? "outside" : "within";
+  if (day === window.since) return "unknown";
+  const maxDay = addUtcDays(window.today, 1);
+  return day < window.since || day > maxDay ? "outside" : "within";
 }
 
 export function assessSearchScope(
-  output: unknown, phrases: readonly string[], window?: DateWindow, requireMatch = false,
+  output: unknown,
+  phrases: readonly string[],
+  window?: DateWindow,
+  requireMatch = false,
+  options: { renderContent?: boolean } = {},
 ): unknown {
   const items = itemsOf(output) as SearchItem[] | undefined;
   if (!items) return output;
@@ -197,9 +259,11 @@ export function assessSearchScope(
     const hit = { ...item };
     if (normalized.length) {
       const title = normalizePhrase(item.title ?? "");
-      // Two nonadjacent upstream passages must never satisfy one quoted phrase.
+      // Match directly against each upstream highlight entry so multi-line highlights stay intact
+      // while two nonadjacent passages never combine to satisfy one quoted phrase.
       const passages = item.highlights?.length
-        ? (item.text ?? "").split(/\r?\n/).map(normalizePhrase) : [normalizePhrase(item.text ?? "")];
+        ? item.highlights.map(normalizePhrase)
+        : [normalizePhrase(item.text ?? "")];
       const matched = normalized.every((phrase) => title.includes(phrase) || passages.some((text) => text.includes(phrase)));
       if (!matched && requireMatch) continue;
       hit.quoteMatch = matched ? "matched" : "unverified";
@@ -207,7 +271,82 @@ export function assessSearchScope(
     if (window) hit.dateWindow = checkDate(item.date, window);
     assessed.push(hit);
   }
-  return replaceStructuredItems(output, assessed.sort((a, b) => scopeRank(a) - scopeRank(b)));
+  return replaceStructuredItems(output, assessed.sort((a, b) => scopeRank(a) - scopeRank(b)), options);
+}
+
+/**
+ * Three-tier search quality classifier (`good` / `thin_fallback` / `unusable`).
+ * Flags exact-mode zero verified quote matches and freshness-mode all-outside results as `thin_fallback`
+ * so routing chains can still try a stronger provider before falling back.
+ */
+export function assessSearchQuality(
+  output: unknown,
+  opts: {
+    mode?: AutoMode;
+    hasQuotedPhrases?: boolean;
+    hasFreshness?: boolean;
+    isContext?: boolean;
+  } = {},
+): SearchQualityAssessment {
+  if (isToolErrorResult(output)) {
+    return { tier: "unusable", reason: "tool error result", citableCount: 0 };
+  }
+  if (opts.isContext || opts.mode === "context") {
+    const ok = hasContextContent(output);
+    return {
+      tier: ok ? "good" : "unusable",
+      ...(ok ? {} : { reason: "empty grounding/context payload" }),
+      citableCount: ok ? (itemsOf(output)?.length ?? 1) : 0,
+    };
+  }
+  const items = itemsOf(output) as SearchItem[] | undefined;
+  if (!items) {
+    return { tier: "unusable", reason: "no structured search items", citableCount: 0 };
+  }
+  const citable = items.filter((item) => {
+    const image = objectRecord(item).imageUrl;
+    return image === undefined ? isCitationUrl(item?.url) : isCitationUrl(image);
+  });
+  if (citable.length === 0) {
+    return { tier: "unusable", reason: "no citable URLs", citableCount: 0 };
+  }
+
+  const hasQuoteChecks = opts.hasQuotedPhrases === true || citable.some((item) => item.quoteMatch !== undefined);
+  const verifiedQuoteCount = hasQuoteChecks
+    ? citable.filter((item) => item.quoteMatch === "matched").length
+    : undefined;
+  if (opts.mode === "exact" && hasQuoteChecks && verifiedQuoteCount === 0) {
+    return {
+      tier: "thin_fallback",
+      reason: "exact search returned zero verified quote matches",
+      citableCount: citable.length,
+      verifiedQuoteCount: 0,
+    };
+  }
+
+  const hasDateChecks = opts.hasFreshness === true || citable.some((item) => item.dateWindow !== undefined);
+  const withinWindowCount = hasDateChecks
+    ? citable.filter((item) => item.dateWindow === "within").length
+    : undefined;
+  if ((opts.hasFreshness || opts.mode === "current") && hasDateChecks) {
+    const allOutside = citable.every((item) => item.dateWindow === "outside");
+    if (allOutside) {
+      return {
+        tier: "thin_fallback",
+        reason: "all results fall outside the requested freshness window",
+        citableCount: citable.length,
+        ...(verifiedQuoteCount !== undefined ? { verifiedQuoteCount } : {}),
+        withinWindowCount: 0,
+      };
+    }
+  }
+
+  return {
+    tier: "good",
+    citableCount: citable.length,
+    ...(verifiedQuoteCount !== undefined ? { verifiedQuoteCount } : {}),
+    ...(withinWindowCount !== undefined ? { withinWindowCount } : {}),
+  };
 }
 
 export function hasContextContent(output: unknown): boolean {
@@ -228,32 +367,92 @@ export function hasContextContent(output: unknown): boolean {
   return bodyText(output).trim().length > 0 || Boolean(stringValue(payload?.answer)?.trim());
 }
 
+function capGroundingPayload(data: Record<string, unknown>, limit: number): Record<string, unknown> {
+  const grounding = objectRecord(data.grounding);
+  const generic = Array.isArray(grounding.generic) ? grounding.generic : [];
+  const map = Array.isArray(grounding.map) ? grounding.map : [];
+  const poi = grounding.poi && typeof grounding.poi === "object" ? grounding.poi : undefined;
+
+  let remaining = limit > 0 ? limit : Number.POSITIVE_INFINITY;
+  const nextGeneric = generic.slice(0, remaining);
+  remaining = Math.max(0, remaining - nextGeneric.length);
+  const nextMap = map.slice(0, remaining);
+  remaining = Math.max(0, remaining - nextMap.length);
+  const nextPoi = remaining > 0 ? poi : undefined;
+
+  const keptUrls = new Set<string>();
+  for (const entry of [...nextGeneric, ...nextMap, ...(nextPoi ? [nextPoi] : [])]) {
+    const url = stringValue(objectRecord(entry).url);
+    if (url) keptUrls.add(url);
+  }
+
+  const nextGrounding: Record<string, unknown> = {
+    ...(Array.isArray(grounding.generic) ? { generic: nextGeneric } : {}),
+    ...(Array.isArray(grounding.map) ? { map: nextMap } : {}),
+    ...(nextPoi ? { poi: nextPoi } : {}),
+  };
+  const nextSources = data.sources && typeof data.sources === "object"
+    ? Object.fromEntries(Object.entries(objectRecord(data.sources)).filter(([url]) => keptUrls.has(url)))
+    : data.sources;
+  return {
+    ...data,
+    grounding: nextGrounding,
+    ...(nextSources !== undefined ? { sources: nextSources } : {}),
+  };
+}
+
 export function capSearchOutput(output: unknown, maxCharsPerItem: number | undefined, limit: number, query: string): unknown {
-  const items = itemsOf(output);
-  if (!items || !output || typeof output !== "object") return output;
+  if (!output || typeof output !== "object") return output;
   const record = output as { content?: unknown };
   if (!Array.isArray(record.content)) return output;
-  const citable = (items as SearchItem[]).filter((item) => {
-    const image = objectRecord(item).imageUrl;
-    return image === undefined ? isCitationUrl(item?.url) : isCitationUrl(image);
-  });
-  const deduped = dedupeItems(citable, limit);
-  const updated = replaceStructuredItems(output, deduped, { renderContent: false }) as Record<string, unknown>;
-  const payload = payloadRecordOf(updated);
-  const renderTarget = payload ? { ...payload, items: deduped } : { items: deduped };
   const route = isRouteContentBlock(record.content[0]) ? [record.content[0]] : [];
-  return {
-    ...updated,
-    content: [
-      ...route,
-      {
-        type: "text",
-        text: renderPayload(renderTarget, {
-          ...(maxCharsPerItem !== undefined ? { maxCharsPerItem } : {}),
-          dedupe: false,
-          query,
-        }),
-      },
-    ],
-  };
+
+  const items = itemsOf(output);
+  if (items) {
+    const citable = (items as SearchItem[]).filter((item) => {
+      const image = objectRecord(item).imageUrl;
+      return image === undefined ? isCitationUrl(item?.url) : isCitationUrl(image);
+    });
+    const deduped = dedupeItems(citable, limit);
+    const updated = replaceStructuredItems(output, deduped, { renderContent: false }) as Record<string, unknown>;
+    const payload = payloadRecordOf(updated);
+    const renderTarget = payload ? { ...payload, items: deduped } : { items: deduped };
+    return {
+      ...updated,
+      content: [
+        ...route,
+        {
+          type: "text",
+          text: renderPayload(renderTarget, {
+            ...(maxCharsPerItem !== undefined ? { maxCharsPerItem } : {}),
+            dedupe: false,
+            query,
+            compactMeta: true,
+          }),
+        },
+      ],
+    };
+  }
+
+  const payload = payloadRecordOf(output);
+  if (payload?.grounding && typeof payload.grounding === "object") {
+    const cappedData = capGroundingPayload(payload, limit);
+    const updated = replaceStructuredData(output, cappedData) as Record<string, unknown>;
+    return {
+      ...updated,
+      content: [
+        ...route,
+        {
+          type: "text",
+          text: renderPayload(cappedData, {
+            ...(maxCharsPerItem !== undefined ? { maxCharsPerItem } : {}),
+            ...(limit > 0 ? { limit } : {}),
+            query,
+          }),
+        },
+      ],
+    };
+  }
+
+  return output;
 }

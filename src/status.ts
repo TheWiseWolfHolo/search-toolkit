@@ -1,6 +1,8 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { ResolvedRoutingPolicy } from "./config.js";
 import type { ResultCache } from "./cache.js";
+import { listPendingMonidRuns } from "./monid-run.js";
+import { cleanError } from "./provenance.js";
 import { slotTier } from "./keys.js";
 import { providerDefinitionFor } from "./providers/definitions.js";
 import { accountQuotaStatus, isLowBalance, quotaEndpointFor } from "./quota.js";
@@ -17,6 +19,9 @@ export interface StatusContext {
   rotation: RotationStore;
   cache: ResultCache | undefined;
   warnings: readonly string[];
+  pendingDiscovery?: string[];
+  secretCooldownUntil?: (provider: string) => number | undefined;
+  adapterContractDrifts?: Array<{ provider: string; tool: string; capability: string; until: number; error: string }>;
   listTools: (profile?: ToolkitProfile) => Tool[];
 }
 
@@ -27,14 +32,27 @@ export function buildToolkitStatus(
 ): unknown {
   const activeProfile = scope?.profile ?? ctx.profile;
   const tools = ctx.listTools(activeProfile).filter((tool) => scope?.allowTool?.(tool) ?? true);
-  const failureScores = ctx.rotation.providerFailureScores();
-  const latencies = ctx.rotation.providerLatencies();
+  const { failureScores, latencies, cooldowns } = ctx.rotation.providerHealthSnapshot();
   const isOwner = scope?.isOwner !== false;
+  const secretCooldowns = Object.fromEntries(Object.keys(ctx.config.providers).flatMap((provider) => {
+    const until = ctx.secretCooldownUntil?.(provider);
+    return until ? [[provider, until]] : [];
+  }));
+  const db = ctx.rotation.database();
   return {
     version: 2,
     profile: activeProfile,
     ...(ctx.routingPolicy ? { routing: ctx.routingPolicy } : {}),
     verbose,
+    providerCooldowns: Object.fromEntries(cooldowns),
+    ...(isOwner ? {
+      secretCooldowns,
+      pendingDiscovery: ctx.pendingDiscovery ?? [],
+      adapterContractDrifts: (ctx.adapterContractDrifts ?? []).map((entry) => ({ ...entry, error: cleanError(entry.error) })),
+      planAllowances: db.prepare(`SELECT provider, remaining, capacity, observed, renews, unit
+        FROM plan_allowance ORDER BY provider, observed DESC`).all(),
+      monidRuns: { pending: listPendingMonidRuns(db).length },
+    } : {}),
     providers: Object.entries(ctx.config.providers).map(([name, config]) => ({
       name,
       enabled: config.enabled,
@@ -45,13 +63,16 @@ export function buildToolkitStatus(
       ...(config.strategy && config.strategy !== "round_robin" ? { strategy: config.strategy } : {}),
       rotation: poolStatus(ctx.rotation, name, config, verbose, isOwner),
       ...(isOwner && config.billingAccounts
-        ? { billingAccounts: accountQuotaStatus(name, config, ctx.rotation) }
+        ? { billingAccounts: accountQuotaStatus(name, config, ctx.rotation).map((row) => ({
+          ...row, ...(row.lastError ? { lastError: cleanError(row.lastError) } : {}),
+          ...(row.error ? { error: cleanError(row.error) } : {}),
+        })) }
         : {}),
     })),
     toolCount: tools.length,
     cache: ctx.cache ? { entries: ctx.cache.entries() } : { enabled: false },
     ...(verbose ? { tools: tools.map((tool) => tool.name) } : {}),
-    warnings: isOwner ? ctx.warnings : [],
+    warnings: isOwner ? ctx.warnings.map(cleanError) : [],
   };
 }
 
@@ -76,6 +97,7 @@ export function annotateSlots(provider: string, config: ProviderConfig, rotation
       const label = config.keyMeta?.[key.slot]?.label;
       const account = config.keyMeta?.[key.slot]?.account;
       const status = { ...key.status };
+      if (status.last_error) status.last_error = cleanError(status.last_error);
       if (!isOwner) {
         delete status.last_error;
         for (const field of Object.keys(status)) if (field.startsWith("quota_") || field === "monthlyRequests") delete status[field];

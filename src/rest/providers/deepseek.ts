@@ -1,14 +1,23 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { HttpError, InvalidRequestError, keyFaultStatusFromToolText, TargetPageError } from "../../errors.js";
+import { InvalidRequestError, keyFaultStatusFromToolText, TargetPageError } from "../../errors.js";
+import { redact } from "../../provenance.js";
+import { safeSlice } from "../../shape.js";
 import type { ProviderConfig, SearchItem } from "../../types.js";
 import {
-  cleanDomains, endpointOf, formatExtractedPage, READ_ONLY_OPEN, requestJson, searchTool, timeoutOf,
+  cleanDomains, formatExtractedPage, searchTool, timeoutOf,
   validateFetchTargetUrl as validateBaseFetchTargetUrl,
   type RestAdapter, type RestAdapterContext,
 } from "../base.js";
+import { postProviderJson, resolveProviderEndpoint, type HttpErrorContext } from "../http.js";
 import {
   arrayArg, DEFAULT_ITEM_TEXT_CHARS, numberArg, objectRecord, pickDate, stringArg, stringValue,
 } from "../normalize.js";
+import {
+  assertDateRange, ISO_DATE_PROP, READ_ONLY_OPEN, requireNonBlankQuery, validateIsoCalendarDate,
+} from "../schema.js";
+
+const DEEPSEEK_ROOT = "https://api.deepseek.com";
+const DEEPSEEK_KNOWN_SUFFIXES = ["/v1/tools/search", "/v1/tools/fetch", "/v1"] as const;
 
 export const DEEPSEEK_MAX_QUERY_CODEPOINTS = 128;
 const NEED_CONTENT_MAX_CHARS = 32_000;
@@ -23,8 +32,8 @@ export const DEEPSEEK_SEARCH_PROPERTIES: Record<string, unknown> = {
   includeDomains: { type: "array", maxItems: 10, items: { type: "string" }, description: "Compiled into site: operators (within 128-char query limit)" },
   excludeDomains: { type: "array", maxItems: 10, items: { type: "string" }, description: "Compiled into -site: operators (within 128-char query limit)" },
   languages: { type: "array", maxItems: 5, items: { type: "string" }, description: "Compiled into lang: operators (e.g. [\"zh\"], [\"en\"])" },
-  afterDate: { type: "string", format: "date", description: "Compiled into after:YYYY-MM-DD" },
-  beforeDate: { type: "string", format: "date", description: "Compiled into before:YYYY-MM-DD" },
+  afterDate: { ...ISO_DATE_PROP("Compiled into after:YYYY-MM-DD"), format: "date" },
+  beforeDate: { ...ISO_DATE_PROP("Compiled into before:YYYY-MM-DD"), format: "date" },
 };
 
 export interface DeepSeekSearchItem extends SearchItem {
@@ -73,8 +82,11 @@ export function buildDeepSeekQuery(args: Record<string, unknown>): string {
     .map((lang) => lang.replace(/\s+/g, "").toLowerCase())
     .filter(Boolean);
   if (languages.length) parts.push(`lang:${languages.join(",")}`);
-  const afterDate = stringArg(args, "afterDate").trim();
-  const beforeDate = stringArg(args, "beforeDate").trim();
+  const rawAfter = stringArg(args, "afterDate").trim();
+  const rawBefore = stringArg(args, "beforeDate").trim();
+  const afterDate = rawAfter ? validateIsoCalendarDate(rawAfter, "afterDate") : undefined;
+  const beforeDate = rawBefore ? validateIsoCalendarDate(rawBefore, "beforeDate") : undefined;
+  assertDateRange(afterDate, beforeDate, "afterDate", "beforeDate");
   if (afterDate) parts.push(`after:${afterDate}`);
   if (beforeDate) parts.push(`before:${beforeDate}`);
   return parts.filter(Boolean).join(" ").trim();
@@ -86,6 +98,7 @@ export function prepareDeepSeekSearch(
   config: ProviderConfig | undefined,
   toolName: string,
 ): PreparedDeepSeekSearch {
+  requireNonBlankQuery(args, "query", toolName);
   const query = buildDeepSeekQuery(args);
   if (!query) throw new InvalidRequestError(`${toolName} requires a non-empty query`);
   if (unicodeLength(query) > DEEPSEEK_MAX_QUERY_CODEPOINTS) {
@@ -120,7 +133,8 @@ export function normalizeDeepSeekItems(
     const content = stringValue(item.content)?.trim() ?? "";
     const summary = stringValue(item.summary)?.trim() ?? "";
     const snippet = stringValue(item.snippet)?.trim() ?? "";
-    const text = (needContent && content ? content : summary || snippet || content).slice(0, maxChars);
+    const rawBody = needContent && content ? content : summary || snippet || content;
+    const text = safeSlice(rawBody, 0, maxChars);
     const url = stringValue(item.url)?.trim() ?? "";
     const siteName = stringValue(item.site_name)?.trim() ?? stringValue(item.siteName)?.trim();
     const title = stringValue(item.title)?.trim() || siteName || url;
@@ -137,7 +151,7 @@ export function normalizeDeepSeekItems(
       url,
       text,
       ...(date ? { date } : {}),
-      ...(rerankScore !== undefined ? { rerankScore } : {}),
+      ...(rerankScore !== undefined ? { score: rerankScore, rerankScore } : {}),
       ...(authority !== undefined ? { authority } : {}),
       ...(siteName ? { siteName } : {}),
     };
@@ -148,8 +162,12 @@ export function validateFetchTargetUrl(rawUrl: string, toolName: string): string
   return validateBaseFetchTargetUrl(rawUrl, toolName).toString();
 }
 
-export function formatDeepSeekFetchResult(url: string, data: Record<string, unknown>): { text: string; title?: string; url: string } {
+export function formatDeepSeekFetchResult(
+  url: string,
+  data: Record<string, unknown>,
+): { text: string; title?: string; date?: string; url: string } {
   const title = stringValue(data.title)?.trim();
+  const date = pickDate(data);
   const content = stringValue(data.content)?.trim() ?? "";
   if (!content) {
     throw new TargetPageError("DeepSeek fetch returned no content for the page");
@@ -158,11 +176,33 @@ export function formatDeepSeekFetchResult(url: string, data: Record<string, unkn
     text: formatExtractedPage({
       ...(title ? { title } : {}),
       url,
+      ...(date ? { date } : {}),
       body: content,
     }),
     ...(title ? { title } : {}),
+    ...(date ? { date } : {}),
     url,
   };
+}
+
+function classifyDeepSeekFetchHttpError(ctx: HttpErrorContext): Error | undefined {
+  const safe = redact(ctx.rawText).slice(0, 500);
+  // DeepSeek /v1/tools/fetch returns 403 when target URL violates its security policy;
+  // do NOT disable the API key unless the full body actually describes an auth/credit fault.
+  if (ctx.status === 403) {
+    const isKeyFault = KEY_AUTH_OR_QUOTA_TEXT.test(ctx.rawText)
+      || keyFaultStatusFromToolText(ctx.rawText, "fetch") !== undefined;
+    if (!isKeyFault) {
+      return new TargetPageError(`DeepSeek fetch blocked target URL: HTTP 403: ${safe}`, 403);
+    }
+    return undefined;
+  }
+  // DeepSeek /v1/tools/fetch conflates 404 for both dead URLs and unextractable/SPA pages;
+  // omit pageStatus and avoid bare "HTTP 404" wording so isTerminalPageError does not block failover.
+  if (ctx.status === 404) {
+    return new TargetPageError("DeepSeek content extraction unavailable (upstream code 404)");
+  }
+  return undefined;
 }
 
 export class DeepSeekAdapter implements RestAdapter {
@@ -183,8 +223,9 @@ export class DeepSeekAdapter implements RestAdapter {
     config: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
+    if (tool === "deepseek_search") return this.callSearch(args, key, config, context);
     if (tool === "deepseek_fetch") return this.callFetch(args, key, config, context);
-    return this.callSearch(args, key, config, context);
+    throw new InvalidRequestError(`Unsupported DeepSeek tool: ${tool}`);
   }
 
   private async callSearch(
@@ -201,14 +242,16 @@ export class DeepSeekAdapter implements RestAdapter {
       ...(prepared.oriQuestion ? { ori_question: prepared.oriQuestion } : {}),
       ...(prepared.localization ? { localization: prepared.localization } : {}),
     };
-    const data = await requestJson(endpointOf(config, "https://api.deepseek.com", "/v1/tools/search"), {
-      method: "POST",
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs: timeoutOf(config, 20_000),
-      ...(context?.signal ? { signal: context.signal } : {}),
-    });
+    const data = await postProviderJson(
+      resolveProviderEndpoint(config, DEEPSEEK_ROOT, "/v1/tools/search", DEEPSEEK_KNOWN_SUFFIXES),
+      { Authorization: `Bearer ${key}` },
+      body,
+      {
+        timeoutMs: timeoutOf(config, 20_000),
+        signal: context?.signal,
+        providerLabel: "DeepSeek",
+      },
+    );
     return { items: normalizeDeepSeekItems(data.results, prepared.needContent).slice(0, prepared.count) };
   }
 
@@ -219,32 +262,17 @@ export class DeepSeekAdapter implements RestAdapter {
     context?: RestAdapterContext,
   ): Promise<unknown> {
     const url = validateBaseFetchTargetUrl(stringArg(args, "url"), "deepseek_fetch").toString();
-    try {
-      const data = await requestJson(endpointOf(config, "https://api.deepseek.com", "/v1/tools/fetch"), {
-        method: "POST",
-        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ url }),
-      }, {
+    const data = await postProviderJson(
+      resolveProviderEndpoint(config, DEEPSEEK_ROOT, "/v1/tools/fetch", DEEPSEEK_KNOWN_SUFFIXES),
+      { Authorization: `Bearer ${key}` },
+      { url },
+      {
         timeoutMs: timeoutOf(config, 30_000),
-        ...(context?.signal ? { signal: context.signal } : {}),
-      });
-      return formatDeepSeekFetchResult(url, data);
-    } catch (error) {
-      if (error instanceof HttpError) {
-        // DeepSeek /v1/tools/fetch returns 403 when target URL violates its security policy;
-        // do NOT disable the API key unless the body actually describes an auth/credit fault.
-        const isKeyFault = KEY_AUTH_OR_QUOTA_TEXT.test(error.message)
-          || keyFaultStatusFromToolText(error.message, "fetch") !== undefined;
-        if (error.status === 403 && !isKeyFault) {
-          throw new TargetPageError(`DeepSeek fetch blocked target URL: ${error.message}`, 403);
-        }
-        // DeepSeek /v1/tools/fetch conflates 404 for both dead URLs and unextractable/SPA pages;
-        // omit pageStatus so fetch_auto still fails over to browser-capable readers.
-        if (error.status === 404) {
-          throw new TargetPageError(`DeepSeek fetch could not extract page: ${error.message}`);
-        }
-      }
-      throw error;
-    }
+        signal: context?.signal,
+        providerLabel: "DeepSeek",
+        classifyHttpError: classifyDeepSeekFetchHttpError,
+      },
+    );
+    return formatDeepSeekFetchResult(url, data);
   }
 }

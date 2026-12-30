@@ -17,7 +17,7 @@ import { RestProvider, type RestAdapter } from "../src/rest/base.js";
 import { maskKey, RotationStore } from "../src/rotation.js";
 import {
   DEFAULT_HUSHKEY_TIMEOUT_MS, isUnresolvedSecretRef, parseHushkeyRef, resolveBillingCredentials,
-  resolveConfigHushkeySecrets, resolveHushkeySecrets, resolveSecretsOptions,
+  resolveConfigHushkeySecrets, resolveHushkeySecrets, resolveSecretsOptions, SecretCoordinator, HushkeyResolutionError,
 } from "../src/secrets.js";
 import { poolStatus } from "../src/status.js";
 import { SearchToolkit, SECRET_RESOLUTION_COOLDOWN_MS } from "../src/toolkit.js";
@@ -194,6 +194,79 @@ for await (const line of rl) {
   }
 });
 
+test("Hushkey runtime rejects query and fragment, env mode and CLI override configuration", async (t) => {
+  process.env.SEARCH_TOOLKIT_HUSHKEY_MODE = "env";
+  process.env.SEARCH_TOOLKIT_HUSHKEY_CLI = "override-cli";
+  t.after(() => { delete process.env.SEARCH_TOOLKIT_HUSHKEY_MODE; delete process.env.SEARCH_TOOLKIT_HUSHKEY_CLI; });
+  const options = resolveSecretsOptions({ providers: {}, secrets: { hushkeyMode: "mcp", hushkeyCli: "configured" } });
+  assert.equal(options.hushkeyMode, "env");
+  assert.equal(options.hushkeyCli, "override-cli");
+  for (const suffix of ["?token=never-read", "#private"]) {
+    await assert.rejects(resolveHushkeySecrets(["ST_TEST_REF"], {
+      hushkeyMode: "mcp", hushkeyUrl: "http://127.0.0.1/mcp" + suffix,
+    }), /query parameters or a fragment/);
+  }
+});
+
+test("Hushkey fallback requires an actual HTTP connection refusal and an explicit stdio target", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "st-refusal-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const mock = createControllableMockHushkeyCli(dir);
+  const options = { hushkeyUrl: "http://127.0.0.1:1234/mcp", hushkeyMode: "mcp" as const, hushkeyCli: mock.cliPath };
+  let code = "ECONNREFUSED";
+  t.mock.method(globalThis, "fetch", async () => {
+    throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect failed"), { code }) });
+  });
+  const names = ["LAZY_KEENABLE_KEY_1"];
+  await assert.rejects(resolveHushkeySecrets(names, options), /fetch failed/);
+  assert.equal(mock.readSpawns(), 0);
+  const result = await resolveHushkeySecrets(names, { ...options, hushkeyFallback: "stdio" });
+  assert.equal(result.size, 1);
+  code = "ETIMEDOUT";
+  await assert.rejects(resolveHushkeySecrets(names, { ...options, hushkeyFallback: "stdio" }), /fetch failed/);
+  assert.equal(mock.readSpawns(), 1);
+});
+
+test("SecretCoordinator merges providers, scopes cooldowns and discards cancelled generations", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "st-secret-coordinator-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const mock = createControllableMockHushkeyCli(dir);
+  const coordinator = new SecretCoordinator();
+  const options = { hushkeyCli: mock.cliPath, hushkeyMode: "mcp" as const };
+  const one = "LAZY_KEENABLE_KEY_1";
+  const two = "LAZY_MCP_KEY_1";
+  const batches = await Promise.all([coordinator.resolve([one], options), coordinator.resolve([two], options)]);
+  assert.equal(mock.readSpawns(), 1);
+  assert.deepEqual(batches.map((batch) => [...batch.resolved.keys()]), [[one], [two]]);
+  const missing = await coordinator.resolve(["ST_TEST_DOES_NOT_EXIST"], options);
+  assert.equal(missing.reasons.get("ST_TEST_DOES_NOT_EXIST"), "secret_missing");
+  mock.setMode("fail:vault locked Bearer do-not-echo-this-credential");
+  const failed = await coordinator.resolve([one], options);
+  assert.equal(failed.reasons.get(one), "vault_locked");
+  assert.doesNotMatch(failed.errors.get(one)!, /do-not-echo/);
+  const cooling = await coordinator.resolve([two], options);
+  assert.match(cooling.errors.get(two)!, /cooling down/);
+  assert.equal(mock.readSpawns(), 2);
+  coordinator.invalidate();
+  mock.setMode("fail:approval denied");
+  await assert.rejects(resolveHushkeySecrets([one], options),
+    (error: unknown) => error instanceof HushkeyResolutionError && error.reason === "approval_denied");
+  mock.setMode("ok");
+  const config: ToolkitConfig = {
+    version: 2, statePath: ":memory:", secrets: options, providers: {
+      example: { enabled: true, auto: [], keys: ["hushkey:" + one], integration: { kind: "rest", adapter: "brave" } },
+    },
+  };
+  const stale = coordinator.ensureProviderSecrets(config, "example");
+  coordinator.invalidate();
+  await assert.rejects(stale, { name: "AbortError" });
+  assert.equal(config.providers.example!.keys[0], "hushkey:" + one);
+  const changed = resolveConfigHushkeySecrets(config);
+  config.providers.example!.keys[0] = "replacement-value";
+  await assert.rejects(changed, { name: "AbortError" });
+  assert.equal(config.providers.example!.keys[0], "replacement-value");
+});
+
 test("account-aware key pool skips exhausted sibling slots, propagates passive balance/allowance, and deduplicates readQuota", async () => {
   const dir = mkdtempSync(join(tmpdir(), "st-account-pool-"));
   const rotation = new RotationStore(join(dir, "state.db"));
@@ -335,7 +408,7 @@ test("unit-aware plan_allowance supports USD allowances below 5.00 near cycle re
       },
     });
     const ordered = prioritizeRenewable(
-      [mkEntry("parallel", "parallel_search", false), mkEntry("keenable", "keenable_search", true)],
+      [mkEntry("parallel", "parallel_search", true), mkEntry("keenable", "keenable_search", true)],
       ctx,
       "search",
     );
@@ -485,6 +558,12 @@ for await (const line of rl) {
       if (mode.startsWith("delay:")) {
         const ms = Number(mode.slice(6)) || 100;
         await new Promise((r) => setTimeout(r, ms));
+      }
+      if (mode.startsWith("fail:")) {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text", text: mode.slice(5) }] },
+        }) + "\\n");
+        continue;
       }
       if (mode === "cancel") {
         process.stdout.write(JSON.stringify({

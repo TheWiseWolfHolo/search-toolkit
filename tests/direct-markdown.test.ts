@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { createServer, globalAgent, type IncomingMessage, type ServerResponse } from "node:http";
+import { Agent as HttpAgent, createServer, globalAgent, type IncomingMessage, type ServerResponse } from "node:http";
 import { createConnection, type AddressInfo } from "node:net";
 import test from "node:test";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
-import { InvalidRequestError, TargetPageError } from "../src/errors.js";
+import { InvalidRequestError, isTerminalPageError, TargetPageError } from "../src/errors.js";
 import {
   createFetchTransport,
   DirectMarkdownAdapter,
+  HostMarkdownCache,
+  isDeprecatedIpv4CompatibleIpv6,
   isPrivateIp,
   parseContentSignal,
   pinnedHttpGet,
@@ -77,6 +79,8 @@ test("isPrivateIp blocks IPv4 and IPv6 special-use, mapped, translated, and priv
     "2001:10::1",
     "2001:20::1",
     "2001:db8::1",
+    "3fff::1",
+    "3fff:0fff:ffff:ffff::1",
     "2002:7f00:0001::1",
     "fc00::1",
     "fe80::1",
@@ -93,6 +97,7 @@ test("isPrivateIp blocks IPv4 and IPv6 special-use, mapped, translated, and priv
     "8.8.8.8",
     "93.184.216.34",
     "2606:2800:220:1:248:1893:25c8:1946",
+    "3fff:1000::1",
     "::ffff:93.184.216.34",
   ];
   for (const ip of allowed) {
@@ -438,16 +443,21 @@ test("pinnedHttpGet connects to the pinned IP while preserving Host, decompresse
   }
 });
 
-test("DirectMarkdownAdapter strictly uses pinnedHttpGet despite monkey-patched globalThis.fetch unless explicit transport is injected", async () => {
+test("DirectMarkdownAdapter isolates pinned sockets from globalAgent and strictly uses pinnedHttpGet unless explicit transport is injected", async () => {
   const originalFetch = globalThis.fetch;
-  const originalCreateConnection = globalAgent.createConnection;
+  const originalGlobalCreateConnection = globalAgent.createConnection;
   let globalFetchCalls = 0;
+  let globalAgentCalls = 0;
   globalThis.fetch = async () => {
     globalFetchCalls += 1;
     return new Response("# Unexpected global fetch fallback\n\nThis body must never be returned by default DirectMarkdownAdapter.", {
       status: 200,
       headers: { "content-type": "text/markdown; charset=utf-8" },
     });
+  };
+  (globalAgent as unknown as { createConnection: (...args: unknown[]) => unknown }).createConnection = (...args: unknown[]) => {
+    globalAgentCalls += 1;
+    return (originalGlobalCreateConnection as (...a: unknown[]) => unknown).apply(globalAgent, args);
   };
   let seenHostHeader = "";
   const localServer = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -463,7 +473,8 @@ test("DirectMarkdownAdapter strictly uses pinnedHttpGet despite monkey-patched g
   let lookupWasAsync = false;
   let resolvedPinned: unknown = undefined;
 
-  (globalAgent as unknown as { createConnection: (options: Record<string, unknown>, callback?: unknown) => unknown }).createConnection = (options, callback) => {
+  const isolatedTestAgent = new HttpAgent({ keepAlive: false });
+  (isolatedTestAgent as unknown as { createConnection: (options: Record<string, unknown>, callback?: unknown) => unknown }).createConnection = (options, callback) => {
     pinnedAgentCalls += 1;
     const pinnedLookup = options.lookup as ((host: string, opts: { all: boolean }, cb: (err: Error | null, addrs: unknown) => void) => void) | undefined;
     assert.equal(typeof pinnedLookup, "function", "pinnedHttpGet must supply a custom lookup function");
@@ -481,8 +492,18 @@ test("DirectMarkdownAdapter strictly uses pinnedHttpGet despite monkey-patched g
   };
 
   try {
-    // 1. Default adapter (no explicit transport) ignores monkey-patched globalThis.fetch and routes through pinnedHttpGet.
-    const defaultAdapter = new DirectMarkdownAdapter(lookup);
+    // 1. Default pinnedHttpGet uses its own isolated non-keepalive agent and NEVER touches http.globalAgent.
+    const directRes = await pinnedHttpGet(
+      { url: new URL(`http://isolated.example.test:${localPort}/guide`), addresses: [{ address: "127.0.0.1", family: 4 }] },
+      { Accept: "text/markdown" },
+      AbortSignal.timeout(5_000),
+    );
+    assert.equal(directRes.status, 200);
+    assert.equal(await directRes.bodyText(), VALID_MARKDOWN);
+    assert.equal(globalAgentCalls, 0, "default pinnedHttpGet must never touch http.globalAgent");
+
+    // 2. Adapter with custom injected httpAgent routes through pinnedHttpGet and ignores monkey-patched globalThis.fetch.
+    const defaultAdapter = new DirectMarkdownAdapter(lookup, undefined, { httpAgent: isolatedTestAgent });
     const defaultRes = await defaultAdapter.call(
       "direct_markdown_fetch",
       { url: "http://docs.example.com/guide" },
@@ -493,11 +514,12 @@ test("DirectMarkdownAdapter strictly uses pinnedHttpGet despite monkey-patched g
     assert.match(defaultRes.text, /# Documentation Guide/);
     assert.equal(seenHostHeader, "docs.example.com");
     assert.equal(pinnedAgentCalls, 1);
+    assert.equal(globalAgentCalls, 0);
     assert.equal(lookupWasAsync, true, "pinnedLookup must invoke its callback asynchronously to avoid Node 22 uncaught connect errors");
     assert.deepEqual(resolvedPinned, [{ address: "93.184.216.34", family: 4 }]);
     assert.equal(globalFetchCalls, 0, "default DirectMarkdownAdapter must never silently fall back to globalThis.fetch");
 
-    // 2. Explicit createFetchTransport(...) opt-in works cleanly for offline tests.
+    // 3. Explicit createFetchTransport(...) opt-in works cleanly for offline tests.
     let explicitCalls = 0;
     const explicitAdapter = new DirectMarkdownAdapter(
       lookup,
@@ -520,7 +542,8 @@ test("DirectMarkdownAdapter strictly uses pinnedHttpGet despite monkey-patched g
     assert.equal(res.url, "https://docs.example.com/guide");
     assert.match(res.text, /# Documentation Guide/);
   } finally {
-    globalAgent.createConnection = originalCreateConnection;
+    isolatedTestAgent.destroy();
+    globalAgent.createConnection = originalGlobalCreateConnection;
     globalThis.fetch = originalFetch;
     await new Promise<void>((resolve) => localServer.close(() => resolve()));
   }
@@ -599,4 +622,269 @@ test("DirectMarkdownAdapter respects Content-Signal restrictions before reading 
   });
   assert.equal(allowed.warnings, undefined);
   assert.equal(read, 1);
+});
+
+test("DirectMarkdownAdapter checks cf-mitigated and Content-Signal BEFORE status >= 400 and preserves terminal status codes", async () => {
+  const lookup: DnsLookupFn = async () => [{ address: "93.184.216.34" }];
+
+  // 503 with cf-mitigated: challenge must stop terminally with 403 rather than falling over as transient 503.
+  let discarded = 0;
+  const cfChallenge503 = new DirectMarkdownAdapter(
+    lookup,
+    async () => makeResponse("challenge", {
+      status: 503,
+      headers: { "cf-mitigated": "challenge" },
+      onDiscard: () => { discarded += 1; },
+    }),
+  );
+  await assert.rejects(
+    cfChallenge503.call("direct_markdown_fetch", { url: "https://cf.example.com/doc" }, "", directConfig()),
+    (err: unknown) => err instanceof TargetPageError && err.pageStatus === 403 && isTerminalPageError(err) && /browser verification/.test(err.message),
+  );
+  assert.equal(discarded, 1);
+
+  // 503 with Content-Signal: ai-input=no must stop terminally with 403 rather than failing over.
+  const signal503 = new DirectMarkdownAdapter(
+    lookup,
+    async () => makeResponse("error", {
+      status: 503,
+      headers: { "content-signal": "ai-input=no, search=yes" },
+      onDiscard: () => { discarded += 1; },
+    }),
+  );
+  await assert.rejects(
+    signal503.call("direct_markdown_fetch", { url: "https://signal.example.com/doc" }, "", directConfig()),
+    (err: unknown) => err instanceof TargetPageError && err.pageStatus === 403 && isTerminalPageError(err) && /Content-Signal/.test(err.message),
+  );
+  assert.equal(discarded, 2);
+
+  // Bare 503 without challenge/Content-Signal remains non-terminal so fetch_auto can fail over.
+  const bare503 = new DirectMarkdownAdapter(
+    lookup,
+    async () => makeResponse("busy", { status: 503 }),
+  );
+  await assert.rejects(
+    bare503.call("direct_markdown_fetch", { url: "https://busy.example.com/doc" }, "", directConfig()),
+    (err: unknown) => err instanceof TargetPageError && err.pageStatus === 503 && !isTerminalPageError(err),
+  );
+
+  // Bare 401/403/404/410/429/451 remain terminal.
+  for (const status of [401, 403, 404, 410, 429, 451]) {
+    const adapter = new DirectMarkdownAdapter(lookup, async () => makeResponse("denied", { status }));
+    await assert.rejects(
+      adapter.call("direct_markdown_fetch", { url: `https://status-${status}.example.com/doc` }, "", directConfig()),
+      (err: unknown) => err instanceof TargetPageError && err.pageStatus === status && isTerminalPageError(err),
+    );
+  }
+});
+
+test("DirectMarkdownAdapter stops decompression bombs and discards unsupported Content-Encoding without garbage output", async () => {
+  const gzipBomb = gzipSync(Buffer.alloc(20_000_000, 0x41));
+  const brBomb = brotliCompressSync(Buffer.alloc(4_000_000, 0x42));
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const path = req.url ?? "/";
+    if (path === "/gzip-bomb") {
+      res.writeHead(200, { "content-type": "text/markdown; charset=utf-8", "content-encoding": "gzip" });
+      res.end(gzipBomb);
+      return;
+    }
+    if (path === "/br-bomb") {
+      res.writeHead(200, { "content-type": "text/markdown; charset=utf-8", "content-encoding": "br" });
+      res.end(brBomb);
+      return;
+    }
+    if (path === "/zstd") {
+      res.writeHead(200, { "content-type": "text/markdown; charset=utf-8", "content-encoding": "zstd" });
+      res.end(Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01, 0x02]));
+      return;
+    }
+    if (path === "/chained") {
+      res.writeHead(200, { "content-type": "text/markdown; charset=utf-8", "content-encoding": "gzip, br" });
+      res.end(Buffer.from("garbage"));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  const targetFor = (path: string): ResolvedPublicTarget => ({
+    url: new URL(`http://bomb.example.test:${port}${path}`),
+    addresses: [{ address: "127.0.0.1", family: 4 }],
+  });
+
+  try {
+    const signal = AbortSignal.timeout(5_000);
+    // 20 MB gzip bomb and 4 MB brotli bomb are bounded cleanly at 1,000,000 bytes without OOM.
+    for (const [path, char] of [["/gzip-bomb", "A"], ["/br-bomb", "B"]] as const) {
+      const res = await pinnedHttpGet(targetFor(path), { Accept: "text/markdown" }, signal);
+      let truncated = false;
+      const body = await res.bodyText(() => { truncated = true; });
+      assert.equal(truncated, true, path);
+      assert.equal(Buffer.byteLength(body, "utf8"), 1_000_000, path);
+      assert.equal(body.startsWith(char.repeat(16)), true, path);
+    }
+
+    // Unsupported encodings (zstd, chained gzip, br) reject with non-terminal TargetPageError.
+    for (const path of ["/zstd", "/chained"]) {
+      const res = await pinnedHttpGet(targetFor(path), { Accept: "text/markdown" }, signal);
+      await assert.rejects(
+        res.bodyText(),
+        (err: unknown) => err instanceof TargetPageError && !isTerminalPageError(err) && /unsupported content-encoding/.test(err.message),
+        path,
+      );
+    }
+
+    // Adapter-level check also discards unsupported Content-Encoding before reading body.
+    let discarded = 0;
+    let bodyRead = 0;
+    const zstdAdapter = new DirectMarkdownAdapter(
+      async () => [{ address: "93.184.216.34" }],
+      async () => makeResponse("raw-zstd", {
+        headers: { "content-type": "text/markdown", "content-encoding": "zstd" },
+        onDiscard: () => { discarded += 1; },
+        bodyText: async () => { bodyRead += 1; return "raw-zstd"; },
+      }),
+    );
+    await assert.rejects(
+      zstdAdapter.call("direct_markdown_fetch", { url: "https://zstd.example.com/doc" }, "", directConfig()),
+      (err: unknown) => err instanceof TargetPageError && !isTerminalPageError(err) && /unsupported content-encoding: zstd/.test(err.message),
+    );
+    assert.equal(discarded, 1);
+    assert.equal(bodyRead, 0);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("resolvePublicFetchTarget blocks RFC 9637 3fff::/20 and deprecated ::/96 IPv4-compatible addresses", async () => {
+  assert.equal(isDeprecatedIpv4CompatibleIpv6("::93.184.216.34"), true);
+  assert.equal(isDeprecatedIpv4CompatibleIpv6("::5db8:d822"), true);
+  assert.equal(isDeprecatedIpv4CompatibleIpv6("::ffff:93.184.216.34"), false);
+  assert.equal(isDeprecatedIpv4CompatibleIpv6("2606:2800:220:1::1"), false);
+
+  const publicLookup: DnsLookupFn = async () => [{ address: "93.184.216.34" }];
+  for (const url of [
+    "http://[3fff::1]/doc",
+    "http://[3fff:0fff::1]/doc",
+    "http://[::93.184.216.34]/doc",
+    "http://[::5db8:d822]/doc",
+  ]) {
+    await assert.rejects(
+      resolvePublicFetchTarget(url, publicLookup),
+      (err: unknown) => err instanceof InvalidRequestError,
+      `literal ${url} must be rejected`,
+    );
+  }
+
+  for (const badRecord of ["3fff::42", "::93.184.216.34", "::5db8:d822"]) {
+    await assert.rejects(
+      resolvePublicFetchTarget("https://docs.example.com/page", async () => [{ address: badRecord }]),
+      (err: unknown) => err instanceof TargetPageError && /non-public IP/.test(err.message),
+      `DNS record ${badRecord} must be rejected`,
+    );
+  }
+});
+
+test("DirectMarkdownAdapter pre-skips binary extensions and enforces bounded LRU host capability negative/positive cache", async () => {
+  let dnsCalls = 0;
+  let httpCalls = 0;
+  const lookup: DnsLookupFn = async () => {
+    dnsCalls += 1;
+    return [{ address: "93.184.216.34" }];
+  };
+
+  let nextType = "text/html; charset=utf-8";
+  const cache = new HostMarkdownCache({ maxEntries: 512, negativeTtlMs: 30 * 60_000, positiveTtlMs: 24 * 60 * 60_000 });
+  const adapter = new DirectMarkdownAdapter(
+    lookup,
+    async () => {
+      httpCalls += 1;
+      return makeResponse(nextType.includes("markdown") ? VALID_MARKDOWN : "<html>no</html>", {
+        headers: { "content-type": nextType },
+      });
+    },
+    { hostCache: cache },
+  );
+
+  // 1. Obvious non-markdown extensions skip before DNS or HTTP without terminal status.
+  for (const ext of ["pdf", "png", "jpg", "jpeg", "webp", "gif", "zip", "tar", "gz", "mp4", "mp3"]) {
+    await assert.rejects(
+      adapter.call("direct_markdown_fetch", { url: `https://assets.example.com/file.${ext}?v=1` }, "", directConfig()),
+      (err: unknown) => err instanceof TargetPageError && !isTerminalPageError(err) && /skipped non-markdown extension/.test(err.message),
+    );
+  }
+  assert.equal(dnsCalls, 0);
+  assert.equal(httpCalls, 0);
+
+  // Private URL with binary extension still fails with InvalidRequestError (SSRF check precedes extension skip).
+  await assert.rejects(
+    adapter.call("direct_markdown_fetch", { url: "http://127.0.0.1/secret.pdf" }, "", directConfig()),
+    (err: unknown) => err instanceof InvalidRequestError,
+  );
+
+  // 2. Host returning non-markdown is negatively cached; second request skips without DNS or HTTP.
+  nextType = "text/html; charset=utf-8";
+  await assert.rejects(
+    adapter.call("direct_markdown_fetch", { url: "https://html-only.example.com/a" }, "", directConfig()),
+    (err: unknown) => err instanceof TargetPageError && /non-markdown content-type/.test(err.message),
+  );
+  assert.equal(dnsCalls, 1);
+  assert.equal(httpCalls, 1);
+  assert.equal(adapter.cachedHostCapability("html-only.example.com"), "negative");
+
+  await assert.rejects(
+    adapter.call("direct_markdown_fetch", { url: "https://html-only.example.com/b" }, "", directConfig()),
+    (err: unknown) => err instanceof TargetPageError && !isTerminalPageError(err) && /cached non-markdown host/.test(err.message),
+  );
+  assert.equal(dnsCalls, 1, "negative cache hit must skip DNS");
+  assert.equal(httpCalls, 1, "negative cache hit must skip HTTP");
+
+  // clearHostCache() resets isolation cleanly.
+  adapter.clearHostCache();
+  assert.equal(adapter.cachedHostCapability("html-only.example.com"), undefined);
+
+  // 3. Host returning usable text/markdown is positively cached (24h) and resists poisoning by an isolated HTML page.
+  nextType = "text/markdown; charset=utf-8";
+  const ok = await adapter.call("direct_markdown_fetch", { url: "https://md-native.example.com/docs" }, "", directConfig()) as { url: string };
+  assert.equal(ok.url, "https://md-native.example.com/docs");
+  assert.equal(adapter.cachedHostCapability("md-native.example.com"), "positive");
+
+  nextType = "text/html; charset=utf-8";
+  await assert.rejects(
+    adapter.call("direct_markdown_fetch", { url: "https://md-native.example.com/marketing" }, "", directConfig()),
+    /non-markdown content-type/,
+  );
+  assert.equal(adapter.cachedHostCapability("md-native.example.com"), "positive");
+
+  // 4. Bounded LRU evicts oldest entries past capacity and respects TTL expiry.
+  const smallCache = new HostMarkdownCache({ maxEntries: 3, negativeTtlMs: 1_000, positiveTtlMs: 5_000 });
+  smallCache.markNegative("a.example.com", 100);
+  smallCache.markNegative("b.example.com", 100);
+  smallCache.markNegative("c.example.com", 100);
+  assert.equal(smallCache.get("a.example.com", 200), "negative"); // refresh a as MRU
+  smallCache.markNegative("d.example.com", 200); // evicts b (LRU)
+  assert.equal(smallCache.size, 3);
+  assert.equal(smallCache.get("b.example.com", 250), undefined);
+  assert.equal(smallCache.get("a.example.com", 250), "negative");
+  assert.equal(smallCache.get("a.example.com", 1_100), undefined, "negative entry expires after TTL");
+
+  smallCache.markPositive("pos.example.com", 100);
+  assert.equal(smallCache.get("pos.example.com", 4_999), "positive");
+  assert.equal(smallCache.get("pos.example.com", 5_100), undefined, "positive entry expires after TTL");
+
+  // 5. hostCache: false bypasses caching completely.
+  let bypassHits = 0;
+  const bypassAdapter = new DirectMarkdownAdapter(
+    lookup,
+    async () => {
+      bypassHits += 1;
+      return makeResponse("<html></html>", { headers: { "content-type": "text/html" } });
+    },
+    { hostCache: false },
+  );
+  await assert.rejects(bypassAdapter.call("direct_markdown_fetch", { url: "https://nocache.example.com/1" }, "", directConfig()));
+  await assert.rejects(bypassAdapter.call("direct_markdown_fetch", { url: "https://nocache.example.com/2" }, "", directConfig()));
+  assert.equal(bypassHits, 2);
 });

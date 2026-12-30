@@ -5,8 +5,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { HttpError, InvalidRequestError, TargetPageError } from "../src/errors.js";
 import { createProtocolServer } from "../src/server-factory.js";
 import { SearchToolkit } from "../src/toolkit.js";
+import type { ActionableErrorPayload } from "../src/types.js";
 
 function nestedObject(depth: number): Record<string, unknown> {
   let node: Record<string, unknown> = { leaf: 1 };
@@ -82,7 +84,7 @@ test("results cross MCP as readable content only, because clients show structure
     const result = await client.callTool({ name: "search_auto", arguments: { query: "example" } });
     assert.equal(result.structuredContent, undefined);
     const content = result.content as Array<{ text?: string }>;
-    assert.match(String(content[0]?.text), /"searchToolkitRoute":\{"provider":"brave"/);
+    assert.equal(String(content[0]?.text), "[route brave/brave_web_search]");
     assert.match(String(content[1]?.text), /1\. Example\n {3}https:\/\/example\.com\/\n {3}Readable excerpt/);
     const status = await client.callTool({ name: "search_pool_status", arguments: {} });
     assert.equal((JSON.parse(String((status.content as Array<{ text?: string }>)[0]?.text)) as { version: number }).version, 2);
@@ -93,6 +95,46 @@ test("results cross MCP as readable content only, because clients show structure
     await toolkit.close();
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("only owners receive usage balances through direct tools, auto routes and cache hits", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-usage-"));
+  const configPath = join(directory, "providers.json");
+  writeFileSync(configPath, JSON.stringify({
+    version: 2, statePath: join(directory, "state.db"),
+    providers: { keenable: { enabled: true, auto: ["search"], keys: ["demo"], integration: { kind: "rest", adapter: "keenable" } } },
+  }));
+  const usage = { balance: { amount: 42.75, currency: "USD" } };
+  const original = globalThis.fetch;
+  const toolkit = new SearchToolkit(configPath, { lifecycle: "oneshot" });
+  t.after(async () => { globalThis.fetch = original; await toolkit.close(); rmSync(directory, { recursive: true, force: true }); });
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    return Response.json({ results: [{ url: "https://example.org/", title: "Guide", snippet: "excerpt" }], usage });
+  };
+  await toolkit.initialize();
+  for (const isOwner of [false, true]) {
+    const server = createProtocolServer(toolkit, { isOwner });
+    const client = new Client({ name: "usage-test", version: "1.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await server.connect(st);
+    await client.connect(ct);
+    try {
+      for (const name of ["keenable_search", "search_auto", "search_auto"]) {
+        const response = await client.callTool({ name, arguments: { query: "guide" } });
+        assert.equal(response.isError, undefined);
+        const meta = response._meta?.searchToolkit as Record<string, unknown>;
+        assert.ok(meta.route);
+        assert.equal(Object.hasOwn(meta, "usage"), isOwner);
+        if (isOwner) assert.deepEqual(meta.usage, usage);
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  }
+  assert.equal(calls, 3);
 });
 
 test("buildInstructions adapts dynamically to visible and accessible tools", async () => {
@@ -357,6 +399,123 @@ test("createProtocolServer propagates MCP request cancellation extra.signal into
     toolkit.callTool = origCallTool;
     await client.close();
     await server.close();
+    await toolkit.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("createProtocolServer attaches _meta.searchToolkit.error, forwards principalScope/policyDigest, chains server.onclose, and caches allowTool instructions", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-sf-wave1b-"));
+  const configPath = join(directory, "providers.json");
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    providers: {
+      brave: { enabled: true, auto: ["search"], keys: ["k1"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+  const toolkit = new SearchToolkit(configPath, { cache: false });
+  await toolkit.initialize();
+
+  let listToolsCalls = 0;
+  const origListTools = toolkit.listTools.bind(toolkit);
+  toolkit.listTools = (profile) => {
+    listToolsCalls += 1;
+    return origListTools(profile);
+  };
+
+  let capturedPrincipal: string | undefined;
+  let capturedPolicyDigest: string | undefined;
+  let nextError: Error | undefined;
+  const origCallTool = toolkit.callTool.bind(toolkit);
+  toolkit.callTool = async (name, args, options) => {
+    capturedPrincipal = options?.principalScope;
+    capturedPolicyDigest = options?.policyDigest;
+    if (nextError) throw nextError;
+    return origCallTool(name, args, options);
+  };
+
+  const allowSearchAndFetch = (tool: { name: string }) => tool.name === "search_auto" || tool.name === "fetch_auto" || tool.name === "search_pool_status";
+  const server1 = createProtocolServer(toolkit, {
+    allowTool: allowSearchAndFetch,
+    policyCacheKey: "policy-digest-abc",
+    principalScope: "http:0123456789abcdef",
+    policyDigest: "policy-digest-abc",
+  });
+  const countAfterFirst = listToolsCalls;
+  const server2 = createProtocolServer(toolkit, {
+    allowTool: allowSearchAndFetch,
+    policyCacheKey: "policy-digest-abc",
+  });
+  assert.equal(listToolsCalls, countAfterFirst, "policyCacheKey should hit instructionCache without recomputing listTools");
+
+  // Verify server.onclose chaining preserves prior listeners alongside toolkit unsubscribe.
+  let chainedCloseRan = false;
+  let priorCloseRan = false;
+  const existingOnClose = server2.onclose;
+  server2.onclose = () => {
+    priorCloseRan = true;
+    existingOnClose?.();
+  };
+  const prevListeners = (toolkit as unknown as { listeners: Set<() => void> }).listeners.size;
+  const server3 = createProtocolServer(toolkit, { listChanged: true });
+  const wrappedOnClose = server3.onclose;
+  server3.onclose = () => {
+    chainedCloseRan = true;
+    wrappedOnClose?.();
+  };
+  assert.equal((toolkit as unknown as { listeners: Set<() => void> }).listeners.size, prevListeners + 1);
+  server3.onclose();
+  assert.equal(chainedCloseRan, true);
+  assert.equal((toolkit as unknown as { listeners: Set<() => void> }).listeners.size, prevListeners);
+  server2.onclose();
+  assert.equal(priorCloseRan, true);
+
+  const client = new Client({ name: "sf-wave1b-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server1.connect(serverTransport);
+  await client.connect(clientTransport);
+  try {
+    // Instructions cover crossCheck and fetch_auto outline/section/find/cursor conventions.
+    const instr = client.getInstructions() ?? "";
+    assert.match(instr, /crossCheck/);
+    assert.match(instr, /view="outline"/);
+    assert.match(instr, /section\/find/);
+    assert.match(instr, /cursor/);
+
+    // principalScope and policyDigest are propagated to toolkit.callTool.
+    const status = await client.callTool({ name: "search_pool_status", arguments: {} });
+    assert.equal(status.isError, undefined);
+    assert.equal(capturedPrincipal, "http:0123456789abcdef");
+    assert.equal(capturedPolicyDigest, "policy-digest-abc");
+
+    // Structured actionable error payload is attached at _meta.searchToolkit.error.
+    nextError = new InvalidRequestError("Invalid arguments for search_auto: bad query");
+    const invalidErr = await client.callTool({ name: "search_auto", arguments: { query: "q" } });
+    assert.equal(invalidErr.isError, true);
+    const invalidPayload = (invalidErr._meta as { searchToolkit?: { error?: ActionableErrorPayload } } | undefined)?.searchToolkit?.error;
+    assert.equal(invalidPayload?.code, "INVALID_ARGUMENT");
+    assert.equal(invalidPayload?.retryable, false);
+
+    nextError = new HttpError("Rate limited by upstream", 429, 4_200);
+    const rateErr = await client.callTool({ name: "search_auto", arguments: { query: "q" } });
+    const ratePayload = (rateErr._meta as { searchToolkit?: { error?: ActionableErrorPayload } } | undefined)?.searchToolkit?.error;
+    assert.equal(ratePayload?.code, "RATE_LIMITED");
+    assert.equal(ratePayload?.retryable, true);
+    assert.equal(ratePayload?.retryAfterSec, 5);
+
+    nextError = new TargetPageError("Origin refused access", 403);
+    const targetErr = await client.callTool({ name: "fetch_auto", arguments: { url: "https://example.com" } });
+    const targetPayload = (targetErr._meta as { searchToolkit?: { error?: ActionableErrorPayload } } | undefined)?.searchToolkit?.error;
+    assert.equal(targetPayload?.code, "TARGET_BLOCKED");
+    assert.equal(targetPayload?.retryable, false);
+  } finally {
+    toolkit.callTool = origCallTool;
+    toolkit.listTools = origListTools;
+    await client.close();
+    await server1.close();
+    await server2.close();
+    await server3.close();
     await toolkit.close();
     rmSync(directory, { recursive: true, force: true });
   }

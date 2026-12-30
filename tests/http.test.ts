@@ -10,7 +10,14 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
-  boundedInteger, createSearchToolkitHttpApp, isLoopbackHost, parseHttpTokenPolicies, parseTrustProxy,
+  boundedInteger,
+  ConcurrencyBulkhead,
+  createSearchToolkitHttpApp,
+  enforceArgumentValues,
+  isLoopbackHost,
+  parseHttpTokenPolicies,
+  parseTrustProxy,
+  TwoWindowRateLimiter,
 } from "../src/http.js";
 import { clearKnownSecretsForTest, registerKnownSecrets } from "../src/provenance.js";
 import { SearchToolkit } from "../src/toolkit.js";
@@ -166,7 +173,8 @@ test("Streamable HTTP serves the shared toolkit behind bearer authentication", a
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
     });
-    assert.equal(crossTokenSession.status, 403);
+    // Cross-token session access returns uniform 404 to prevent session-existence probing.
+    assert.equal(crossTokenSession.status, 404);
 
     const guest = new Client({ name: "search-toolkit-http-guest-test", version: "1.0.0" });
     const guestTransport = new StreamableHTTPClientTransport(url, {
@@ -175,7 +183,10 @@ test("Streamable HTTP serves the shared toolkit behind bearer authentication", a
     await guest.connect(guestTransport as unknown as Parameters<typeof guest.connect>[0]);
     const guestTools = await guest.listTools();
     assert.deepEqual(guestTools.tools.map((tool) => tool.name), ["search_auto", "search_images"]);
-    const excessSession = await fetch(url, {
+    const firstGuestSessionId = guestTransport.sessionId!;
+
+    // When guest's existing session is idle (inFlight === 0), a new initialize evicts the old LRU session cleanly.
+    const replacedSession = await fetch(url, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${guestToken}`,
@@ -184,8 +195,31 @@ test("Streamable HTTP serves the shared toolkit behind bearer authentication", a
       },
       body: initPayload(3),
     });
-    assert.equal(excessSession.status, 429);
-    const denied = await guest.callTool({ name: "search_pool_status", arguments: {} });
+    assert.equal(replacedSession.status, 200);
+    const secondGuestSessionId = replacedSession.headers.get("mcp-session-id");
+    assert.ok(secondGuestSessionId && secondGuestSessionId !== firstGuestSessionId);
+    await replacedSession.body?.cancel();
+
+    // Evicted first session now returns 404.
+    const evictedCheck = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${guestToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "MCP-Session-Id": firstGuestSessionId,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 30, method: "tools/list", params: {} }),
+    });
+    assert.equal(evictedCheck.status, 404);
+
+    // Reconnect guest to verify ACLs & argument validation on a live session.
+    const guest2 = new Client({ name: "search-toolkit-http-guest2-test", version: "1.0.0" });
+    const guest2Transport = new StreamableHTTPClientTransport(url, {
+      requestInit: { headers: { Authorization: `Bearer ${guestToken}` } },
+    });
+    await guest2.connect(guest2Transport as unknown as Parameters<typeof guest2.connect>[0]);
+    const denied = await guest2.callTool({ name: "search_pool_status", arguments: {} });
     assert.equal(denied.isError, true);
     const invalidArguments = [
       {},
@@ -195,7 +229,7 @@ test("Streamable HTTP serves the shared toolkit behind bearer authentication", a
       { query: "image", bogusField: true },
     ];
     for (const arguments_ of invalidArguments) {
-      const invalid = await guest.callTool({ name: "search_images", arguments: arguments_ });
+      const invalid = await guest2.callTool({ name: "search_images", arguments: arguments_ });
       assert.equal(invalid.isError, true);
       const invalidContent = invalid.content as Array<{ type: string; text?: string }>;
       assert.match(String(invalidContent[0]?.text ?? ""), /Invalid arguments for search_images/);
@@ -212,7 +246,7 @@ test("Streamable HTTP serves the shared toolkit behind bearer authentication", a
     const rateContent = rateLimited.content as Array<{ type: string; text?: string }>;
     assert.match(String(rateContent[0]?.text ?? ""), /Rate limit exceeded .*retry in \d+s/);
 
-    await Promise.all([owner.close(), ownerSecond.close(), guest.close(), limited.close()]);
+    await Promise.all([owner.close(), ownerSecond.close(), guest.close(), guest2.close(), limited.close()]);
   } finally {
     await new Promise<void>((resolve) => listener.close(() => resolve()));
     await runtime.close();
@@ -489,7 +523,10 @@ test("Stateless Streamable HTTP supports per-token profiles, fast 405 on GET/PUT
     // The first generation has already read the old config when the update is written.
     const reloadA = fetch(`${baseUrl}/admin/reload`, { method: "POST", headers: { Authorization: `Bearer ${fullToken}` } });
     await reloadEntered.promise;
-    writeFileSync(configPath, JSON.stringify({ version: 2, statePath: join(directory, "state.db"), providers: {} }));
+    writeFileSync(configPath, JSON.stringify({
+      version: 2, statePath: join(directory, "state.db"),
+      providers: { brave: { enabled: true, auto: ["search"], keys: ["test-key"], integration: { kind: "rest", adapter: "brave" } } },
+    }));
     const trailingArrived = deferred();
     let trailingRequests = 0;
     listener.on("request", (request) => {
@@ -517,6 +554,88 @@ test("Stateless Streamable HTTP supports per-token profiles, fast 405 on GET/PUT
     await runtime.currentToolkit().close();
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("readiness distinguishes failed discovery from pending unlock and reload protects the active catalog and token", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "st-http-readiness-"));
+  const instances: SearchToolkit[] = [];
+  const create = async (providers: Record<string, unknown>) => {
+    const path = join(dir, `config-${instances.length}.json`);
+    writeFileSync(path, JSON.stringify({
+      version: 2, statePath: join(dir, `state-${instances.length}.db`), providers, secrets: { hushkeyMode: "env" },
+    }));
+    const toolkit = new SearchToolkit(path, { profile: "lean" });
+    instances.push(toolkit);
+    await toolkit.initialize();
+    return toolkit;
+  };
+  const mcp = (key: string) => ({ fake: {
+    enabled: true, auto: [], keys: [key],
+    integration: { kind: "stdio_mcp", command: process.execPath, args: ["-e", "process.exit(1)"], envKey: "FAKE_KEY" },
+  } });
+  const failed = await create(mcp("test-key"));
+  const owner = "readiness-owner";
+  const restricted = "readiness-client";
+  let next = failed;
+  let token = owner;
+  const runtime = createSearchToolkitHttpApp(failed, {
+    stateless: true,
+    tokens: [{ hash: sha256(owner), role: "owner" }],
+    onReload: async () => next,
+    onReloadTokens: () => [
+      { hash: sha256(token), role: "owner" },
+      { hash: sha256(restricted), role: "client", tools: ["provider_tools"] },
+    ],
+  });
+  const listener = runtime.app.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await runtime.close();
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    for (const toolkit of instances) await toolkit.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve) => listener.once("listening", resolve));
+  const base = `http://127.0.0.1:${(listener.address() as AddressInfo).port}`;
+  const ready = async () => (await fetch(base + "/readyz")).status;
+  assert.ok(failed.listTools().length > 0);
+  assert.ok(failed.warnings.some((message) => message.includes("fake")));
+  assert.equal(await ready(), 503);
+  next = await create({});
+  await runtime.reload!();
+  assert.equal(await ready(), 200);
+  next = await create({ brave: { enabled: true, auto: ["search"], keys: ["demo"], integration: { kind: "rest", adapter: "brave" } } });
+  await runtime.reload!();
+  const healthy = next;
+  token = "new-readiness-owner";
+  for (const replacement of [await create(mcp("test-key")), await create({})]) {
+    next = replacement;
+    await assert.rejects(runtime.reload!(), /no provider tools/i);
+    assert.equal(runtime.currentToolkit(), healthy);
+    assert.equal(await ready(), 200);
+    assert.throws(() => replacement.rotation.database(), /closed/);
+  }
+  const metrics = await fetch(base + "/metrics", { headers: { Authorization: `Bearer ${owner}` } });
+  assert.equal(metrics.status, 200);
+  assert.equal((await metrics.json() as { reloadEpoch: number }).reloadEpoch, 2);
+  const original = process.env.ST_READINESS_PENDING;
+  process.env.ST_READINESS_PENDING = "fixture-only";
+  t.after(() => {
+    if (original === undefined) delete process.env.ST_READINESS_PENDING;
+    else process.env.ST_READINESS_PENDING = original;
+  });
+  next = await create(mcp("hushkey:ST_READINESS_PENDING"));
+  await runtime.reload!();
+  assert.equal(runtime.currentToolkit(), next);
+  assert.equal(await ready(), 200);
+  const discover = async (bearer: string) => (await fetch(base + "/mcp", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "provider_tools", arguments: { provider: "fake" } } }),
+  })).text();
+  assert.match(await discover(restricted), /not available for this token/);
+  assert.equal(await ready(), 200);
+  assert.match(await discover(token), /"isError":true/);
+  assert.equal(await ready(), 503, "a failed catalog after unlock is no longer waiting for credentials");
 });
 
 test("Stateful /admin/reload keeps retired toolkit alive until in-flight calls finish and evicts old sessions", async () => {
@@ -669,7 +788,7 @@ test("Origin/CORS preflight, allowedHosts case-insensitivity, explicit owner vs 
     assert.equal(preflight.status, 204);
     assert.equal(preflight.headers.get("access-control-allow-origin"), "https://allowed.example");
     assert.equal(preflight.headers.get("vary"), "Origin");
-    assert.equal(preflight.headers.get("access-control-expose-headers"), "MCP-Session-Id");
+    assert.equal(preflight.headers.get("access-control-expose-headers"), "MCP-Session-Id, Retry-After, X-Request-Id");
     assert.match(preflight.headers.get("access-control-allow-headers") ?? "", /Authorization/);
 
     // OPTIONS without Origin returns 405.
@@ -923,16 +1042,16 @@ test("Session TTL reaper skips sessions with in-flight calls and evicts idle ses
   }
 });
 
-test("parseTrustProxy validates booleans, hop counts, presets, and IP/CIDR lists", () => {
+test("parseTrustProxy validates false, hop counts, presets, and IP/CIDR lists while rejecting unsafe bare true", () => {
   assert.equal(parseTrustProxy(undefined), undefined);
   assert.equal(parseTrustProxy("   "), undefined);
   assert.equal(parseTrustProxy("0"), false);
   assert.equal(parseTrustProxy("FALSE"), false);
   assert.equal(parseTrustProxy("off"), false);
   assert.equal(parseTrustProxy("no"), false);
-  assert.equal(parseTrustProxy("true"), true);
-  assert.equal(parseTrustProxy("ON"), true);
-  assert.equal(parseTrustProxy("yes"), true);
+  assert.throws(() => parseTrustProxy("true"), /unsafe/);
+  assert.throws(() => parseTrustProxy("ON"), /unsafe/);
+  assert.throws(() => parseTrustProxy("yes"), /unsafe/);
   assert.equal(parseTrustProxy("1"), 1);
   assert.equal(parseTrustProxy("16"), 16);
   assert.equal(parseTrustProxy("loopback"), "loopback");
@@ -1447,5 +1566,832 @@ test("a disconnected HTTP POST aborts its upstream call in both transport modes"
       await toolkit.close();
       rmSync(directory, { recursive: true, force: true });
     }
+  }
+});
+
+test("valid Bearer tokens are immune to IP auth-failure 429 DoS from attackers sharing the same IP", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-http-429-dos-"));
+  const configPath = join(directory, "providers.json");
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    providers: {
+      brave: { enabled: true, auto: ["search"], keys: ["k1"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+  const validToken = "legit-user-behind-nat-token";
+  const toolkit = new SearchToolkit(configPath);
+  await toolkit.initialize();
+  const runtime = createSearchToolkitHttpApp(toolkit, {
+    stateless: true,
+    authFailuresPerMinute: 2,
+    tokens: [{ hash: sha256(validToken), role: "client", tools: ["search_pool_status"] }],
+  });
+  const listener = runtime.app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => listener.once("listening", resolve));
+  const url = `http://127.0.0.1:${(listener.address() as AddressInfo).port}/mcp`;
+  try {
+    // Attacker on 127.0.0.1 exhausts the auth-failure bucket.
+    for (let i = 0; i < 2; i += 1) {
+      const fail = await fetch(url, {
+        method: "POST",
+        headers: { Authorization: "Bearer attacker-guess", "Content-Type": "application/json" },
+        body: initPayload(i + 1),
+      });
+      assert.equal(fail.status, 401);
+    }
+    const attackerBlocked = await fetch(url, {
+      method: "POST",
+      headers: { Authorization: "Bearer attacker-guess-3", "Content-Type": "application/json" },
+      body: initPayload(3),
+    });
+    assert.equal(attackerBlocked.status, 429);
+
+    // Legitimate caller from the EXACT same IP with a valid Bearer token MUST still succeed.
+    const legitOk = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${validToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: initPayload(4),
+    });
+    assert.equal(legitOk.status, 200);
+    await legitOk.body?.cancel();
+
+    // Missing/invalid credentials from the same IP remain 429-blocked.
+    const missingAuth = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: initPayload(5),
+    });
+    assert.equal(missingAuth.status, 429);
+  } finally {
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await runtime.close();
+    await toolkit.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("token policy parsing rejects unknown keys, strips UTF-8 BOM, and fails closed to client role when restrictions omit role", async () => {
+  const hash = "b".repeat(64);
+  // Reject unknown keys (e.g. typoed allowedToolArgs or rateLimit) to prevent silent fail-open.
+  assert.throws(
+    () => parseHttpTokenPolicies(JSON.stringify([{ hash, allowedToolArgs: { "grok_*": { depth: ["fast"] } } }])),
+    /unknown field "allowedToolArgs"/,
+  );
+  assert.throws(
+    () => parseHttpTokenPolicies(JSON.stringify([{ hash, rateLimit: 10 }])),
+    /unknown field "rateLimit"/,
+  );
+  assert.throws(
+    () => parseHttpTokenPolicies(JSON.stringify([{ hash, allowedArgumentValues: { "__proto__.polluted": ["yes"] } }])),
+    /allowedArgumentValues/,
+  );
+
+  // Strip UTF-8 BOM and accept maxConcurrentCalls + httpRequestsPerMinute.
+  const bomParsed = parseHttpTokenPolicies(`\uFEFF${JSON.stringify([{
+    hash,
+    role: "client",
+    maxConcurrentCalls: 4,
+    httpRequestsPerMinute: 60,
+    allowedArgumentValues: { "contents.livecrawl": ["never", "fallback"] },
+  }])}`);
+  assert.equal(bomParsed[0]?.maxConcurrentCalls, 4);
+  assert.equal(bomParsed[0]?.httpRequestsPerMinute, 60);
+
+  // Omitting `role` with profile, routingPreset, maxConcurrentCalls, or httpRequestsPerMinute MUST fail closed as client.
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-http-failclosed-"));
+  const configPath = join(directory, "providers.json");
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    providers: {
+      brave: { enabled: true, auto: ["search"], keys: ["k1"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+  const toolkit = new SearchToolkit(configPath);
+  await toolkit.initialize();
+  const profileOnlyToken = "profile-only-no-role";
+  const presetOnlyToken = "preset-only-no-role";
+  const concOnlyToken = "conc-only-no-role";
+  const httpRpmOnlyToken = "httprpm-only-no-role";
+  const runtime = createSearchToolkitHttpApp(toolkit, {
+    stateless: true,
+    onReload: async () => toolkit,
+    tokens: [
+      { hash: sha256(profileOnlyToken), profile: "lean" },
+      { hash: sha256(presetOnlyToken), routingPreset: "economy" },
+      { hash: sha256(concOnlyToken), maxConcurrentCalls: 4 },
+      { hash: sha256(httpRpmOnlyToken), httpRequestsPerMinute: 50 },
+    ],
+  });
+  const listener = runtime.app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => listener.once("listening", resolve));
+  const baseUrl = `http://127.0.0.1:${(listener.address() as AddressInfo).port}`;
+  try {
+    for (const token of [profileOnlyToken, presetOnlyToken, concOnlyToken, httpRpmOnlyToken]) {
+      const reloadRes = await fetch(`${baseUrl}/admin/reload`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(reloadRes.status, 403, `${token} must fail closed to client role on /admin/reload`);
+      const metricsRes = await fetch(`${baseUrl}/metrics`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(metricsRes.status, 403, `${token} must fail closed to client role on /metrics`);
+    }
+  } finally {
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await runtime.close();
+    await toolkit.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("arg-guard enforces Object.hasOwn, rejects scalar array/object coercion, validates arrays per element, supports nested dot paths, and trims strings", () => {
+  const scalarSchema = {
+    type: "object",
+    properties: {
+      depth: { type: "string" },
+      formats: { type: "array", items: { type: "string" } },
+      contents: {
+        type: "object",
+        properties: {
+          livecrawl: { type: "string" },
+        },
+      },
+    },
+  };
+
+  // Prototype-chain properties are ignored via Object.hasOwn.
+  const inherited = Object.create({ depth: "max", toString: () => "fast" }) as Record<string, unknown>;
+  assert.doesNotThrow(() => enforceArgumentValues(
+    "grok_x_search",
+    inherited,
+    new Map([["depth", new Set(["fast"])], ["toString", new Set(["never"])]]),
+    { schema: scalarSchema },
+  ));
+
+  // Reject single-element array ["fast"] coercion bypass on scalar field (with and without schema).
+  assert.throws(
+    () => enforceArgumentValues("grok_x_search", { depth: ["fast"] }, new Map([["depth", new Set(["fast"])]]), { schema: scalarSchema }),
+    /depth=\[array\] is not allowed/,
+  );
+  assert.throws(
+    () => enforceArgumentValues("grok_x_search", { depth: ["fast"] }, new Map([["depth", new Set(["fast"])]])),
+    /depth=\[array\] is not allowed/,
+  );
+
+  // Reject plain object with forged toString() coercion bypass.
+  assert.throws(
+    () => enforceArgumentValues("grok_x_search", { depth: { toString: () => "fast" } }, new Map([["depth", new Set(["fast"])]]), { schema: scalarSchema }),
+    /depth=\[object\] is not allowed/,
+  );
+
+  // Trims strings before comparison.
+  assert.doesNotThrow(() => enforceArgumentValues(
+    "grok_x_search",
+    { depth: "  fast  " },
+    new Map([["depth", new Set(["fast"])]]),
+    { schema: scalarSchema },
+  ));
+  assert.throws(
+    () => enforceArgumentValues("grok_x_search", { depth: " max " }, new Map([["depth", new Set(["fast"])]]), { schema: scalarSchema }),
+    /depth=max is not allowed/,
+  );
+
+  // Array parameter validates every element strictly.
+  const formatsRule = new Map([["formats", new Set(["markdown", "links"])]]);
+  assert.doesNotThrow(() => enforceArgumentValues("firecrawl_scrape", { formats: ["markdown", " links "] }, formatsRule, { schema: scalarSchema }));
+  assert.throws(
+    () => enforceArgumentValues("firecrawl_scrape", { formats: ["markdown", "rawHtml"] }, formatsRule, { schema: scalarSchema }),
+    /formats\[1\]=rawHtml is not allowed/,
+  );
+  assert.throws(
+    () => enforceArgumentValues("firecrawl_scrape", { formats: [{ toString: () => "markdown" }] }, formatsRule, { schema: scalarSchema }),
+    /formats\[0\]=\[object\] is not allowed/,
+  );
+
+  // Nested dot-separated paths (e.g. "contents.livecrawl") work with trimming and reject disallowed values.
+  const nestedRule = new Map([["contents.livecrawl", new Set(["never", "fallback"])]]);
+  assert.doesNotThrow(() => enforceArgumentValues("exa_search", { contents: { livecrawl: " fallback " } }, nestedRule, { schema: scalarSchema }));
+  assert.throws(
+    () => enforceArgumentValues("exa_search", { contents: { livecrawl: "always" } }, nestedRule, { schema: scalarSchema }),
+    /contents\.livecrawl=always is not allowed/,
+  );
+  assert.throws(
+    () => enforceArgumentValues("exa_search", { contents: { livecrawl: ["never"] } }, nestedRule, { schema: scalarSchema }),
+    /contents\.livecrawl=\[array\] is not allowed/,
+  );
+});
+
+test("Retry-After includes next-window decay when the current window reaches its limit", () => {
+  const limiter = new TwoWindowRateLimiter<string>(60_000);
+  const start = 120_000;
+  assert.equal(limiter.check("one", 1, true, start), undefined);
+  assert.equal(limiter.check("one", 1, false, start), 120);
+  assert.equal(limiter.check("one", 1, false, start + 60_000), 60);
+  assert.equal(limiter.check("one", 1, false, start + 119_999), 1);
+  assert.equal(limiter.check("one", 1, false, start + 120_000), undefined);
+  for (let i = 0; i < 4; i++) limiter.record("four", start);
+  assert.equal(limiter.check("four", 4, false, start + 30_000), 45);
+  assert.equal(limiter.check("four", 4, false, start + 75_000), undefined);
+});
+
+test("TwoWindowRateLimiter protects high-score ban buckets under spray eviction and ConcurrencyBulkhead releases once", () => {
+  const limiter = new TwoWindowRateLimiter<string>(60_000, 4);
+  const t0 = 120_000;
+  // Build a high-score attacker bucket.
+  for (let i = 0; i < 10; i += 1) limiter.record("attacker-ip", t0);
+  // Spray 10 distinct 1-hit IPs to force LRU evictions beyond maxKeys=4.
+  for (let i = 0; i < 10; i += 1) limiter.record(`spray-${i}`, t0 + i);
+  assert.equal(limiter.size, 4);
+  // High-score attacker bucket was retained and remains rate-limited.
+  assert.ok(limiter.check("attacker-ip", 5, false, t0 + 100) !== undefined);
+  // After 2 windows, prune clears expired entries.
+  assert.equal(limiter.prune(t0 + 180_000), 4);
+  assert.equal(limiter.size, 0);
+
+  // ConcurrencyBulkhead enforces per-token & global caps with idempotent release.
+  const bulkhead = new ConcurrencyBulkhead(3);
+  const p1 = bulkhead.tryAcquire("tokA", 2);
+  const p2 = bulkhead.tryAcquire("tokA", 2);
+  assert.equal(p1.ok, true);
+  assert.equal(p2.ok, true);
+  const p3 = bulkhead.tryAcquire("tokA", 2);
+  assert.equal(p3.ok, false);
+  if (!p3.ok) assert.equal(p3.scope, "token");
+
+  const p4 = bulkhead.tryAcquire("tokB", 2);
+  assert.equal(p4.ok, true);
+  const p5 = bulkhead.tryAcquire("tokB", 2);
+  assert.equal(p5.ok, false);
+  if (!p5.ok) assert.equal(p5.scope, "global");
+
+  // Double-releasing p1 only decrements once.
+  if (p1.ok) {
+    p1.release();
+    p1.release();
+  }
+  assert.equal(bulkhead.activeForToken("tokA"), 1);
+  assert.equal(bulkhead.activeGlobal, 2);
+  if (p2.ok) p2.release();
+  if (p4.ok) p4.release();
+  assert.equal(bulkhead.activeGlobal, 0);
+  assert.equal(bulkhead.trackedTokens, 0);
+});
+
+test("HTTP enforces stateless httpRequestsPerMinute and per-token/global maxConcurrentCalls in both stateless and stateful modes", async () => {
+  for (const stateless of [true, false]) {
+    const directory = mkdtempSync(join(tmpdir(), `search-toolkit-http-bulkhead-${stateless ? "sl" : "sf"}-`));
+    const configPath = join(directory, "providers.json");
+    writeFileSync(configPath, JSON.stringify({
+      version: 2,
+      statePath: join(directory, "state.db"),
+      providers: {
+        brave: { enabled: true, auto: ["search"], keys: ["k1"], integration: { kind: "rest", adapter: "brave" } },
+      },
+    }));
+    const tokenA = "bulkhead-token-a";
+    const tokenB = "bulkhead-token-b";
+    const floodToken = "stateless-flood-token";
+    const toolkit = new SearchToolkit(configPath, { cache: false });
+    await toolkit.initialize();
+    const runtime = createSearchToolkitHttpApp(toolkit, {
+      stateless,
+      maxGlobalConcurrentCalls: 2,
+      tokens: [
+        { hash: sha256(tokenA), role: "client", maxConcurrentCalls: 1 },
+        { hash: sha256(tokenB), role: "client", maxConcurrentCalls: 2 },
+        { hash: sha256(floodToken), role: "client", httpRequestsPerMinute: 2 },
+      ],
+    });
+    const listener = runtime.app.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => listener.once("listening", resolve));
+    const url = new URL(`http://127.0.0.1:${(listener.address() as AddressInfo).port}/mcp`);
+
+    const originalFetch = globalThis.fetch;
+    const call1Entered = deferred();
+    const call2Entered = deferred();
+    const releaseAll = deferred();
+    let upstreamCount = 0;
+
+    const clientA = new Client({ name: "bulkhead-a", version: "1.0.0" });
+    const clientB = new Client({ name: "bulkhead-b", version: "1.0.0" });
+    try {
+      if (stateless) {
+        // Cheap entrance httpRequestsPerMinute caps DELETE / initialize flood before transport setup.
+        const r1 = await originalFetch(url, { method: "DELETE", headers: { Authorization: `Bearer ${floodToken}` } });
+        const r2 = await originalFetch(url, { method: "DELETE", headers: { Authorization: `Bearer ${floodToken}` } });
+        const r3 = await originalFetch(url, { method: "DELETE", headers: { Authorization: `Bearer ${floodToken}` } });
+        assert.equal(r1.status, 200);
+        assert.equal(r2.status, 200);
+        assert.equal(r3.status, 429);
+        assert.ok(Number(r3.headers.get("retry-after")) >= 1);
+      }
+
+      await clientA.connect(new StreamableHTTPClientTransport(url, {
+        requestInit: { headers: { Authorization: `Bearer ${tokenA}` } },
+      }) as unknown as Parameters<typeof clientA.connect>[0]);
+      await clientB.connect(new StreamableHTTPClientTransport(url, {
+        requestInit: { headers: { Authorization: `Bearer ${tokenB}` } },
+      }) as unknown as Parameters<typeof clientB.connect>[0]);
+
+      globalThis.fetch = async (input, init) => {
+        if (String(input).startsWith(url.origin)) return originalFetch(input, init);
+        const n = ++upstreamCount;
+        if (n === 1) call1Entered.resolve();
+        if (n === 2) call2Entered.resolve();
+        await releaseAll.promise;
+        return Response.json({
+          web: { results: [{ url: `https://example.com/${n}`, title: `Hit ${n}`, description: "Body" }] },
+        });
+      };
+
+      const inFlightA = clientA.callTool({ name: "search_auto", arguments: { query: "first a" } });
+      await call1Entered.promise;
+
+      // Second concurrent call on tokenA hits tokenA's maxConcurrentCalls=1.
+      const rejectedA = await clientA.callTool({ name: "search_auto", arguments: { query: "second a" } });
+      assert.equal(rejectedA.isError, true);
+      assert.match(String((rejectedA.content as Array<{ text?: string }>)[0]?.text), /Concurrency limit exceeded for this token/);
+
+      // tokenB acquires the 2nd global slot; a 3rd concurrent call hits maxGlobalConcurrentCalls=2.
+      const inFlightB = clientB.callTool({ name: "search_auto", arguments: { query: "first b" } });
+      await call2Entered.promise;
+      const rejectedGlobal = await clientB.callTool({ name: "search_auto", arguments: { query: "second b" } });
+      assert.equal(rejectedGlobal.isError, true);
+      assert.match(String((rejectedGlobal.content as Array<{ text?: string }>)[0]?.text), /Server concurrency limit exceeded/);
+
+      // Release in-flight calls -> permits are released and subsequent calls succeed.
+      releaseAll.resolve();
+      const [resA, resB] = await Promise.all([inFlightA, inFlightB]);
+      assert.equal(resA.isError, undefined);
+      assert.equal(resB.isError, undefined);
+      const afterRelease = await clientA.callTool({ name: "search_pool_status", arguments: {} });
+      assert.equal(afterRelease.isError, undefined);
+    } finally {
+      releaseAll.resolve();
+      globalThis.fetch = originalFetch;
+      await Promise.allSettled([clientA.close(), clientB.close()]);
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+      await runtime.close();
+      await toolkit.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
+test("stateful batches complete each ID once when another ID is cancelled or times out", { timeout: 10_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "st-http-batch-cancel-"));
+  const path = join(dir, "config.json");
+  writeFileSync(path, JSON.stringify({
+    version: 2, statePath: join(dir, "state.db"),
+    providers: { brave: { enabled: true, auto: ["search"], keys: ["demo"], integration: { kind: "rest", adapter: "brave" } } },
+  }));
+  const toolkit = new SearchToolkit(path, { cache: false });
+  await toolkit.initialize();
+  const token = "batch-cancel-test";
+  const runtime = createSearchToolkitHttpApp(toolkit, { requestTimeoutMs: 1_500, tokens: [{ hash: sha256(token), role: "owner" }] });
+  const listener = runtime.app.listen(0, "127.0.0.1");
+  const original = globalThis.fetch;
+  const release = deferred();
+  const started = deferred();
+  const aborted = deferred();
+  t.after(async () => {
+    release.resolve();
+    globalThis.fetch = original;
+    await runtime.close();
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await toolkit.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve) => listener.once("listening", resolve));
+  const base = `http://127.0.0.1:${(listener.address() as AddressInfo).port}/mcp`;
+  const headers = new Headers({ Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" });
+  const post = (body: string) => original(base, { method: "POST", headers, body });
+  const init = await post(initPayload());
+  headers.set("MCP-Session-Id", init.headers.get("mcp-session-id")!);
+  await init.text();
+  let calls = 0;
+  globalThis.fetch = async (url, options) => {
+    if (++calls === 2) started.resolve();
+    if (String(url).includes("survive")) {
+      await release.promise;
+      assert.equal(options?.signal?.aborted, false);
+      return Response.json({ web: { results: [{ url: "https://example.org/", title: "Survived", description: "content" }] } });
+    }
+    return new Promise((_, reject) => options?.signal?.addEventListener("abort", () => {
+      aborted.resolve();
+      reject(options.signal?.reason);
+    }, { once: true }));
+  };
+  const search = (id: number | string, query: string) => ({
+    jsonrpc: "2.0", id, method: "tools/call", params: { name: "search_auto", arguments: { query } },
+  });
+  const list = (id: number) => ({ jsonrpc: "2.0", id, method: "tools/list" });
+  const responses = async (messages: object[]) => {
+    const stream = await (await post(JSON.stringify(messages))).text();
+    return stream.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) =>
+      JSON.parse(line.slice(5)) as { id: string | number; result?: unknown; error?: { message: string } });
+  };
+  const batch = responses([list(1), search("cancel", "cancel"), search(3, "survive")]);
+  await started.promise;
+  for (const requestId of ["cancel", "cancel", 1]) {
+    const cancelled = await post(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId } }));
+    assert.equal(cancelled.status, 202);
+  }
+  await aborted.promise;
+  release.resolve();
+  const replies = await batch;
+  assert.equal(replies.length, 3);
+  assert.ok(replies.find((reply) => reply.id === 1)?.result);
+  assert.match(replies.find((reply) => reply.id === "cancel")?.error?.message ?? "", /cancelled/);
+  assert.match(JSON.stringify(replies.find((reply) => reply.id === 3)?.result), /Survived/);
+  const timedOut = await responses([list(4), search(5, "timeout")]);
+  assert.equal(timedOut.length, 2);
+  assert.ok(timedOut.find((reply) => reply.id === 4)?.result);
+  assert.match(timedOut.find((reply) => reply.id === 5)?.error?.message ?? "", /timed out/);
+});
+
+test("stateful notifications/cancelled closes the SSE stream cleanly, active maxSessions returns 429, and owner quota is reserved", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-http-stateful-fixes-"));
+  const configPath = join(directory, "providers.json");
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    providers: {
+      brave: { enabled: true, auto: ["search"], keys: ["k1"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+  const ownerToken = "stateful-owner-reserved";
+  const clientToken = "stateful-client-cancel";
+  const toolkit = new SearchToolkit(configPath, { cache: false });
+  await toolkit.initialize();
+  const runtime = createSearchToolkitHttpApp(toolkit, {
+    maxTotalSessions: 2, // 1 reserved for owner, 1 for clients
+    tokens: [
+      { hash: sha256(ownerToken), role: "owner" },
+      { hash: sha256(clientToken), role: "client", maxSessions: 1 },
+    ],
+  });
+  const listener = runtime.app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => listener.once("listening", resolve));
+  const baseUrl = `http://127.0.0.1:${(listener.address() as AddressInfo).port}`;
+  const originalFetch = globalThis.fetch;
+  const callEntered = deferred();
+  const callAborted = deferred();
+  const releaseCall = deferred();
+
+  try {
+    // 1. Initialize client session.
+    const initResp = await originalFetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${clientToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: initPayload(1),
+    });
+    assert.equal(initResp.status, 200);
+    const sessionId = initResp.headers.get("mcp-session-id")!;
+    assert.ok(sessionId);
+    await initResp.text();
+
+    // 2. Owner can still open a session even when client filled its clientGlobalCap (1 of 2 total).
+    const ownerInit = await originalFetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: initPayload(2),
+    });
+    assert.equal(ownerInit.status, 200);
+    await ownerInit.text();
+
+    // 3. Start an in-flight tool call on client's session; while inFlight > 0, opening another client session returns 429.
+    globalThis.fetch = async (input, init) => {
+      if (String(input).startsWith(baseUrl)) return originalFetch(input, init);
+      init?.signal?.addEventListener("abort", () => callAborted.resolve(), { once: true });
+      callEntered.resolve();
+      await releaseCall.promise;
+      return Response.json({ web: { results: [] } });
+    };
+
+    const callPromise = originalFetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${clientToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "MCP-Session-Id": sessionId,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 77,
+        method: "tools/call",
+        params: { name: "search_auto", arguments: { query: "hang until cancelled" } },
+      }),
+    }).then((res) => res.text());
+
+    await callEntered.promise;
+
+    const busyCap = await originalFetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${clientToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: initPayload(3),
+    });
+    assert.equal(busyCap.status, 429, "active in-flight session cannot be evicted and returns 429");
+
+    // 4. Send MCP notifications/cancelled for id 77 -> upstream aborts AND the SSE POST stream closes promptly!
+    const cancelResp = await originalFetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${clientToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "MCP-Session-Id": sessionId,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: 77, reason: "user cancelled" },
+      }),
+    });
+    assert.equal(cancelResp.status, 202);
+
+    await Promise.race([
+      Promise.all([callAborted.promise, callPromise]),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Cancelled SSE POST stream hung")), 2_000)),
+    ]);
+
+    // After cancellation completes, inFlight is back to 0 so /metrics shows 0 activeRequests.
+    await new Promise((r) => setTimeout(r, 30));
+    const metricsJson = await originalFetch(`${baseUrl}/metrics`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    }).then((r) => r.json()) as { activeRequests: number; inFlightToolCalls: number };
+    assert.equal(metricsJson.activeRequests, 0);
+    assert.equal(metricsJson.inFlightToolCalls, 0);
+  } finally {
+    releaseCall.resolve();
+    globalThis.fetch = originalFetch;
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await runtime.close();
+    await toolkit.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("two-phase graceful shutdown drains active requests within grace period, marks /readyz 503, exposes owner /metrics, validates Host/Origins, and emits redacted JSON logs", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-http-obs-"));
+  const configPath = join(directory, "providers.json");
+  const secretValue = "sk-log-redaction-secret-9876543210";
+  registerKnownSecrets([secretValue]);
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    providers: {
+      brave: { enabled: true, auto: ["search"], keys: ["k1"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+  const ownerToken = "obs-owner-token";
+  const clientToken = "obs-client-token";
+  const toolkit = new SearchToolkit(configPath, { cache: false });
+  await toolkit.initialize();
+
+  // Startup validation rejects malformed allowedOrigins and unsafe trustProxy=true.
+  assert.throws(() => createSearchToolkitHttpApp(toolkit, {
+    tokens: [{ hash: sha256(ownerToken), role: "owner" }],
+    allowedOrigins: ["https://allowed.example/with-path"],
+  }), /Invalid allowedOrigin/);
+  assert.throws(() => createSearchToolkitHttpApp(toolkit, {
+    tokens: [{ hash: sha256(ownerToken), role: "owner" }],
+    trustProxy: true,
+  }), /unsafe/);
+
+  const logs: string[] = [];
+  const runtime = createSearchToolkitHttpApp(toolkit, {
+    stateless: true,
+    shutdownGraceMs: 2_000,
+    logLevel: "info",
+    logSink: (line) => logs.push(line),
+    tokens: [
+      { hash: sha256(ownerToken), role: "owner" },
+      { hash: sha256(clientToken), role: "client", tools: ["search_auto"] },
+    ],
+  });
+  const listener = runtime.app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => listener.once("listening", resolve));
+  const port = (listener.address() as AddressInfo).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const originalFetch = globalThis.fetch;
+  const callEntered = deferred();
+  const releaseCall = deferred();
+
+  try {
+    // Strict Host validation rejects malformed hosts without echoing untrusted input.
+    const { request: httpRequest } = await import("node:http");
+    const rawHost = (hostHeader: string) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest({ host: "127.0.0.1", port, path: "/healthz", method: "GET", headers: { Host: hostHeader } }, (res) => {
+        let body = "";
+        res.on("data", (c: Buffer) => { body += c.toString("utf8"); });
+        res.once("end", () => resolve({ status: res.statusCode ?? 0, body }));
+      });
+      req.once("error", reject);
+      req.end();
+    });
+    for (const badHost of ["user@127.0.0.1", "127.0.0.1/evil", "127.0.0.1?x=1", "127.0.0.1:99999", "evil.attacker.test"]) {
+      const res = await rawHost(badHost);
+      assert.equal(res.status, 403, `Host=${badHost} must be 403`);
+      assert.match(res.body, /"Invalid Host header"/);
+      assert.equal(res.body.includes(badHost), false, `Host error must never echo ${badHost}`);
+    }
+
+    // X-Request-Id forwarding & sanitization + Cache-Control: no-store on /healthz & /readyz.
+    const readyRes = await originalFetch(`${baseUrl}/readyz`, {
+      headers: { "X-Request-Id": "req-custom-123" },
+    });
+    assert.equal(readyRes.status, 200);
+    assert.equal(readyRes.headers.get("cache-control"), "no-store");
+    assert.equal(readyRes.headers.get("x-request-id"), "req-custom-123");
+
+    const sanitizedReqId = await originalFetch(`${baseUrl}/healthz`, {
+      headers: { "X-Request-Id": "bad id with spaces\t!" },
+    });
+    assert.equal(sanitizedReqId.status, 200);
+    assert.equal(sanitizedReqId.headers.get("cache-control"), "no-store");
+    assert.notEqual(sanitizedReqId.headers.get("x-request-id"), "bad id with spaces\t!");
+    assert.match(sanitizedReqId.headers.get("x-request-id") ?? "", /^[0-9a-f-]{36}$/i);
+
+    // Owner-only /metrics supports JSON and Prometheus text format.
+    assert.equal((await originalFetch(`${baseUrl}/metrics`)).status, 401);
+    assert.equal((await originalFetch(`${baseUrl}/metrics`, { headers: { Authorization: `Bearer ${clientToken}` } })).status, 403);
+    const promText = await originalFetch(`${baseUrl}/metrics?format=prometheus`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    }).then((r) => {
+      assert.equal(r.status, 200);
+      assert.match(r.headers.get("content-type") ?? "", /text\/plain/);
+      return r.text();
+    });
+    assert.match(promText, /search_toolkit_http_requests_total/);
+    assert.match(promText, /search_toolkit_http_reload_epoch/);
+
+    // Two-phase graceful shutdown: start an in-flight call, invoke close(), verify /readyz=503 & new /mcp=503+Retry-After:5,
+    // then let the in-flight call complete cleanly within the grace period!
+    globalThis.fetch = async (input, init) => {
+      if (String(input).startsWith(baseUrl)) return originalFetch(input, init);
+      callEntered.resolve();
+      await releaseCall.promise;
+      return Response.json({
+        web: { results: [{ url: "https://grace.example/ok", title: "Graceful Finish", description: "Finished during drain" }] },
+      });
+    };
+
+    const inflightPromise = originalFetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${clientToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 88,
+        method: "tools/call",
+        params: { name: "search_auto", arguments: { query: "drain gracefully" } },
+      }),
+    }).then((r) => r.text());
+
+    await callEntered.promise;
+    const closingPromise = runtime.close();
+
+    // Immediately during drain: /readyz -> 503 draining; new /mcp -> 503 + Retry-After: 5.
+    const drainingReady = await originalFetch(`${baseUrl}/readyz`);
+    assert.equal(drainingReady.status, 503);
+    assert.deepEqual(await drainingReady.json(), { ok: false, ready: false, reason: "draining" });
+
+    const rejectedDuringDrain = await originalFetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: initPayload(89),
+    });
+    assert.equal(rejectedDuringDrain.status, 503);
+    assert.equal(rejectedDuringDrain.headers.get("retry-after"), "5");
+
+    // Release the in-flight call -> it succeeds cleanly AND close() finishes promptly without waiting full 2s.
+    releaseCall.resolve();
+    const [inflightBody] = await Promise.all([inflightPromise, closingPromise]);
+    assert.match(inflightBody, /Graceful Finish/);
+
+    // Verify structured logs are valid single-line JSON and never leak secrets.
+    assert.ok(logs.length > 0);
+    for (const line of logs) {
+      const parsed = JSON.parse(line) as { ts: string; level: string; event: string };
+      assert.equal(typeof parsed.ts, "string");
+      assert.equal(typeof parsed.event, "string");
+      assert.equal(line.includes(secretValue), false);
+    }
+  } finally {
+    releaseCall.resolve();
+    globalThis.fetch = originalFetch;
+    clearKnownSecretsForTest();
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await runtime.close();
+    await toolkit.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("stateful POST hard deadline closes hung requests and aborted initialize leaves no orphan sessions", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "search-toolkit-http-deadline-"));
+  const configPath = join(directory, "providers.json");
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    statePath: join(directory, "state.db"),
+    providers: {
+      brave: { enabled: true, auto: ["search"], keys: ["k1"], integration: { kind: "rest", adapter: "brave" } },
+    },
+  }));
+  const ownerToken = "deadline-owner-token";
+  const toolkit = new SearchToolkit(configPath, { cache: false });
+  await toolkit.initialize();
+  const runtime = createSearchToolkitHttpApp(toolkit, {
+    requestTimeoutMs: 180,
+    tokens: [{ hash: sha256(ownerToken), role: "owner" }],
+  });
+  const listener = runtime.app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => listener.once("listening", resolve));
+  const baseUrl = `http://127.0.0.1:${(listener.address() as AddressInfo).port}`;
+  const originalFetch = globalThis.fetch;
+  const release = deferred();
+
+  try {
+    const initResp = await originalFetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: initPayload(1),
+    });
+    assert.equal(initResp.status, 200);
+    const sessionId = initResp.headers.get("mcp-session-id")!;
+    await initResp.text();
+
+    globalThis.fetch = async (input, init) => {
+      if (String(input).startsWith(baseUrl)) return originalFetch(input, init);
+      await release.promise;
+      return Response.json({ web: { results: [] } });
+    };
+
+    // Hung POST terminates at requestTimeoutMs (~180ms) with a timeout error and returns activeRequests to 0.
+    const timedOutText = await Promise.race([
+      originalFetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "MCP-Session-Id": sessionId,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 91,
+          method: "tools/call",
+          params: { name: "search_auto", arguments: { query: "hang forever" } },
+        }),
+      }).then((r) => r.text()),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("POST hard deadline did not fire")), 2_000)),
+    ]);
+    assert.match(timedOutText, /Request timed out/);
+
+    await new Promise((r) => setTimeout(r, 40));
+    const metricsAfterTimeout = await originalFetch(`${baseUrl}/metrics`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    }).then((r) => r.json()) as { activeRequests: number; activeSessions: number };
+    assert.equal(metricsAfterTimeout.activeRequests, 0);
+    assert.equal(metricsAfterTimeout.activeSessions, 1);
+  } finally {
+    release.resolve();
+    globalThis.fetch = originalFetch;
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await runtime.close();
+    await toolkit.close();
+    rmSync(directory, { recursive: true, force: true });
   }
 });

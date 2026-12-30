@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { HttpError } from "../src/errors.js";
+import { classifyFailure, HttpError, InvalidRequestError } from "../src/errors.js";
 import { BraveAdapter } from "../src/rest/adapters.js";
 import { parseRateLimitResetMs, RestProvider } from "../src/rest/base.js";
 import { cleanHighlightText } from "../src/rest/normalize.js";
@@ -135,7 +135,7 @@ test("search_auto context mode routes to Brave LLM Context", async () => {
     const mode = (auto?.inputSchema as { properties?: Record<string, { enum?: string[] }> }).properties?.mode;
     assert.ok(mode?.enum?.includes("context"));
     const tokenBudget = (auto?.inputSchema as { properties?: Record<string, Record<string, unknown>> }).properties?.maximumNumberOfTokens;
-    assert.equal(tokenBudget?.default, 4096);
+    assert.equal(tokenBudget?.default, undefined);
     const output = await toolkit.callTool("search_auto", {
       query: "ground this answer",
       mode: "context",
@@ -291,6 +291,257 @@ test("Brave recordMonthlyRequestQuota swallows DB write errors on live HTTP 200 
     assert.equal(out.structuredContent.data.items[0]?.title, "Resilient Hit");
   } finally {
     rotation.recordMonthlyRequestQuota = originalRecordMonthly;
+    globalThis.fetch = originalFetch;
+    rotation.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Brave SSE answer classifies chunk.error for key rotation and strips inline <citation> tags from prose", async () => {
+  const originalFetch = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-brave-sse-"));
+  const rotation = new RotationStore(join(dir, "state.db"));
+  const config = {
+    enabled: true,
+    auto: ["search"] as Array<"search">,
+    keys: ["brave-key-1-exhausted", "brave-key-2-healthy"],
+    integration: { kind: "rest" as const, adapter: "brave" as const },
+  };
+  let attempt = 0;
+  globalThis.fetch = async (_input, init) => {
+    attempt += 1;
+    const token = new Headers(init?.headers).get("X-Subscription-Token");
+    if (token === "brave-key-1-exhausted") {
+      const errSse = [
+        `data: ${JSON.stringify({ error: { code: "QUOTA_LIMITED", message: "Monthly quota exceeded", status: 429 } })}`,
+        "",
+      ].join("\n\n");
+      return new Response(errSse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    const okSse = [
+      `data: ${JSON.stringify({ model: "brave", choices: [{ delta: { content: 'Rust 1.90 ships today <citation>{"url":"https://blog.rust-lang.org/1","title":"Rust Blog"}</citation> with faster builds.' } }] })}`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: ' See notes <citation>{"url":"https://releases.rs/1.90","title":"Notes"}</citation>.' } }] })}`,
+      "data: [DONE]",
+      "",
+    ].join("\n\n");
+    return new Response(okSse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+  };
+  try {
+    const provider = new RestProvider("brave", config, rotation, new BraveAdapter());
+    const answer = provider.bindings().find((b) => b.upstreamName === "brave_answer");
+    assert.ok(answer);
+    const out = await answer.call({ query: "Rust 1.90 release", enableCitations: true }) as {
+      structuredContent: { data: { text: string; citations?: Array<{ url: string; title?: string }> } };
+    };
+    assert.equal(attempt, 2, "mid-stream SSE chunk.error must rotate to healthy key 2");
+    assert.equal(rotation.status("brave", config.keys).keys[0]?.status.status, "exhausted");
+    const data = out.structuredContent.data;
+    assert.equal(data.text, "Rust 1.90 ships today with faster builds. See notes.");
+    assert.equal(data.text.includes("<citation>"), false);
+    assert.deepEqual(data.citations, [
+      { url: "https://blog.rust-lang.org/1", title: "Rust Blog" },
+      { url: "https://releases.rs/1.90", title: "Notes" },
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    rotation.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Brave classifies monthly-exhausted 429 headers as 402 quota_exhausted and parses >500-char JSON error codes before truncation", async () => {
+  const originalFetch = globalThis.fetch;
+  let nextResponse: () => Response = () => new Response("", { status: 500 });
+  globalThis.fetch = async () => nextResponse();
+  const adapter = new BraveAdapter();
+  try {
+    // 1. 429 with monthly header limit > 0 && remaining === 0 (without QUOTA_LIMITED code) -> 402 quota_exhausted.
+    nextResponse = () => new Response(JSON.stringify({ error: { message: "Rate limit exceeded" } }), {
+      status: 429,
+      headers: {
+        "Content-Type": "application/json",
+        "X-RateLimit-Limit": "1, 2000",
+        "X-RateLimit-Remaining": "1, 0",
+        "X-RateLimit-Reset": "1, 86400",
+      },
+    });
+    await assert.rejects(
+      adapter.call("brave_web_search", { query: "monthly cap" }, "k"),
+      (err: unknown) => err instanceof HttpError && err.status === 402 && classifyFailure(err).kind === "quota_exhausted",
+    );
+
+    // 2. Per-second QPS 429 (monthly remaining > 0) remains transient 429 rate_limit.
+    nextResponse = () => new Response(JSON.stringify({ error: { message: "Too fast" } }), {
+      status: 429,
+      headers: {
+        "Content-Type": "application/json",
+        "X-RateLimit-Limit": "1, 2000",
+        "X-RateLimit-Remaining": "0, 1500",
+        "X-RateLimit-Reset": "1, 86400",
+      },
+    });
+    await assert.rejects(
+      adapter.call("brave_web_search", { query: "qps limit" }, "k"),
+      (err: unknown) => err instanceof HttpError && err.status === 429 && classifyFailure(err).kind === "rate_limit",
+    );
+
+    // 3. Long (>600 char) JSON error body with QUOTA_LIMITED / SUBSCRIPTION_TOKEN_INVALID past char 500.
+    const padding = "x".repeat(600);
+    nextResponse = () => new Response(JSON.stringify({ detail: padding, error: { code: "QUOTA_LIMITED", message: "Out of quota" } }), {
+      status: 429,
+      headers: { "Content-Type": "application/json" },
+    });
+    await assert.rejects(
+      adapter.call("brave_web_search", { query: "long quota body" }, "k"),
+      (err: unknown) => err instanceof HttpError && err.status === 402,
+    );
+
+    nextResponse = () => new Response(JSON.stringify({ detail: padding, error: { code: "SUBSCRIPTION_TOKEN_INVALID", message: "Bad key" } }), {
+      status: 422,
+      headers: { "Content-Type": "application/json" },
+    });
+    await assert.rejects(
+      adapter.call("brave_web_search", { query: "long auth body" }, "k"),
+      (err: unknown) => err instanceof HttpError && err.status === 401,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Brave extracts profile.long_name + infobox/faq, filters empty imageUrl, and rejects blank queries", async () => {
+  const adapter = new BraveAdapter();
+  for (const tool of ["brave_web_search", "brave_news_search", "brave_image_search", "brave_video_search", "brave_llm_context", "brave_answer"]) {
+    await assert.rejects(
+      adapter.call(tool, { query: "   \t\n  " }, "k"),
+      InvalidRequestError,
+      `${tool} must reject whitespace-only queries`,
+    );
+  }
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("/images/search")) {
+      return Response.json({
+        results: [
+          { title: "Missing image", url: "https://a.example/page", properties: { url: "" }, thumbnail: { src: "https://thumb.example/1.jpg" } },
+          { title: "Valid image", url: "https://b.example/page", properties: { url: "https://cdn.example/valid.jpg", width: 800, height: 600 } },
+        ],
+      });
+    }
+    return Response.json({
+      infobox: {
+        results: [{ title: "Node.js", long_desc: "JavaScript runtime built on V8.", attributes: [["License", "MIT"]] }],
+      },
+      faq: {
+        results: [{ question: "What is Node.js?", answer: "A cross-platform JS runtime." }],
+      },
+      web: {
+        results: [{
+          title: "Node.js Docs",
+          url: "https://nodejs.org/docs",
+          description: "Official docs",
+          profile: { long_name: "Node.js Foundation" },
+        }],
+      },
+    });
+  };
+  try {
+    const web = await adapter.call("brave_web_search", { query: "nodejs", limit: 5 }, "k") as {
+      items: Array<{ siteName?: string }>;
+      answer?: string;
+    };
+    assert.equal(web.items[0]?.siteName, "Node.js Foundation");
+    assert.match(web.answer ?? "", /Node\.js\nJavaScript runtime built on V8\./);
+    assert.match(web.answer ?? "", /Q: What is Node\.js\?/);
+
+    const images = await adapter.call("brave_image_search", { query: "diagram", limit: 1 }, "k") as {
+      items: Array<{ imageUrl: string; title: string }>;
+    };
+    assert.equal(images.items.length, 1);
+    assert.equal(images.items[0]?.imageUrl, "https://cdn.example/valid.jpg");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Brave propagates passive monthly quota to same-account siblings with the original selection.selectedAt timestamp", async () => {
+  const originalFetch = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-brave-sibling-ts-"));
+  const rotation = new RotationStore(join(dir, "state.db"));
+  const config = {
+    enabled: true,
+    auto: ["search"] as Array<"search">,
+    keys: ["brave-acct-key-0", "brave-acct-key-1"],
+    keyMeta: [{ account: "brave-org" }, { account: "brave-org" }],
+    integration: { kind: "rest" as const, adapter: "brave" as const },
+  };
+
+  let releaseSlowFirst!: () => void;
+  const slowFirstStarted = new Promise<void>((resolve) => {
+    globalThis.fetch = async (_input, init) => {
+      const token = new Headers(init?.headers).get("X-Subscription-Token");
+      if (token === "brave-acct-key-0") {
+        resolve();
+        await new Promise<void>((done) => { releaseSlowFirst = done; });
+        return new Response(JSON.stringify({
+          web: { results: [{ title: "Older Slow", url: "https://older.example/", description: "slow" }] },
+        }), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-RateLimit-Remaining": "1, 1500",
+            "X-RateLimit-Limit": "1, 2000",
+          },
+        });
+      }
+      return new Response(JSON.stringify({
+        web: { results: [{ title: "Newer Fast", url: "https://newer.example/", description: "fast" }] },
+      }), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "X-RateLimit-Remaining": "1, 1490",
+          "X-RateLimit-Limit": "1, 2000",
+        },
+      });
+    };
+  });
+
+  try {
+    const provider = new RestProvider("brave", config, rotation, new BraveAdapter());
+    const web = provider.bindings().find((b) => b.upstreamName === "brave_web_search")!;
+
+    // Start slot 0 first (selected earlier, returns stale remaining=1500 later).
+    const slowFirst = web.call({ query: "first" });
+    await slowFirstStarted;
+
+    // Wait briefly so slot 1 gets a strictly newer selectedAt, then complete slot 1 first (remaining=1490).
+    await new Promise((r) => setTimeout(r, 15));
+    await web.call({ query: "second" });
+
+    const midRows = rotation.database()
+      .prepare("SELECT fp, monthly_requests_remaining, monthly_requests_checked_at FROM key_state WHERE provider = 'brave' ORDER BY fp")
+      .all() as Array<{ fp: string; monthly_requests_remaining: number; monthly_requests_checked_at: number }>;
+    assert.equal(midRows.length, 2);
+    assert.equal(midRows[0]?.monthly_requests_checked_at, midRows[1]?.monthly_requests_checked_at,
+      "same-account sibling must share identical monthly_requests_checked_at");
+    assert.equal(midRows[0]?.monthly_requests_remaining, 1490);
+    assert.equal(midRows[1]?.monthly_requests_remaining, 1490);
+
+    // Now finish the earlier slow slot 0 call; its older selectedAt must NOT overwrite slot 1's newer 1490 reading.
+    releaseSlowFirst();
+    await slowFirst;
+
+    const finalRows = rotation.database()
+      .prepare("SELECT fp, monthly_requests_remaining, monthly_requests_checked_at FROM key_state WHERE provider = 'brave' ORDER BY fp")
+      .all() as Array<{ fp: string; monthly_requests_remaining: number; monthly_requests_checked_at: number }>;
+    assert.equal(finalRows[0]?.monthly_requests_remaining, 1490);
+    assert.equal(finalRows[1]?.monthly_requests_remaining, 1490);
+    assert.equal(finalRows[0]?.monthly_requests_checked_at, midRows[0]?.monthly_requests_checked_at);
+    assert.equal(finalRows[1]?.monthly_requests_checked_at, midRows[1]?.monthly_requests_checked_at);
+  } finally {
     globalThis.fetch = originalFetch;
     rotation.close();
     rmSync(dir, { recursive: true, force: true });

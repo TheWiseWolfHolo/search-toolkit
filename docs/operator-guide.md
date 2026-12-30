@@ -2,21 +2,35 @@
 
 ## Configuration and credentials
 
-Set `--config` or `SEARCH_TOOLKIT_CONFIG` to the private JSON file. Windows defaults to `%USERPROFILE%/.config/search-toolkit/providers.json`. On Unix the file is `search-toolkit/providers.json` under `XDG_CONFIG_HOME` or `~/.config`. A relative `statePath` resolves from the configuration directory. Protect this database as it may contain cached public-page content, query results and billing records.
+Set `--config` or `SEARCH_TOOLKIT_CONFIG` to the private JSON file. Windows defaults to `%USERPROFILE%/.config/search-toolkit/providers.json`. On Unix the file is `search-toolkit/providers.json` under `XDG_CONFIG_HOME` or `~/.config`. A relative `statePath` resolves from the configuration directory. Protect this SQLite database because it may contain cached public-page content, pagination cursors, query results and billing records.
 
-Use `env:NAME`, `file:/absolute/path`, or `hushkey:SECRET_NAME` entries in `providers.<name>.keys` and `billingAccounts`. Annotate an entry with `{ key, tier?, label?, account?, allowTools?, denyTools? }` when needed. Keys sharing `account` deduplicate account-scoped balance reads, share passive balance/allowance updates, and skip exhausted sibling slots without conflating key-specific auth errors. Disabled providers skip secret resolution. `migrate-config` preserves references and hoists legacy `monid.options.hushkeyCli` into top-level `secrets.hushkeyCli`.
+Use `env:NAME`, `file:/path/to/secret` (absolute, `~/...`, or relative to the config directory), or `hushkey:SECRET_NAME` entries in `providers.<name>.keys` and `billingAccounts`. Annotate a key entry with `{ key, tier?, renewable?, label?, account?, allowTools?, denyTools? }` when needed. Keys sharing `account` deduplicate account-scoped balance reads, share passive balance/allowance updates, and propagate account exhaustion/cooldowns atomically without conflating key-specific auth errors. Disabled providers skip secret resolution. `migrate-config` preserves references and hoists legacy `monid.options.hushkeyCli` into top-level `secrets.hushkeyCli`.
 
 ### Universal HushKey and Monid
 
-Any provider key or `billingAccounts` entry may reference `hushkey:<SECRET_NAME>`. Configure top-level `secrets.hushkeyCli` (or `SEARCH_TOOLKIT_HUSHKEY_CLI`) to the absolute path of HushKey's installed MCP `cli.js`, and optionally set `secrets.hushkeyMode` (`"auto"` default: use launcher-injected env when present, else batch-resolve via one HushKey MCP bridge call at startup/reload; `"mcp"`: always batch-resolve via HushKey MCP; `"env"`: launcher env only) and `secrets.hushkeyTimeoutMs`. Resolved values live only in process memory (identical to `env:`/`file:`), are registered with `redact()`, and use value-based fingerprints so replacing a revoked key in HushKey and calling `/admin/reload` starts fresh.
+Any provider key or `billingAccounts` entry may reference `hushkey:<SECRET_NAME>`. Search Toolkit supports two local HushKey transports:
+
+1. **Shared local HTTP MCP transport** (preferred when running a shared HushKey daemon or McpHub route): set `secrets.hushkeyUrl` (or `SEARCH_TOOLKIT_HUSHKEY_URL`) to a loopback `http(s)` URL (`127.0.0.1`, `localhost`, or `[::1]` only; no inline credentials, query string or fragment) and `secrets.hushkeyTokenFile` (or `SEARCH_TOOLKIT_HUSHKEY_TOKEN_FILE`) to an absolute path (or `~/...`) containing the single-line UTF-8 Bearer token.
+2. **Local STDIO CLI transport**: set `secrets.hushkeyCli` (or `SEARCH_TOOLKIT_HUSHKEY_CLI`) to the absolute path of HushKey's installed MCP `cli.js`.
+
+Transport selection and options:
+
+- **`hushkeyUrl` takes precedence over `hushkeyCli`.** Set `secrets.hushkeyFallback: "stdio"` (default `"none"`) to fall back to `hushkeyCli` when the HTTP endpoint refuses connections (`ECONNREFUSED`) before connecting.
+- **`secrets.hushkeyMode`** (or `SEARCH_TOOLKIT_HUSHKEY_MODE`): `"auto"` (default: use launcher-injected env vars when present, else resolve via HushKey MCP), `"mcp"` (always resolve via HushKey MCP), or `"env"` (launcher env only, no MCP bridge).
+- **`secrets.hushkeyTimeoutMs`**: integer `1000..120000`, default `90000` ms.
+- **Lazy hydration and cooldown**: `hushkey:` references resolve on first use of a provider (deduplicated via Singleflight, up to 256 secrets per bridge batch) over a short-lived authenticated local IPC pipe/socket (`\\.\pipe\...` on Windows, `0700`-scoped Unix socket on POSIX). Resolved values live only in process memory, are registered with `redact()`, and use value-based fingerprints so rotating a key and reloading starts fresh. On transient failures (`vault_locked`, `auth_failed`, `transport_unreachable`, `approval_denied`, `secret_missing`), the coordinator enters a 45-second negative cooldown and raises `SecretUnavailableError` so automatic routing fails over to healthy peers without tainting persistent EWMA health.
 
 For Monid, use the reserved provider and adapter name `monid`.
 
 ```json
 {
   "secrets": {
+    "hushkeyUrl": "http://127.0.0.1:18474/mcp",
+    "hushkeyTokenFile": "D:/ProgramData/SearchToolkit/hushkey-token.txt",
     "hushkeyCli": "C:/path/to/hushkey/dist/src/cli.js",
-    "hushkeyMode": "auto"
+    "hushkeyFallback": "stdio",
+    "hushkeyMode": "auto",
+    "hushkeyTimeoutMs": 90000
   },
   "providers": {
     "keenable": {
@@ -42,17 +56,47 @@ For Monid, use the reserved provider and adapter name `monid`.
 }
 ```
 
-- At startup or `/admin/reload`, Search Toolkit resolves all enabled `hushkey:` references in one batched HushKey MCP `list_secrets` + `run_with_secrets` call through a short-lived private local IPC bridge (`\\.\pipe\...` on Windows, `0700`-scoped Unix socket on POSIX), adding zero per-request HushKey overhead.
-- For Linux services using `hushkey run` or systemd injection, set `"secrets": { "hushkeyMode": "env" }` (or use `env:` / `file:` references) and omit `hushkeyCli`. Legacy `monid.options.hushkeyCli` remains accepted as a fallback. Monid rejects inline keys and custom API origins.
-- The first healthy, authorized slot wins. A confirmed key rejection before acceptance can move the request to the backup. Recovery restores primary priority. Never switch workspaces to evade rate, budget or access restrictions.
-- Only `monid_tinyfish_search` and `monid_tinyfish_fetch` can run automatically. Set `auto: []` to keep all six tools manual. `monid_keenable_search` and `monid_keenable_fetch` require an active zero-price promotion. `monid_youtube_search` and `monid_x_search` use SFT. REST policy entries use complete tool names. An HTTP client with a tool allowlist also needs the specific Monid tool listed, even when called through unified retrieval.
-- `search-toolkit tools --provider monid` shows available operations. `search-toolkit quota monid` reads the live wallet subject to quota caching. A zero wallet allows verified free calls. The reported available balance already accounts for held funds. Operator probes require a single explicit slot and `--tool monid_tinyfish_search`. They consume quota.
+- For Linux services using `hushkey run` or systemd injection, set `"secrets": { "hushkeyMode": "env" }` (or use `env:` / `file:` references) and omit `hushkeyUrl`/`hushkeyCli`. Legacy `monid.options.hushkeyCli` remains accepted as a lowest-priority fallback. Monid rejects inline plaintext keys and custom API origins.
+- The first healthy, authorized slot wins. A confirmed pre-acceptance key rejection can move the request to the backup; recovery restores primary priority. Never switch workspaces to evade rate, budget or access restrictions.
+- Only `monid_tinyfish_search` and `monid_tinyfish_fetch` can run automatically. Set `auto: []` to keep all six tools manual. `monid_keenable_search` and `monid_keenable_fetch` require an active zero-price promotion. `monid_youtube_search` and `monid_x_search` use SFT. An HTTP client with a tool allowlist must explicitly list each Monid tool even for unified retrieval.
+- `search-toolkit tools --provider monid` lists available operations. `search-toolkit quota monid` reads the live wallet. A zero wallet still allows verified free calls. Operator probes require an explicit `--slot` and `--tool monid_tinyfish_search`.
 
 #### Run safety
 
-The adapter checks the current authenticated offer, route, input fields and pricing with [Inspect](https://monid.ai/docs/api-reference/inspect/get-full-endpoint-details.md). It submits one [Run](https://monid.ai/docs/api-reference/runs/start-an-endpoint-run.md) with a random tag, idempotency key and `maxCost: 0`. This platform cap covers the estimate. The adapter separately verifies the zero-price contract and the reported charge. A completed run still needs a successful downstream status and usable output. No generic paid endpoint or automatic switch to the regular offer is exposed.
+The adapter verifies the authenticated offer, route, input fields and zero-price contract with [Inspect](https://monid.ai/docs/api-reference/inspect/get-full-endpoint-details.md), then submits one [Run](https://monid.ai/docs/api-reference/runs/start-an-endpoint-run.md) with a random tag, idempotency key and `maxCost: 0`. Reported cost and downstream status are verified separately.
 
-The private SQLite `monid_runs` table stores an operation ID, key fingerprint, keyed request digest, tool, state, optional run ID, reported microdollars and timestamps. Settled rows are pruned on later submissions after seven days. `monid_limits` records rate-limit windows separately from key health. Treat `SUBMITTING` after an interruption, `UNKNOWN`, and an unfinished run as unresolved. Reconcile with the original workspace using the run ID or `search-<operation>` tag. Never recreate the job under a new key. Cancellation stops waiting locally. The adapter can request a remote stop after checking identity and `stoppable`. Only the upstream terminal state confirms the result.
+The private SQLite `monid_runs` table stores operation ID, key fingerprint, request digest, tool, state, optional run ID, reported microdollars and timestamps; settled rows are pruned after seven days. `monid_limits` tracks rate-limit windows separately from key health. Treat `SUBMITTING` after an interruption, `UNKNOWN`, or unfinished runs as unresolved and reconcile them with `search-toolkit monid reconcile` under the original workspace. Never resubmit an ambiguous run under another key or provider.
+
+### Environment Variables and Override Precedence
+
+All runtime environment variables override `providers.json` consistently (`CLI flag / HTTP token > environment variable > providers.json > default`):
+
+| Variable | Precedence & Default | Notes |
+| --- | --- | --- |
+| `SEARCH_TOOLKIT_CONFIG` | `--config` > env > OS default | Path to `providers.json` |
+| `SEARCH_TOOLKIT_PROFILE` | `--profile` / token `profile` > env > `profile` > `full` | `full`, `curated`, or `lean` |
+| `SEARCH_TOOLKIT_ROUTING_PRESET` | token `routingPreset` > env > `routing.preset` > `balanced` | `economy`, `balanced`, `quality`, `thorough` |
+| `SEARCH_TOOLKIT_CACHE` | `--no-cache` / `noCache: true` > `env=off` > `cache.enabled` > `true` | Set `off` to disable local cache |
+| `SEARCH_TOOLKIT_HUSHKEY_URL` | env > `secrets.hushkeyUrl` | Loopback `http(s)` URL; wins over `hushkeyCli` |
+| `SEARCH_TOOLKIT_HUSHKEY_TOKEN_FILE` | env > `secrets.hushkeyTokenFile` | Absolute or `~/...` path to Bearer token file |
+| `SEARCH_TOOLKIT_HUSHKEY_CLI` | env > `secrets.hushkeyCli` > `monid.options.hushkeyCli` | Absolute path to HushKey MCP `cli.js` |
+| `SEARCH_TOOLKIT_HUSHKEY_MODE` | env > `secrets.hushkeyMode` > `auto` | `auto`, `mcp`, or `env` |
+| `SEARCH_TOOLKIT_LOG_LEVEL` | env > `info` (`silent` under tests) | `silent`, `error`, `warn`, `info`, `debug` |
+| `SEARCH_TOOLKIT_HTTP_HOST` | env > `127.0.0.1` | HTTP listener bind address |
+| `SEARCH_TOOLKIT_HTTP_PORT` | env > `18473` | Integer `1..65535` |
+| `SEARCH_TOOLKIT_HTTP_TOKENS` | env only (mutually exclusive with `TOKENS_FILE`) | Inline JSON array of token policies |
+| `SEARCH_TOOLKIT_HTTP_TOKENS_FILE` | env only (mutually exclusive with `TOKENS`) | UTF-8 JSON policy file (hot-reloaded on `SIGHUP` / `/admin/reload`) |
+| `SEARCH_TOOLKIT_HTTP_ALLOWED_HOSTS` | env > loopback when listening on loopback | Comma-separated Host allowlist |
+| `SEARCH_TOOLKIT_HTTP_ALLOWED_ORIGINS` | env > empty | Comma-separated CORS/Origin allowlist |
+| `SEARCH_TOOLKIT_HTTP_STATELESS` | env > `false` | `1\|true\|yes` for stateless per-request Streamable HTTP |
+| `SEARCH_TOOLKIT_HTTP_TRUST_PROXY` | env > disabled | `0\|false\|off`, hop count `1..16`, `loopback`/`linklocal`/`uniquelocal`, or IP/CIDR list; bare `true` is rejected |
+| `SEARCH_TOOLKIT_HTTP_SESSION_TTL_MS` | env > `1800000` | Stateful idle session TTL (`1000..86400000`) |
+| `SEARCH_TOOLKIT_HTTP_MAX_SESSIONS` | env > `256` | Global max stateful sessions (`1..10000`) |
+| `SEARCH_TOOLKIT_HTTP_MAX_CONCURRENT_CALLS` | env > `64` | Global max concurrent tool calls (`1..10000`) |
+| `SEARCH_TOOLKIT_HTTP_KEEPALIVE_TIMEOUT_MS` | env > `130000` | Keep-alive timeout (`1000..600000`) |
+| `SEARCH_TOOLKIT_HTTP_HEADERS_TIMEOUT_MS` | env > `max(keepAlive + 5000, 135000)` | Must exceed keep-alive timeout (`2000..605000`) |
+| `SEARCH_TOOLKIT_HTTP_REQUEST_TIMEOUT_MS` | env > `360000` | Per-request HTTP/MCP hard deadline (`1000..3600000`) |
+| `SEARCH_TOOLKIT_HTTP_SHUTDOWN_GRACE_MS` | env > `10000` | Graceful shutdown drain period (`0..60000`) |
 
 ### Provider Options
 
@@ -70,59 +114,85 @@ The server warns about unrecognized `options` keys.
 
 ### Tool Policies & Profiles
 
-Use `auto` to opt into search, images or fetch. `toolPolicy.allow`, `toolPolicy.deny` and `toolPolicy.descriptions` are keyed by upstream tool name. An explicit denial takes precedence. `paidTools` requires a paid slot. The default Firecrawl list limits retrieval and management tools. AnySearch hides the feedback tool `score` unless explicitly allowed. Review the upstream catalog before granting `*`.
+Use `auto` to opt into `search`, `images` or `fetch`. `toolPolicy.allow`, `toolPolicy.deny` and `toolPolicy.descriptions` are keyed by upstream tool name. An explicit denial takes precedence. `paidTools` requires an explicitly paid slot. The default Firecrawl list limits retrieval and management tools. AnySearch hides the feedback tool `score` unless explicitly allowed. Review the upstream catalog before granting `*`.
 
-`full` lists all enabled provider tools. `curated` and `lean` expose `provider_tools` for schemas and `provider_call` for individual calls. `curated` also lists selected specialists directly. Tool profiles change visibility, so use token and provider policies to enforce access. `shaping.maxDescriptionChars` and `shaping.maxParamDescriptionChars` default to 700 and 220. Use 0 for untrimmed descriptions.
+`full` lists all enabled provider tools and hides `provider_tools`/`provider_call`. `curated` exposes unified tools, diagnostics, the gateway, and up to 16 non-overlapping specialist tools. `lean` exposes seven tools before token restrictions. Tool profiles control visibility, not authorization — enforce access via token and provider policies. `shaping.maxDescriptionChars` and `shaping.maxParamDescriptionChars` default to `700` and `220` (`0` disables trimming).
 
-Upstream catalogs are cached in SQLite and refreshed in the background after 12 hours. Idle STDIO children close after 10 minutes. Set `integration.idleTimeoutMs` to 0 to disable idle shutdown.
+Upstream catalogs are cached in SQLite and refreshed in the background after 12 hours (`daemon` lifecycle only). Idle STDIO children close after 10 minutes (`integration.idleTimeoutMs: 0` disables idle shutdown).
+
+## Cache
+
+Configure local result caching under top-level `cache`:
+
+| Field | Range | Default | Behavior |
+| --- | --- | --- | --- |
+| `cache.enabled` | boolean | `true` | Toggle SQLite result caching (`SEARCH_TOOLKIT_CACHE=off` or `--no-cache` overrides) |
+| `cache.searchTtlSeconds` | `0..86400` | `900` (15 m) | Freshness TTL for general/vertical `search_auto` and `search_images` (`0` disables) |
+| `cache.newsTtlSeconds` | `0..86400` | `300` (5 m) | Freshness TTL for `mode: "current"` news searches |
+| `cache.fetchTtlSeconds` | `0..86400` | `1800` (30 m) | Freshness TTL for `fetch_auto` pages |
+| `cache.maxEntries` | `0..100000` | `500` | LRU entry cap (`0` disables count cap) |
+| `cache.maxTotalBytes` | `0..1073741824` | `33554432` (32 MiB) | Stored byte budget (`0` disables byte cap) |
+
+- Entries are stored in SQLite table `result_cache_v2` (with read-only backward compatibility for legacy `result_cache`).
+- Payloads larger than 8 KiB are compressed outside SQLite transactions with Brotli (`br`, default) or raw Deflate (`deflate`), bounded by a 4 MiB decompression limit. Corrupt or oversized entries are deleted automatically on read.
+- LRU access timestamps are batched in memory and flushed periodically; evictions run in bounded batches.
+- **Stale-if-error**: entries remain eligible past `fresh_until` until `stale_until` (default `max(ttl * 4, 1 hour)`). When every attempted upstream route fails transiently (timeout, 5xx, rate limit, or non-terminal target error), Search Toolkit serves the stale cached copy marked `stale`. Stale fallback is never used for `mode: "current"` news, terminal page blocks (401/403/404/410/429/451/challenges), caller aborts, `SecretUnavailableError`, or `noCache: true`.
 
 ## Routing and monthly allowances
 
-The [routing reference](../skills/search-toolkit/references/provider-routing.md) lists candidate order by task. Explicit `mode`, `quality` and `crossCheck` take precedence over inference and preset defaults. Per-token `routingPreset` chooses the preset without inheriting operator overrides.
+The [routing reference](../skills/search-toolkit/references/provider-routing.md) lists candidate order by task. Explicit `mode`, `quality` and `crossCheck` take precedence over inference and preset defaults. Per-token `routingPreset` (or an env preset differing from `routing.preset`) chooses that preset cleanly without inheriting operator-level `routing` overrides.
 
-| Preset | Default search / fetch | Keyless policy | Parallel work |
-| --- | --- | --- | --- |
-| `economy` | balanced / balanced | Prefer eligible anonymous routes | None by default |
-| `balanced` | balanced / balanced | Standard eligibility | None by default |
-| `quality` | max / balanced | Fallback | Hedge eligible search after 2.5 s and fetch after 4.5 s |
-| `thorough` | max / max | Fallback | Same hedge settings and automatic cross-check outside context |
+| Preset | Default search / fetch | Keyless policy | Allowance policy | Parallel work |
+| --- | --- | --- | --- | --- |
+| `economy` | balanced / balanced | Prefer eligible anonymous routes | `aggressive` (free-tier only) | None by default |
+| `balanced` | balanced / balanced | Standard eligibility | `balanced` | None by default |
+| `quality` | max / balanced | Fallback | `balanced` | Hedge eligible search after 2.5 s and fetch after 4.5 s |
+| `thorough` | max / max | Fallback | `balanced` | Same hedge settings and automatic cross-check outside `context` |
 
-Override `defaultSearchQuality`, `defaultFetchQuality`, `autoCrossCheck`, `searchHedgeMs` and `fetchHedgeMs` inside `routing`. A zero hedge delay disables that hedge. Monid is excluded from concurrent attempts. Local cancellation cannot guarantee an upstream refund.
+Override `defaultSearchQuality`, `defaultFetchQuality`, `autoCrossCheck`, `searchHedgeMs`, `fetchHedgeMs`, `refreshAllowances` and `allowancePolicy` (`"off" | "balanced" | "aggressive"`) inside `routing`. A zero hedge delay disables hedging. Monid is excluded from concurrent attempts. Local cancellation cannot guarantee an upstream refund.
 
-Outside economy mode, only designated healthy peers can move up. Brave qualifies for ordinary non-Chinese general queries without filters. Tavily qualifies for news and code without domain filters. Firecrawl qualifies for selected balanced reads after Direct Markdown. Images keep their own routing. A promotion is marked `selection: "renewable-allowance"`.
+Allowance promotion rules (`prioritizeRenewable`):
 
-Set `routing.refreshAllowances` to `true` to refresh the relevant Tavily or Firecrawl plan asynchronously on a relevant automatic cache miss. Retrieval uses existing readings without waiting. The target is at most one refresh per eligible slot every 12 hours. Concurrent processes can start reads before the first snapshot is persisted. With refresh disabled, use `quota tavily` or `quota firecrawl` for operator-initiated observations.
+- Promotion operates only across **consecutive same-tier peers** sharing a `tierGroup` (starting at index 0, or index 1 after `direct_markdown_fetch`).
+- A peer moves ahead of the current leader only when it has both higher allowance weight **and** a remaining fraction at least **15 percentage points (`>= 0.15`)** above the leader's remaining fraction.
+- Promotion is **disabled at `quality: "max"`** (max-quality candidates are not marked as balanced peers) and for image searches.
+- Under `economy` (`allowancePolicy: "aggressive"`), only slots with effective tier `"free"` and remaining fraction `> 10%` qualify; when keyless candidates are prepended in `economy`, paid-peer flags are cleared so keyless stays ahead.
+- Under `balanced`, a remaining fraction `>= 50%` qualifies throughout the cycle; below 50%, end-of-cycle promotion requires renewal within 5 days, fraction above `daysRemaining / 30`, and minimum remaining balance (`>= 5` credits/requests, `>= $0.05` USD, or `>= ¥0.35` CNY).
+- Set `keyMeta[slot].renewable: false` to opt a prepaid slot out of allowance promotion (and avoid daily recovery probes on spent prepaid keys under `drain`).
+- Set `routing.refreshAllowances: true` to refresh eligible Keenable, Tavily or Firecrawl plans asynchronously on automatic cache misses (daemon lifecycle only; at most once per 12 hours per slot; readings expire after 24 hours). Brave supplies monthly headers passively. Top-up balances, PAYGO headroom and temporary promotions are never treated as recurring allowances.
 
-- The next eligible healthy key needs a positive included balance and capacity observed within 24 hours. Stale, expired or missing observations do not qualify. Brave provides monthly headers. Tavily and Firecrawl supply observed plan credits through quota refreshes.
-- A remaining fraction of at least one half qualifies throughout the period. With a smaller fraction, a known renewal within five days, at least five units and a fraction above `daysRemaining / 30` are required. Shared accounts can report the same allowance through several keys. Never sum their readings.
-- The router does not use top-up balances, PAYGO headroom or limited-time price promotions as recurring credits. The preset controls preference and concurrency. It does not impose a universal spending cap.
+## Key rotation, health, and failure handling
 
-## Key rotation and health
+SQLite tracks per-key fingerprints across reorderings and shares rotation cursors across processes. `round_robin` cycles through eligible slots, `sticky` stays on the active slot until unavailable, and `drain` prefers the first healthy slot. Monid requires `drain`.
 
-SQLite tracks per-key fingerprints across reorderings and shares the rotation cursor across clients. `round_robin` cycles through eligible slots. `sticky` reuses the active slot until unavailable. `drain` prefers the first healthy slot and allows a recovery probe after cooldown. Monid requires `drain`. A per-key lease limits concurrent recovery probes. Key-only rate limits can use `Retry-After` or reset headers.
+- **Single-canary recovery probe lease**: when a benched key's cooldown expires, a 30-second half-open lease (`probe_until`) allows only one caller to probe the recovering slot at a time so concurrent traffic cannot stampede it.
+- **Single-transaction account exhaustion propagation**: when `account_exhausted` or an account-scoped `402`/`429` occurs, the triggering slot and all sibling slots sharing the same `account` are updated in one atomic SQLite transaction without inflating sibling request/failure counts. Per-vertical limits carrying `benchScope: "none"` (such as Firecrawl `INDEX_DAILY_LIMIT`) leave key and account health untouched.
+- **Hedge-loss demotion**: when a speculative backup beats a slow primary in hedged routing or `crossCheck`, the losing primary records censored latency and hedge losses (`hedge_losses`) so persistently slow providers move behind faster healthy peers.
+- **Local validation vs adapter contract drift**: local argument validation (`InvalidRequestError`, 422) stops immediately without retrying keys or failing over providers. Upstream contract rejection (`ProviderRejectedError` / `adapter_contract`, such as a deprecated wire parameter) never retries keys on the same provider, fails over **once** to another provider on idempotent routes, and temporarily demotes the offending tool; a second `adapter_contract` stops.
 
 | Failure | Standard handling outside Monid |
 | --- | --- |
-| Credential rejection | Temporary disablement for 1 h, 6 h, then 24 h |
-| Key-level rate limit | Cooldown for 1, 5, then 15 minutes or the provider's reset window |
-| Key exhaustion | A 30-minute, 6-hour or 24-hour penalty. Recovered exhausted keys wait behind healthy alternatives except under `drain`. |
-| Shared rate limit, including Tavily 434 | Leave key health unchanged. An eligible idempotent operation may move to another provider. |
-| Spending cap, shared budget, Tavily 433 or ambiguous 432 | Stop the chain. Only a clear key-specific 432 can rotate. |
-| Target 401, 403, 404, 410, 429, 451 or an access challenge | Stop reading the URL. Do not penalize credentials. |
-| Invalid request or caller cancellation | No new dispatch. A cancelled request may already have reached the provider. |
+| Credential rejection (`401`/`403`) | Temporary disablement for 1 h, 6 h, then 24 h (strikes decay after 24 h quiet) |
+| Key-level rate limit (`429`) | Cooldown for 1, 5, then 15 minutes or provider `Retry-After`/`X-RateLimit-Reset` (clamped 5 s–6 h) |
+| Key exhaustion (`402` / out-of-credit) | 30 m, 6 h, then 24 h penalty; recovered exhausted keys wait behind healthy peers except under `drain` |
+| Shared rate limit (`434` / workspace `429`) | Account-scoped cooldown or unchanged key health; eligible idempotent calls may fail over to another provider |
+| Spending cap / `account_exhausted` (`433` / ambiguous `432`) | Atomically benches the slot and same-`account` siblings; allows failover to another account or provider |
+| Target `401`, `403`, `404`, `410`, `429`, `451`, `cf-mitigated`, `Content-Signal` | Terminal page error: stop reading the URL immediately without penalizing keys |
+| Local `InvalidRequestError` (`422`) or caller abort | Stop immediately; no key retry or provider failover |
+| Upstream `ProviderRejectedError` (`adapter_contract`) | Zero key retries on this provider; at most one cross-provider failover on idempotent routes |
 
-A normal pool call can use up to three slots for key faults, subject to tool and tier rules. A transient connection failure on an idempotent call can try one additional key. Failure and latency history is tracked separately for search, images and fetch. Recent failures decay with a 15-minute half-life. Persistently slow providers move behind healthy alternatives.
+A normal pool call tries up to three slots for key faults, subject to tool and tier rules. A transient connection/5xx failure on an idempotent call can try one additional key. Failure scores (15-minute half-life) and latency EWMA (30-minute window) are tracked separately per capability (`search`, `images`, `fetch`).
 
 ## Billing and quota
 
-`search-toolkit quota [provider] [--verbose] [--force] [--json]` reads enabled providers. `--force` bypasses local freshness limits and may consume upstream rate limits. `search_pool_status` with `refreshQuota: true` is owner-only. Unknown balances stay unknown. Some credentials have a free operation or a spending cap independent of their wallet.
+`search-toolkit quota [provider] [--slot n] [--verbose] [--force] [--json]` reads enabled providers. `--force` bypasses local freshness limits and may consume upstream rate limits. `search_pool_status` with `refreshQuota: true` is owner-only. Unknown balances stay unknown.
 
 | Provider | Billing endpoint | Unit | Special handling |
 | --- | --- | --- | --- |
 | Keenable | `GET /v1/billing` + passive response `usage.balance` | USD | Free organizations receive $400/month renewable allowance; passive balance/allowance updates propagate within matching `account`. |
 | Serper | `GET /account` | `credits` | Standard |
 | Monid | `GET /v1/wallet/balance` | USD | Available and held balances are separate. Zero does not disable free routes. |
-| Tavily | `GET /usage` | credits | Plan, key and PAYGO constraints. Avoid repeated refreshes across keys sharing an account. |
+| Tavily | `GET /usage` | credits | Plan, key and PAYGO constraints. Deduplicates refreshes across keys sharing an account. |
 | Firecrawl | `GET /v2/team/credit-usage` | credits | Team balance and billing period. |
 | LinkUp | `GET /v1/credits/balance` | USD | Shared account balance. |
 | You.com | `GET /v1/billing/account_balance` | cents | Display in USD. A positive balance cannot clear a key-specific spending cap. |
@@ -133,29 +203,63 @@ A normal pool call can use up to three slots for key faults, subject to tool and
 | Parallel | `GET /account/service/v1/balance` | `cents` | Account API OAuth access token. Invoice organizations are shown as invoiced. |
 | Brave | Passive header tracking | requests | Shows monthly request limits separately from balances. A zero monthly limit is displayed as unlimited. |
 
-Set `billingAccounts` on Exa and Parallel to map account labels to `file:` or `env:` references. For example, `"billingAccounts": {"workspace": "file:secrets/exa-billing.key"}`. Billing credentials are read at refresh time. Exa uses a Team Management service key. Parallel uses a current Account API OAuth access token. Account readings are kept separately from search-key health and are visible to the owner. The CLI reports each account separately.
+Set `billingAccounts` on Exa and Parallel to map account labels to `env:`, `file:` (absolute, `~/...`, or relative to the config directory), or `hushkey:` references (for example `"billingAccounts": { "workspace": "file:secrets/exa-billing.key" }` or `"hushkey:EXA_BILLING_KEY"`). Billing credentials are resolved at refresh time (with all `hushkey:` billing refs batched into a single HushKey call). Account readings are stored separately from search-key health and are visible only to owners.
 
 ## HTTP Token Policies & Admin Controls
 
-Store JSON policies in `SEARCH_TOOLKIT_HTTP_TOKENS_FILE` or `SEARCH_TOOLKIT_HTTP_TOKENS`. The inline setting takes precedence. Each `hash` is a SHA-256 hex digest of the client's bearer token.
+Store JSON token policies in **either** `SEARCH_TOOLKIT_HTTP_TOKENS_FILE` **or** `SEARCH_TOOLKIT_HTTP_TOKENS` — setting both fails fast at startup. Unknown keys in any token policy object are rejected fail-fast. Each `hash` is a 64-character SHA-256 hex digest of the client's Bearer token (duplicate hashes are rejected case-insensitively).
 
 ```json
 [
-  { "hash": "<owner-sha256-hex>", "role": "owner" },
+  { "hash": "<owner-sha256-hex>", "role": "owner", "maxConcurrentCalls": 64 },
   {
     "hash": "<shared-sha256-hex>",
     "role": "client",
     "profile": "lean",
+    "routingPreset": "balanced",
     "tools": ["search_auto", "search_images", "fetch_auto", "provider_tools", "provider_call", "monid_tinyfish_search", "monid_tinyfish_fetch"],
     "allowedToolArguments": { "search_auto": { "quality": ["balanced"] } },
     "requestsPerMinute": 30,
-    "maxSessions": 16
+    "httpRequestsPerMinute": 180,
+    "maxSessions": 16,
+    "maxConcurrentCalls": 8
   }
 ]
 ```
 
-Use an explicit `owner` or `client` role. For shared clients, list permitted tools, set `requestsPerMinute` and `maxSessions`, and constrain arguments via `allowedToolArguments`. Rules accept exact names and prefix globs. A provider gateway call requires permission for both the gateway and its target. HTTP clients without owner privileges cannot run rotation probes, request a live quota refresh or call credit-usage tools.
+Supported policy fields (strict allowlist): `hash`, `role`, `profile`, `routingPreset`, `tools`, `requestsPerMinute`, `httpRequestsPerMinute`, `maxSessions`, `maxConcurrentCalls`, `allowedArgumentValues`, `allowedToolArguments`.
 
-Owner-only `POST /admin/reload` and `POST /admin/shutdown` require a loopback listener and loopback-only allowed hosts. A file-based reload checks token policies and provider configuration together. Invalid files leave the active instance intact. An additional reload during an active swap schedules one follow-up read. A disconnect signals cancellation to the active call.
+- **Explicit roles**: always set `role: "owner"` or `"client"`. Omitting `role` grants implicit owner access only when zero restrictions or overrides are configured; any configured field fails closed to `"client"`.
+- **Rate & concurrency bulkheads**: `requestsPerMinute` caps MCP tool calls per minute; `httpRequestsPerMinute` caps raw HTTP `/mcp` requests per minute (defaults in stateless mode to `300` for clients, `1200` for owners); `maxConcurrentCalls` caps per-token in-flight tool calls (defaults to `16` for clients, `64` for owners, bounded globally by `SEARCH_TOOLKIT_HTTP_MAX_CONCURRENT_CALLS`, default `64`).
+- **Argument and gateway enforcement**: `tools`, `allowedArgumentValues` and `allowedToolArguments` apply on direct calls, inside `provider_call`, and on `search_rotation_probe`. Non-owners cannot run `search_rotation_probe`, live `refreshQuota: true`, or `*_credit_usage` tools.
+- **Health, readiness and metrics**:
+  - `GET /healthz`: unauthenticated liveness probe (`{ ok: true, mode }`).
+  - `GET /readyz`: unauthenticated readiness probe returning `200` (`{ ok: true, ready: true, mode, tools, reloadEpoch }`) when serving, or `503` (`reason: "draining" | "closed" | "no_tools"`) during shutdown/drain.
+  - `GET /metrics`: **owner-only** observability endpoint returning JSON metrics by default, or Prometheus text exposition (`text/plain; version=0.0.4`) with `?format=prometheus` or `Accept: text/plain`.
+- **Structured logs**: stderr emits redacted JSON lines with `X-Request-Id` correlation controlled by `SEARCH_TOOLKIT_LOG_LEVEL` (`silent | error | warn | info | debug`).
+- **Hot reload and shutdown**: owner-only `POST /admin/reload` and `POST /admin/shutdown` mount only on loopback listeners with loopback-only allowed hosts. On Unix/POSIX, sending `SIGHUP` triggers the same coalesced atomic reload of `SEARCH_TOOLKIT_HTTP_TOKENS_FILE` and `providers.json` — invalid files keep the active instance intact, and overlapping reloads coalesce into one follow-up pass.
+- **Proxy trust and stateless cancellation**: set `SEARCH_TOOLKIT_HTTP_TRUST_PROXY` to an explicit hop count (`1..16`), preset (`loopback`/`linklocal`/`uniquelocal`), or IP/CIDR list — bare `true`/`on`/`yes` is rejected to prevent `X-Forwarded-For` spoofing. In `SEARCH_TOOLKIT_HTTP_STATELESS=1` mode, each `POST /mcp` uses an isolated transport (`GET /mcp` returns 405; `DELETE /mcp` returns 200); an HTTP client disconnect or `SEARCH_TOOLKIT_HTTP_REQUEST_TIMEOUT_MS` deadline aborts the active `AbortSignal` and tears down the transport (stateful mode additionally honors MCP `notifications/cancelled` per `requestId`). Use HTTPS for remote access.
 
-For a trusted reverse proxy set `SEARCH_TOOLKIT_HTTP_TRUST_PROXY` to the actual proxy address, network or trusted hop count. Use HTTPS for remote access. Keep tokens, provider keys and all state files on their designated hosts.
+## Operator CLI commands and exit codes
+
+| Command | Purpose |
+| --- | --- |
+| `search-toolkit config validate [--strict]` | Validate `providers.json` syntax, options, secret ref syntax and policy constraints (`--strict` turns warnings/notes into failure) |
+| `search-toolkit doctor` | Offline/local diagnostic check of config, SQLite state, HushKey reachability and provider readiness |
+| `search-toolkit state gc [--dry-run]` | Remove obsolete state rows for removed providers and expired `fetch_cursors` while preserving pending Monid records (supports `--dry-run`) |
+| `search-toolkit monid reconcile` | Inspect and reconcile unresolved `SUBMITTING` / `UNKNOWN` entries in `monid_runs` under the original workspace |
+| `search-toolkit reset <provider> [slot]` / `reset --all --include-health` | Clear key cooldowns/exhaustion (and optionally reset provider EWMA health and hedge-loss state across all providers) |
+| `search-toolkit quota [provider] [--slot n] [--verbose] [--force]` | Read balances per slot or billing account |
+| `search-toolkit cache-clear` | Delete all cached search and fetch entries |
+| `search-toolkit migrate-config [--write]` | Preview or atomically migrate a v1 config to v2 with a backup |
+
+Consistent CLI exit codes:
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | Upstream or runtime error (`UPSTREAM_ERROR`), including partial failures in `quota`, `probe`, or `monid reconcile` |
+| `2` | Invalid arguments, usage error, config validation failure, or failed `doctor` checks (`INVALID_ARGUMENT`, `CONFIG_ERROR`) |
+| `3` | Rate limit, quota exhaustion, or pool exhausted (`RATE_LIMITED`, `QUOTA_EXHAUSTED`, `POOL_EXHAUSTED`) |
+| `4` | Target page blocked or policy refusal (`TARGET_BLOCKED`, `POLICY_BLOCKED`) |
+| `5` | Authentication or HushKey secret unavailability (`AUTH_OR_SECRET_ERROR`) |

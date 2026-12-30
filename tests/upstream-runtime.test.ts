@@ -696,3 +696,125 @@ test("UpstreamMcpProvider propagates AbortSignal without penalizing keys or drop
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("bounded discovery rejects repeating cursors and oversized tool lists", async () => {
+  let oversized = false;
+  let pages = 0;
+  const remote = await startRemoteMcp({
+    listTools: () => {
+      pages++;
+      return oversized ? {
+        tools: Array.from({ length: 501 }, (_, i) => ({ name: "tool_" + i, inputSchema: { type: "object" as const } })),
+      } : { tools: [], nextCursor: "stuck" };
+    },
+  });
+  const directory = mkdtempSync(join(tmpdir(), "st-catalog-bounds-"));
+  const rotation = new RotationStore(join(directory, "state.db"));
+  const provider = new UpstreamMcpProvider("remote", {
+    enabled: true, keys: [], auto: [], integration: { kind: "remote_mcp", url: remote.url, auth: { kind: "none" } },
+  }, rotation);
+  try {
+    await assert.rejects(provider.discover(), /repeated.*cursor/);
+    assert.equal(pages, 2);
+    oversized = true;
+    await assert.rejects(provider.discover(), /500 tools/);
+    const cancelled = AbortSignal.abort();
+    await assert.rejects(provider.discover(cancelled), (error) => isAbortError(error, cancelled));
+    assert.equal(pages, 3);
+  } finally {
+    await provider.close();
+    rotation.close();
+    await remote.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("uncached MCP catalog waits for an authorized request and emits one change notification", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-lazy-discovery-"));
+  const path = join(dir, "config.json");
+  const marker = join(dir, "log");
+  const name = "ST_FIXTURE_LAZY_DISCOVERY";
+  const previous = process.env[name];
+  process.env[name] = "fixture-only";
+  writeFileSync(path, JSON.stringify({
+    version: 2, statePath: join(dir, "state.db"), secrets: { hushkeyMode: "env" },
+    providers: { fake: fakeProvider(["hushkey:" + name], marker) },
+  }));
+  const toolkit = new SearchToolkit(path, { lifecycle: "oneshot" });
+  try {
+    await toolkit.initialize();
+    assert.equal(toolkit.getTool("fake_echo"), undefined);
+    assert.deepEqual((toolkit.status() as { pendingDiscovery: string[] }).pendingDiscovery, ["fake"]);
+    let changes = 0;
+    toolkit.onToolsChanged(() => changes++);
+    await toolkit.callTool("provider_tools", {});
+    await assert.rejects(toolkit.callTool("fake_echo", {}, { allowTool: () => false }), /not available/);
+    await assert.rejects(toolkit.callTool("provider_call", { name: "fake_echo" }, { allowTool: (tool) => tool.name === "provider_call" }), /not available/);
+    await assert.rejects(toolkit.callTool("provider_tools", { provider: "fake" }, { allowTool: () => false }), /not available/);
+    assert.deepEqual(lines(marker), []);
+    const [listing, direct, gateway] = await Promise.all([
+      toolkit.callTool("provider_tools", { provider: "fake" }),
+      toolkit.callTool("fake_echo", {}),
+      toolkit.callTool("provider_call", { name: "fake_echo" }),
+    ]);
+    assert.match(bodyText(listing), /fake_echo/);
+    assert.match(bodyText(direct), /echo:/);
+    assert.match(bodyText(gateway), /echo:/);
+    assert.ok(toolkit.getTool("fake_echo"));
+    assert.equal(lines(marker).filter((line) => line.startsWith("start ")).length, 1);
+    assert.equal(changes, 1);
+  } finally {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+    await toolkit.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("first automatic search and fetch discover only eligible MCP catalogs after policy checks", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "st-lazy-routes-"));
+  const path = join(dir, "config.json");
+  const marker = join(dir, "log");
+  const name = "ST_FIXTURE_LAZY_ROUTES";
+  const previous = process.env[name];
+  process.env[name] = "fixture-only";
+  const provider = (capability: string, tool: string, reply: string) => ({
+    ...fakeProvider(["hushkey:" + name], marker, { FAKE_TOOLS: JSON.stringify([tool]), FAKE_REPLY: reply }),
+    auto: [capability],
+  });
+  writeFileSync(path, JSON.stringify({
+    version: 2, statePath: join(dir, "state.db"), secrets: { hushkeyMode: "env" },
+    providers: {
+      exa: provider("search", "web_search_advanced_exa", JSON.stringify({ results: [
+        { title: "Guide", url: "https://example.org/doc", text: "Official documentation" },
+      ] })),
+      tavily: provider("fetch", "tavily_extract", "readable article text ".repeat(30)),
+      other: provider("search", "other_search", "unreachable"),
+    },
+  }));
+  const toolkit = new SearchToolkit(path, { lifecycle: "oneshot" });
+  t.after(async () => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+    await toolkit.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await toolkit.initialize();
+  const query = "「Node.js」官方文件";
+  const pending = () => (toolkit.status() as { pendingDiscovery: string[] }).pendingDiscovery;
+  assert.deepEqual(lines(marker), []);
+  await assert.rejects(toolkit.callTool("search_auto", { query }, {
+    assertEffectiveArguments: (tool) => { if (tool.startsWith("exa_")) throw new Error("not allowed for this token"); },
+  }), /No automatic provider/);
+  assert.deepEqual(lines(marker), []);
+  const inferred = await toolkit.callTool("search_auto", { query });
+  assert.match(bodyText(inferred), /exa_web_search_advanced_exa \| official\(inferred\)/);
+  assert.deepEqual(pending(), ["tavily", "other"]);
+  const explicit = await toolkit.callTool("search_auto", { query, mode: "official" });
+  assert.doesNotMatch(bodyText(explicit), /\(inferred\)/);
+  assert.match(bodyText(explicit), /cached/);
+  assert.equal(lines(marker).filter((line) => line.startsWith("call web_search_advanced_exa ")).length, 1);
+  const page = await toolkit.callTool("fetch_auto", { url: "https://example.org/doc" });
+  assert.match(bodyText(page), /readable article text/);
+  assert.deepEqual(pending(), ["other"]);
+});

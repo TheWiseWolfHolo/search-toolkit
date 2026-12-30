@@ -4,11 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-  classifyFailure, HttpError, InvalidRequestError, isPlanLimit, isPolicyBlock, isTerminalPageError,
-  PlanLimitError, ProviderFaultError, TargetPageError,
+  CallerAbortError, classifyFailure, HttpError, InvalidRequestError, isPlanLimit, isPolicyBlock, isTerminalPageError,
+  PlanLimitError, ProviderFaultError, ProviderRejectedError, TargetPageError,
 } from "../src/errors.js";
 import { clearKnownSecretsForTest, registerKnownSecrets } from "../src/provenance.js";
 import { readQuota } from "../src/quota.js";
+import { renderPayload } from "../src/render.js";
 import { adapterFor } from "../src/rest/adapters.js";
 import { requestJson, RestProvider } from "../src/rest/base.js";
 import { pickDate } from "../src/rest/normalize.js";
@@ -647,6 +648,491 @@ test("audit regressions: adapter fixes across Keenable, Exa, Firecrawl, Perplexi
         const bErr = err.pageErrors.find((e) => e.url === "https://b.example");
         return aErr?.status === 404 && bErr?.status === undefined && err.pageStatus === undefined;
       },
+    );
+  });
+});
+
+test("Wave 2B Top-6 regressions: Firecrawl INDEX_DAILY_LIMIT benchScope, multi-vertical interleave, default onlyMainContent, paper author, 32KB job cap, and ProviderRejectedError", async () => {
+  const fc = adapterFor("firecrawl");
+  const fcCfg = restCfg("firecrawl", ["fc-k1", "fc-k2"], { keyMeta: [{ account: "fc-org" }, { account: "fc-org" }] });
+
+  // 1. INDEX_DAILY_LIMIT sets benchScope="none" and never benches triggering key or account sibling through RestProvider.
+  const dir = mkdtempSync(join(tmpdir(), "st-w2b-fc-"));
+  const rotation = new RotationStore(join(dir, "state.db"));
+  try {
+    await withMockFetch(async () => new Response(JSON.stringify({
+      success: false, code: "INDEX_DAILY_LIMIT", error: "Daily index limit reached",
+    }), { status: 429 }), async () => {
+      const provider = new RestProvider("firecrawl", fcCfg, rotation, fc);
+      const searchBinding = provider.bindings().find((b) => b.exposed.name === "firecrawl_search")!;
+      await assert.rejects(
+        searchBinding.call({ query: "q" }),
+        (err: unknown) => err instanceof ProviderFaultError && err.benchScope === "none",
+      );
+      const states = rotation.slotStates("firecrawl", fcCfg.keys);
+      assert.deepEqual(states.map((s) => s.state), ["healthy", "healthy"]);
+    });
+  } finally {
+    rotation.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 2. Multi-vertical search interleaves web + news so bucket 1 cannot starve bucket 2.
+  await withMockFetch(async () => Response.json({
+    success: true,
+    data: {
+      web: [
+        { title: "W1", url: "https://w.example/1", description: "w1" },
+        { title: "W2", url: "https://w.example/2", description: "w2" },
+        { title: "W3", url: "https://w.example/3", description: "w3" },
+      ],
+      news: [
+        { title: "N1", url: "https://n.example/1", snippet: "n1" },
+        { title: "N2", url: "https://n.example/2", snippet: "n2" },
+      ],
+    },
+  }), async () => {
+    const res = await fc.call("firecrawl_search", { query: "q", sources: ["web", "news"], limit: 4 }, "fc-k1", fcCfg) as {
+      items: Array<{ title: string }>;
+    };
+    assert.deepEqual(res.items.map((i) => i.title), ["W1", "N1", "W2", "N2"]);
+  });
+
+  // 3. batch_scrape & crawl default scrapeOptions.onlyMainContent to true; research_search_papers maps authors -> author;
+  // agent_status caps massive JSON output to ~32KB; unrecognized upstream field throws ProviderRejectedError.
+  const sentBodies: Record<string, Record<string, unknown>> = {};
+  await withMockFetch(async (input, init) => {
+    const url = String(input);
+    if (init?.body) sentBodies[url] = JSON.parse(String(init.body)) as Record<string, unknown>;
+    if (url.endsWith("/batch/scrape")) return Response.json({ success: true, id: "bs_1" });
+    if (url.endsWith("/crawl")) return Response.json({ success: true, id: "cr_1" });
+    if (url.includes("/search/research/papers")) {
+      return Response.json({
+        results: [{ title: "Attention", url: "https://arxiv.org/abs/1706.03762", abstract: "Transformer", authors: ["Vaswani", "Shazeer"], paperId: "1706.03762" }],
+      });
+    }
+    if (url.endsWith("/agent/ag_huge")) {
+      return Response.json({ success: true, status: "completed", data: { giant: "Z".repeat(80_000) } });
+    }
+    return new Response(JSON.stringify({ success: false, error: "Unrecognized key(s) in object: 'badField'" }), { status: 400 });
+  }, async () => {
+    await fc.call("firecrawl_batch_scrape", { urls: ["https://a.example"] }, "fc-k1", fcCfg);
+    await fc.call("firecrawl_crawl", { url: "https://a.example" }, "fc-k1", fcCfg);
+    assert.equal(sentBodies["https://api.firecrawl.dev/v2/batch/scrape"]?.onlyMainContent, true);
+    assert.equal((sentBodies["https://api.firecrawl.dev/v2/crawl"]?.scrapeOptions as { onlyMainContent?: boolean })?.onlyMainContent, true);
+
+    const papers = await fc.call("firecrawl_research_search_papers", { query: "transformer" }, "fc-k1", fcCfg) as {
+      items: Array<{ author?: string }>;
+    };
+    assert.equal(papers.items[0]?.author, "Vaswani, Shazeer");
+
+    const hugeStatus = await fc.call("firecrawl_agent_status", { jobId: "ag_huge" }, "fc-k1", fcCfg) as { text: string };
+    assert.ok(hugeStatus.text.length < 34_000, `agent_status text should be capped near 32KB, got ${hugeStatus.text.length}`);
+    assert.match(hugeStatus.text, /truncated/);
+
+    await assert.rejects(
+      fc.call("firecrawl_scrape", { url: "https://a.example" }, "fc-k1", fcCfg),
+      ProviderRejectedError,
+    );
+  });
+});
+
+test("Wave 2B Top-6 regressions: Exa subpages whitespace fallback, single-URL excerptOnly, TEAM_BUDGET_EXCEEDED, and rich metadata", async () => {
+  const exa = adapterFor("exa");
+  const cfg = restCfg("exa", ["exa-k1"]);
+
+  // 1. subpages whitespace-only text must NOT swallow highlights/summary; single-URL highlights promotes top-level excerptOnly + coverage.
+  await withMockFetch(async () => Response.json({
+    results: [{
+      url: "https://docs.example/root",
+      title: "Root",
+      highlights: ["Root highlight"],
+      subpages: [{
+        url: "https://docs.example/sub",
+        title: "Subpage",
+        text: "   \n  ",
+        highlights: ["Subpage highlight"],
+        summary: "Subpage summary",
+      }],
+    }],
+  }), async () => {
+    const out = await exa.call("exa_contents", { url: "https://docs.example/root", highlights: true, subpages: 1 }, "exa-k1", cfg) as {
+      text: string;
+      excerptOnly?: boolean;
+      coverage?: string;
+    };
+    assert.equal(out.excerptOnly, true);
+    assert.equal(out.coverage, "excerpt");
+    assert.match(out.text, /Subpage highlight/);
+    assert.match(out.text, /Subpage summary/);
+  });
+
+  // 2. TEAM_BUDGET_EXCEEDED sets benchScope="account" and scope="workspace" 402; deep search preserves output/author/score/summary/links.
+  await withMockFetch(async () => new Response(JSON.stringify({ error: "Team budget exceeded", tag: "TEAM_BUDGET_EXCEEDED" }), { status: 402 }), async () => {
+    await assert.rejects(
+      exa.call("exa_search", { query: "q" }, "exa-k1", cfg),
+      (err: unknown) => err instanceof ProviderFaultError && err.status === 402 && err.scope === "workspace" && err.benchScope === "account",
+    );
+  });
+
+  await withMockFetch(async () => Response.json({
+    output: { content: "Synthesized deep answer" },
+    results: [{
+      title: "Deep Result",
+      url: "https://deep.example/1",
+      highlights: ["Key snippet"],
+      summary: "Concise summary",
+      author: "Dr. Smith",
+      score: 0.91,
+      extras: { links: ["https://deep.example/ref"] },
+    }],
+  }), async () => {
+    const out = await exa.call("exa_search", { query: "deep", type: "deep" }, "exa-k1", cfg) as {
+      output?: unknown;
+      items: Array<{ author?: string; score?: number; summary?: string; links?: string[] }>;
+    };
+    assert.deepEqual(out.output, { content: "Synthesized deep answer" });
+    assert.match(renderPayload(out), /Synthesized deep answer/);
+    assert.equal(out.items[0]?.author, "Dr. Smith");
+    assert.equal(out.items[0]?.score, 0.91);
+    assert.equal(out.items[0]?.summary, "Concise summary");
+    assert.deepEqual(out.items[0]?.links, ["https://deep.example/ref"]);
+  });
+});
+
+test("Wave 2B Top-6 regressions: Keenable timeout failover, truncated coverage, passive balance tier/fallback/last-row, org 429 benchScope, and cards", async () => {
+  const keen = adapterFor("keenable");
+  const cfg: ProviderConfig = {
+    ...restCfg("keenable", ["keen-free", "keen-paid"], {
+      defaultTier: "free",
+      keyMeta: [{ tier: "free", account: "org-a" }, { tier: "paid", account: "org-b" }],
+    }),
+    integration: { kind: "rest", adapter: "keenable", timeoutMs: 1_000 },
+  };
+
+  // 1. Internal timeout never becomes CallerAbortError; keyed fetch guards unknown acceptance while preserving failoverProvider=true.
+  await withMockFetch((_input, init) => new Promise((_resolve, reject) => {
+    init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+  }), async () => {
+    await Promise.all([
+      assert.rejects(
+        keen.call("keenable_search", { query: "slow" }, "keen-free", cfg),
+        (err: unknown) => !(err instanceof CallerAbortError) && classifyFailure(err).kind === "timeout" && classifyFailure(err).failoverProvider === true,
+      ),
+      assert.rejects(
+        keen.call("keenable_fetch", { url: "https://slow.example" }, "keen-free", cfg),
+        (err: unknown) => err instanceof ProviderFaultError
+          && err.acceptance === "unknown"
+          && classifyFailure(err, { idempotent: true }).failoverProvider === true
+          && classifyFailure(err, { idempotent: true }).maxKeyRetries === 0,
+      ),
+    ]);
+  });
+
+  // 2. keenable_fetch propagates truncated=true + coverage="prefix", picks LAST valid row usage, reads balance.available.amount,
+  // and respects slot tier="paid" (does NOT record free-tier allowance on paid slot).
+  const balances: Array<{ remaining: number }> = [];
+  const allowances: unknown[] = [];
+  await withMockFetch(async () => Response.json({
+    status: "ok",
+    results: [
+      { url: "https://a.example", status: "ok", title: "A", content: LONG, truncated: true, usage: { balance: { available: { amount: 100, currency: "USD" } } } },
+      { url: "https://b.example", status: "ok", title: "B", content: LONG, usage: { balance: { available: { amount: 99.5, currency: "USD" } } } },
+    ],
+  }), async () => {
+    const out = await keen.call("keenable_fetch", { urls: ["https://a.example", "https://b.example"] }, "keen-paid", cfg, {
+      slot: 1,
+      recordBalance: (r) => balances.push({ remaining: r.remaining }),
+      recordAllowance: (r) => allowances.push(r),
+    }) as { batchPages: Array<{ url: string; truncated?: boolean; coverage?: string }> };
+    assert.equal(out.batchPages[0]?.truncated, true);
+    assert.equal(out.batchPages[0]?.coverage, "prefix");
+    assert.deepEqual(balances, [{ remaining: 99.5 }]);
+    assert.equal(allowances.length, 0, "paid keyMeta slot must not record free-tier allowance");
+  });
+
+  // 3. Org 429 sets benchScope="account"; cards are extracted to cards + renderable output.
+  await withMockFetch(async () => new Response(JSON.stringify({
+    error: { type: "rate_limit_error", code: "rate_limit_per_second", limit: { scope: "organization" }, message: "org qps" },
+  }), { status: 429 }), async () => {
+    await assert.rejects(
+      keen.call("keenable_search", { query: "q" }, "keen-free", cfg),
+      (err: unknown) => err instanceof ProviderFaultError && err.benchScope === "account" && err.scope === "workspace",
+    );
+  });
+
+  await withMockFetch(async () => Response.json({
+    results: [{ title: "Weather", url: "https://weather.example", snippet: "Sunny" }],
+    cards: [{ type: "weather", title: "Tokyo", summary: "22C Sunny" }],
+  }), async () => {
+    const out = await keen.call("keenable_search", { query: "tokyo weather" }, "keen-free", cfg) as {
+      cards?: unknown[];
+      output?: string;
+    };
+    assert.equal(out.cards?.length, 1);
+    assert.match(out.output ?? "", /Tokyo/);
+  });
+});
+
+test("Wave 2B Top-6 regressions: Perplexity timeout failover + invalid_url semantics; Tavily mixed batch status, failed research error, images, and calendar dates", async () => {
+  const pplx = adapterFor("perplexity");
+  const pplxCfg: ProviderConfig = {
+    ...restCfg("perplexity", ["pplx-k1"]),
+    integration: { kind: "rest", adapter: "perplexity", timeoutMs: 1_000 },
+  };
+
+  // 1. Perplexity internal timeout -> TimeoutError (failoverProvider=true), NOT CallerAbortError.
+  await withMockFetch((_input, init) => new Promise((_resolve, reject) => {
+    init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+  }), async () => {
+    await assert.rejects(
+      pplx.call("perplexity_search", { query: "slow" }, "pplx-k1", pplxCfg),
+      (err: unknown) => !(err instanceof CallerAbortError) && classifyFailure(err).kind === "timeout" && classifyFailure(err).failoverProvider === true,
+    );
+  });
+
+  // 2. Perplexity partial batch invalid_url retains structured scope/code/terminal; all-invalid_url throws InvalidRequestError.
+  await withMockFetch(async () => Response.json({
+    results: [
+      { url: "https://ok.example", status: { type: "ok" }, markdown: LONG, metadata: { title: "OK" } },
+      { url: "https://bad.example", status: { type: "invalid_url", message: "Invalid target URL" } },
+    ],
+  }), async () => {
+    const out = await pplx.call("perplexity_context", { urls: ["https://ok.example", "https://bad.example"] }, "pplx-k1", pplxCfg) as {
+      batchErrors?: Array<{ url: string; scope?: string; code?: string; terminal?: boolean }>;
+    };
+    assert.deepEqual(out.batchErrors?.[0]?.scope, "request");
+    assert.deepEqual(out.batchErrors?.[0]?.code, "invalid_url");
+    assert.deepEqual(out.batchErrors?.[0]?.terminal, true);
+  });
+
+  await withMockFetch(async () => Response.json({
+    results: [{ url: "https://bad.example", status: { type: "invalid_url", message: "Invalid target URL" } }],
+  }), async () => {
+    await assert.rejects(
+      pplx.call("perplexity_context", { urls: ["https://bad.example"] }, "pplx-k1", pplxCfg),
+      InvalidRequestError,
+    );
+  });
+
+  // 3. Tavily: mixed all-failed batch leaves outer pageStatus undefined; failed research status preserves error;
+  // extract & crawl retain/render images when includeImages=true; search rejects invalid calendar dates.
+  const tvly = adapterFor("tavily");
+  const tvlyCfg = restCfg("tavily", ["tvly-k1"]);
+
+  await assert.rejects(
+    tvly.call("tavily_search", { query: "q", startDate: "2026-02-30" }, "tvly-k1", tvlyCfg),
+    InvalidRequestError,
+  );
+
+  await withMockFetch(async () => Response.json({
+    results: [],
+    failed_results: [{ url: "https://a.example", error: "404 Not Found" }],
+  }), async () => {
+    await assert.rejects(
+      tvly.call("tavily_extract", { urls: ["https://a.example", "https://b.example"] }, "tvly-k1", tvlyCfg),
+      (err: unknown) => err instanceof TargetPageError && err.pageStatus === undefined && err.pageErrors?.length === 2,
+    );
+  });
+
+  await withMockFetch(async () => Response.json({
+    request_id: "req_fail_1",
+    status: "failed",
+    error: "Upstream synthesis quota exceeded",
+  }), async () => {
+    const out = await tvly.call("tavily_research_status", { requestId: "req_fail_1" }, "tvly-k1", tvlyCfg) as {
+      text: string;
+      error?: string;
+    };
+    assert.equal(out.error, "Upstream synthesis quota exceeded");
+    assert.match(out.text, /Upstream synthesis quota exceeded/);
+  });
+
+  await withMockFetch(async (input) => {
+    const url = String(input);
+    if (url.endsWith("/extract")) {
+      return Response.json({
+        results: [{ url: "https://img.example/page", title: "Page", raw_content: "Body", images: ["https://img.example/a.png"] }],
+      });
+    }
+    return Response.json({
+      results: [{ url: "https://img.example/crawl", title: "Crawl", raw_content: "Crawl body", images: ["https://img.example/b.png"] }],
+    });
+  }, async () => {
+    const ext = await tvly.call("tavily_extract", { url: "https://img.example/page", includeImages: true }, "tvly-k1", tvlyCfg) as {
+      text: string;
+      images?: string[];
+    };
+    assert.deepEqual(ext.images, ["https://img.example/a.png"]);
+    assert.match(ext.text, /https:\/\/img\.example\/a\.png/);
+
+    const crawl = await tvly.call("tavily_crawl", { url: "https://img.example/crawl", includeImages: true }, "tvly-k1", tvlyCfg) as {
+      text: string;
+      images?: string[];
+    };
+    assert.deepEqual(crawl.images, ["https://img.example/b.png"]);
+    assert.match(crawl.text, /https:\/\/img\.example\/b\.png/);
+  });
+});
+
+test("Wave 4-FixB regressions: non-idempotent async submissions guard network drops and missing job IDs with unknown acceptance and zero retries", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "st-w4-async-guard-"));
+  const rotation = new RotationStore(join(dir, "state.db"));
+  const cases: Array<{ adapter: "linkup" | "firecrawl" | "exa" | "tavily"; tool: string; args: Record<string, unknown> }> = [
+    { adapter: "linkup", tool: "linkup_research", args: { query: "async research" } },
+    { adapter: "firecrawl", tool: "firecrawl_crawl", args: { url: "https://docs.example" } },
+    { adapter: "firecrawl", tool: "firecrawl_batch_scrape", args: { urls: ["https://docs.example/a"] } },
+    { adapter: "firecrawl", tool: "firecrawl_agent", args: { prompt: "extract table" } },
+    { adapter: "exa", tool: "exa_agent_run", args: { instructions: "research topic" } },
+    { adapter: "tavily", tool: "tavily_research", args: { input: "research topic" } },
+    { adapter: "tavily", tool: "tavily_crawl", args: { url: "https://docs.example" } },
+  ];
+
+  try {
+    for (const c of cases) {
+      // 1. Mid-flight network drop -> ProviderFaultError(acceptance="unknown", maxKeyRetries=0, stopProviderFailover=true), 1 attempt only.
+      let dropCalls = 0;
+      await withMockFetch(async () => {
+        dropCalls += 1;
+        throw new TypeError("fetch failed: socket closed");
+      }, async () => {
+        const cfg = restCfg(c.adapter, [`${c.tool}-k1`, `${c.tool}-k2`]);
+        const provider = new RestProvider(`${c.adapter}_drop_${c.tool}`, cfg, rotation, adapterFor(c.adapter));
+        const binding = provider.bindings().find((b) => b.exposed.name === c.tool);
+        assert.ok(binding, `Missing binding for ${c.tool}`);
+        await assert.rejects(
+          binding.call(c.args),
+          (err: unknown) => err instanceof ProviderFaultError
+            && err.acceptance === "unknown"
+            && err.maxKeyRetries === 0
+            && err.stopProviderFailover === true
+            && classifyFailure(err, { idempotent: true }).failoverProvider === false
+            && classifyFailure(err, { idempotent: false }).maxKeyRetries === 0,
+          `${c.tool} network drop must throw unknown-acceptance ProviderFaultError with stopProviderFailover=true`,
+        );
+        assert.equal(dropCalls, 1, `${c.tool} must never retry a second key after a network drop`);
+      });
+
+      // 2. 2xx response missing verifiable job ID / payload -> ProviderFaultError(acceptance="unknown", maxKeyRetries=0, stopProviderFailover=true), 1 attempt only.
+      let emptyIdCalls = 0;
+      await withMockFetch(async () => {
+        emptyIdCalls += 1;
+        return Response.json({ success: true, status: "pending", id: "   " });
+      }, async () => {
+        const cfg = restCfg(c.adapter, [`${c.tool}-id-k1`, `${c.tool}-id-k2`]);
+        const provider = new RestProvider(`${c.adapter}_missingid_${c.tool}`, cfg, rotation, adapterFor(c.adapter));
+        const binding = provider.bindings().find((b) => b.exposed.name === c.tool);
+        assert.ok(binding, `Missing binding for ${c.tool}`);
+        await assert.rejects(
+          binding.call(c.args),
+          (err: unknown) => err instanceof ProviderFaultError
+            && err.acceptance === "unknown"
+            && err.maxKeyRetries === 0
+            && err.stopProviderFailover === true
+            && classifyFailure(err, { idempotent: true }).failoverProvider === false
+            && classifyFailure(err, { idempotent: false }).maxKeyRetries === 0,
+          `${c.tool} 2xx response without verifiable ID must throw unknown-acceptance ProviderFaultError`,
+        );
+        assert.equal(emptyIdCalls, 1, `${c.tool} must never retry when 2xx lacks job ID`);
+      });
+    }
+  } finally {
+    rotation.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Wave 4-FixB regressions: Perplexity/Firecrawl /v1 baseUrl resolution, Exa nested alias conflicts, and DeepSeek 404 non-terminal failover", async () => {
+  // 1. Perplexity & Firecrawl custom reverse-proxy /v1 baseUrl normalization.
+  const capturedUrls: string[] = [];
+  const pplx = adapterFor("perplexity");
+  const fc = adapterFor("firecrawl");
+  await withMockFetch(async (input) => {
+    const url = String(input);
+    capturedUrls.push(url);
+    if (url.includes("/perplexity/")) {
+      return Response.json({
+        results: url.endsWith("/context")
+          ? [{ url: "https://a.example", status: { type: "ok" }, markdown: LONG }]
+          : [{ title: "Hit", url: "https://a.example", snippet: "ok" }],
+      });
+    }
+    return Response.json({
+      success: true,
+      data: url.endsWith("/scrape")
+        ? { markdown: LONG, metadata: { title: "Scraped", url: "https://a.example" } }
+        : { web: [{ title: "FC Hit", url: "https://a.example", description: "ok" }] },
+    });
+  }, async () => {
+    const pplxV1Cfg: ProviderConfig = {
+      ...restCfg("perplexity", ["pplx-k1"]),
+      integration: { kind: "rest", adapter: "perplexity", baseUrl: "https://proxy.example/perplexity/v1" },
+    };
+    await pplx.call("perplexity_context", { url: "https://a.example" }, "pplx-k1", pplxV1Cfg);
+    await pplx.call("perplexity_search", { query: "q" }, "pplx-k1", pplxV1Cfg);
+    const pplxCtxCfg: ProviderConfig = {
+      ...restCfg("perplexity", ["pplx-k1"]),
+      integration: { kind: "rest", adapter: "perplexity", baseUrl: "https://proxy.example/perplexity/v1/context" },
+    };
+    await pplx.call("perplexity_search", { query: "q" }, "pplx-k1", pplxCtxCfg);
+
+    const fcLegacyScrapeCfg: ProviderConfig = {
+      ...restCfg("firecrawl", ["fc-k1"]),
+      integration: { kind: "rest", adapter: "firecrawl", baseUrl: "https://proxy.example/firecrawl/v1/scrape" },
+    };
+    await fc.call("firecrawl_scrape", { url: "https://a.example" }, "fc-k1", fcLegacyScrapeCfg);
+    await fc.call("firecrawl_search", { query: "q" }, "fc-k1", fcLegacyScrapeCfg);
+    const fcV1Cfg: ProviderConfig = {
+      ...restCfg("firecrawl", ["fc-k1"]),
+      integration: { kind: "rest", adapter: "firecrawl", baseUrl: "https://proxy.example/firecrawl/v1" },
+    };
+    await fc.call("firecrawl_scrape", { url: "https://a.example" }, "fc-k1", fcV1Cfg);
+  });
+  assert.deepEqual(capturedUrls, [
+    "https://proxy.example/perplexity/v1/context",
+    "https://proxy.example/perplexity/search",
+    "https://proxy.example/perplexity/search",
+    "https://proxy.example/firecrawl/v2/scrape",
+    "https://proxy.example/firecrawl/v2/search",
+    "https://proxy.example/firecrawl/v2/scrape",
+  ]);
+
+  // 2. Exa conflicting top-level and nested contents.* aliases throw InvalidRequestError; matching values succeed.
+  const exa = adapterFor("exa");
+  const exaCfg = restCfg("exa", ["exa-k1"]);
+  for (const conflictingArgs of [
+    { query: "q", maxAgeHours: 0, contents: { maxAgeHours: -1 } },
+    { query: "q", text: true, contents: { text: false } },
+    { query: "q", text: true, contents: { text: { maxCharacters: 500 } } },
+    { query: "q", text: { maxCharacters: 1000 }, contents: { text: { maxCharacters: 500 } } },
+    { query: "q", type: "lite", text: true, contents: { text: false } },
+  ]) {
+    await assert.rejects(
+      exa.call("exa_search", conflictingArgs, "exa-k1", exaCfg),
+      InvalidRequestError,
+      `Expected conflicting Exa aliases to throw InvalidRequestError: ${JSON.stringify(conflictingArgs)}`,
+    );
+  }
+  await withMockFetch(async () => Response.json({ results: [] }), async () => {
+    await assert.doesNotReject(
+      exa.call("exa_search", {
+        query: "q",
+        maxAgeHours: -1,
+        text: { maxCharacters: 500, verbosity: "compact" },
+        contents: { maxAgeHours: -1, text: { verbosity: "compact", maxCharacters: 500 } },
+      }, "exa-k1", exaCfg),
+    );
+  });
+
+  // 3. DeepSeek /v1/tools/fetch HTTP 404 must remain non-terminal so fetch_auto can fail over.
+  const ds = adapterFor("deepseek");
+  await withMockFetch(async () => new Response(JSON.stringify({ error: "HTTP 404 Not Found" }), { status: 404 }), async () => {
+    await assert.rejects(
+      ds.call("deepseek_fetch", { url: "https://spa.example/app" }, "ds-k1", restCfg("deepseek")),
+      (err: unknown) => err instanceof TargetPageError
+        && err.pageStatus === undefined
+        && !isTerminalPageError(err)
+        && classifyFailure(err).failoverProvider === true,
     );
   });
 });

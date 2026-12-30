@@ -5,7 +5,11 @@ import { cacheKey, ResultCache } from "./cache.js";
 import { integrationFingerprint, ToolCatalogCache, toolsFingerprint } from "./catalog.js";
 import { loadConfigWithNotes, parseRoutingPreset, resolveRoutingPolicy, type ResolvedRoutingPolicy } from "./config.js";
 import { abortError, InvalidRequestError, isAbortError, isPageFailure, SecretUnavailableError } from "./errors.js";
-import { FetchCoordinator, markCached } from "./fetch-cache.js";
+import { FetchCursorStore } from "./fetch-cursors.js";
+import { foldNearDuplicates } from "./merge.js";
+import { createSearchCandidateDiagnostics } from "./route-registry.js";
+import { BackgroundWorkTracker } from "./work-tracker.js";
+import { fetchBudget, FetchCoordinator, markCached } from "./fetch-cache.js";
 import { eligibleSlots } from "./keys.js";
 import {
   bodyText, combineBatchFetch, isUsableFetchResult, parseFetchUrls, readableFetchOutput, type TruncateOptions,
@@ -13,25 +17,25 @@ import {
 import { runProbe } from "./probe.js";
 import { cleanError, registerKnownSecrets, result, updateAutoMetadata } from "./provenance.js";
 import {
-  DERIVED_CACHED_DIRECT_PROVIDERS, isEnvelopeFetchReader, providerDefinitionFor,
+  DERIVED_CACHED_DIRECT_PROVIDERS, isEnvelopeFetchReader, providerDefinitionFor, sanitizeName,
 } from "./providers/definitions.js";
 import { quotaEndpointFor, readAllQuotas, readQuota, type QuotaRow } from "./quota.js";
 import {
-  assessSearchScope, capSearchOutput, filterOutputByDomains, hasContextContent, hasCitableSearchItems, hasCitableImageItems, succeeded,
+  assessSearchScope, capSearchOutput, filterOutputByDomains, hasContextContent, hasCitableSearchItems, hasCitableImageItems, itemsOf, replaceStructuredItems, succeeded,
 } from "./result-postprocess.js";
 import { loadAdapter } from "./rest/adapter-loader.js";
 import { RestProvider } from "./rest/base.js";
-import { keyFingerprint, RotationStore } from "./rotation.js";
+import { RotationStore } from "./rotation.js";
 import {
   autoCandidates, autoMode, cleanDomains, fetchCandidates, imageCandidates, inferMode, quotedPhrases, WINDOW_SECONDS,
   type AutoCandidate, type AutoFreshness, type AutoQuality,
 } from "./routes.js";
 import {
-  adaptCandidateArguments, configuredRoutes, crossCheck, keylessRoutes, routeCallOptions, runBatchFetchChain, runChain,
+  adaptCandidateArguments, canUseStale, configuredRoutes, crossCheck, keylessRoutes, routeCallOptions, runBatchFetchChain, runChain,
   searchIndex, type ChainHistory, type ChainSpec, type RoutingContext,
 } from "./routing-runner.js";
 import {
-  hasUnresolvedHushkeyRef, isUnresolvedSecretRef, resolveConfigHushkeySecrets, resolveHushkeyCli,
+  hasUnresolvedHushkeyRef, isUnresolvedSecretRef, SecretCoordinator, resolveHushkeyCli,
 } from "./secrets.js";
 import { shapeTool } from "./shape.js";
 import { Singleflight } from "./singleflight.js";
@@ -41,7 +45,7 @@ import {
   IMAGES_TOOL, MANAGEMENT_TOOL_NAMES, PROBE_TOOL, STATUS_TOOL,
 } from "./tools.js";
 import type {
-  AutoCapability, CallToolOptions, ProviderConfig, RoutingPreset, ToolBinding, ToolkitConfig, ToolkitProfile,
+  AutoCapability, CallToolOptions, ProviderConfig, RoutingPreset, SearchItem, ToolBinding, ToolkitConfig, ToolkitLifecycle, ToolkitProfile,
 } from "./types.js";
 import type { UpstreamMcpProvider } from "./upstream.js";
 
@@ -51,6 +55,7 @@ export { autoCandidates, fetchCandidates, imageCandidates } from "./routes.js";
 export type { AutoCandidate, AutoFreshness, AutoMode, AutoQuality } from "./routes.js";
 
 export interface ToolkitOptions {
+  lifecycle?: ToolkitLifecycle;
   profile?: ToolkitProfile;
   routingPreset?: RoutingPreset;
   /** false turns the result cache off for this process, whatever the config says. */
@@ -87,14 +92,21 @@ export class SearchToolkit {
   private readonly inflight = new Map<string, Singleflight<unknown>>();
   private readonly fetchCoordinator: FetchCoordinator;
   private readonly allowanceReadAt = new Map<string, number>();
-  private readonly allowanceAbort = new AbortController();
-  private readonly secretCooldowns = new Map<string, { until: number; reason: string }>();
+  private readonly lifecycle: ToolkitLifecycle;
+  private readonly background = new AbortController();
+  private readonly workTracker = new BackgroundWorkTracker();
+  private readonly trackWork = (work: Promise<unknown>) => { this.workTracker.track(work, { critical: true }); };
+  private readonly secrets = new SecretCoordinator(SECRET_RESOLUTION_COOLDOWN_MS, this.trackWork);
+  private readonly cursors: FetchCursorStore;
+  private readonly pendingDiscovery = new Set<string>();
+  private readonly drifts = new Map<string, { provider: string; tool: string; capability: AutoCapability; until: number; error: string }>();
   private catalogGeneration = 0;
-  private closed = false;
+  private closing = false;
   private closePromise: Promise<void> | undefined;
 
   constructor(configPath?: string, options: ToolkitOptions = {}) {
     const loaded = loadConfigWithNotes(configPath);
+    this.lifecycle = options.lifecycle ?? "daemon";
     this.config = loaded.config;
     this.warnings.push(...loaded.notes);
     for (const provider of Object.values(this.config.providers)) {
@@ -121,10 +133,12 @@ export class SearchToolkit {
       news: (cache.newsTtlSeconds ?? 300) * 1000,
       fetch: (cache.fetchTtlSeconds ?? 1800) * 1000,
     };
+    this.cursors = new FetchCursorStore(this.rotation.stateDb());
     this.fetchCoordinator = new FetchCoordinator(
       this.cache,
       this.cacheTtl.fetch,
       (provider) => providerDefinitionFor(provider, this.config.providers[provider])?.routing?.cappedFetch === true,
+      { tracker: this.workTracker, cursors: this.cursors },
     );
   }
 
@@ -159,7 +173,7 @@ export class SearchToolkit {
     for (const managed of this.managementBindings()) this.bindings.set(managed.exposed.name, managed);
     this.catalogGeneration += 1;
     // Start stale background catalog refreshes only after initial registrations finish so fast refreshes cannot be overwritten.
-    for (const startRefresh of pendingRefreshes) startRefresh();
+    if (this.lifecycle === "daemon") for (const startRefresh of pendingRefreshes) startRefresh();
   }
 
   /**
@@ -171,64 +185,36 @@ export class SearchToolkit {
   async ensureProviderSecrets(name: string, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) throw abortError(signal.reason);
     const provider = this.config.providers[name];
-    if (!provider || !provider.enabled || !hasUnresolvedHushkeyRef(provider)) return;
-
-    const cooling = this.secretCooldowns.get(name);
-    if (cooling) {
-      const remainingMs = cooling.until - Date.now();
-      if (remainingMs > 0) {
-        throw new SecretUnavailableError(
-          `${name}: Hushkey secrets cooling down (${cooling.reason}; retry in ${Math.ceil(remainingMs / 1_000)}s)`,
-          remainingMs,
-        );
-      }
-      this.secretCooldowns.delete(name);
-    }
-
+    if (!provider?.enabled || (!hasUnresolvedHushkeyRef(provider) && !this.pendingDiscovery.has(name))) return;
     await this.withSingleflight(`secrets:${name}`, async (sharedSignal) => {
-      if (!hasUnresolvedHushkeyRef(provider)) return;
-      const recheck = this.secretCooldowns.get(name);
-      if (recheck) {
-        const remainingMs = recheck.until - Date.now();
-        if (remainingMs > 0) {
-          throw new SecretUnavailableError(
-            `${name}: Hushkey secrets cooling down (${recheck.reason}; retry in ${Math.ceil(remainingMs / 1_000)}s)`,
-            remainingMs,
-          );
+      if (hasUnresolvedHushkeyRef(provider)) {
+        try {
+          await this.secrets.ensureProviderSecrets(this.config, name, sharedSignal,
+            (id, key, ref) => this.rotation.associateKeyRef(id, key, ref));
+          this.rotation.adoptLegacyState({ [name]: provider.keys });
+        } catch (error) {
+          if (error instanceof SecretUnavailableError && this.secretCooldownUntil(name)) {
+            console.error(`Search Toolkit warning: ${name} Hushkey resolution failed (${cleanError(error)}); cooling down`);
+          }
+          throw error;
         }
-        this.secretCooldowns.delete(name);
       }
-      try {
-        await resolveConfigHushkeySecrets(this.config, { providers: [name] }, sharedSignal);
-        registerKnownSecrets(provider.keys);
-        this.updateResultSource(name, provider);
-        this.secretCooldowns.delete(name);
-      } catch (error) {
-        if (isAbortError(error, sharedSignal)) throw error;
-        const reason = cleanError(error);
-        this.secretCooldowns.set(name, {
-          until: Date.now() + SECRET_RESOLUTION_COOLDOWN_MS,
-          reason,
-        });
-        console.error(
-          `Search Toolkit warning: ${name} Hushkey resolution failed (${reason}); cooling down for ${Math.round(SECRET_RESOLUTION_COOLDOWN_MS / 1_000)}s`,
-        );
-        throw new SecretUnavailableError(
-          `${name}: Hushkey secrets temporarily unavailable (${reason})`,
-          SECRET_RESOLUTION_COOLDOWN_MS,
-        );
+      const upstream = this.upstreams.get(name);
+      if (upstream && this.pendingDiscovery.has(name)) {
+        const tools = await upstream.discover(sharedSignal);
+        if (sharedSignal.aborted || this.closing) throw abortError(sharedSignal.reason);
+        this.registerProvider(name, this.shapeBindings(provider, filterBindings(provider, upstream.bindingsFor(tools))));
+        this.catalog.set(name, integrationFingerprint(provider.integration), tools);
+        this.pendingDiscovery.delete(name);
+        this.catalogGeneration++;
+        for (const listener of this.listeners) listener();
       }
     }, signal);
   }
 
   private secretCooldownUntil(provider: string): number | undefined {
-    const entry = this.secretCooldowns.get(provider);
-    if (!entry) return undefined;
-    if (entry.until <= Date.now()) {
-      this.secretCooldowns.delete(provider);
-      return undefined;
-    }
-    return entry.until;
+    if (!hasUnresolvedHushkeyRef(this.config.providers[provider])) return undefined;
+    return this.secrets.cooldownUntil(this.config, provider);
   }
 
   private updateResultSource(name: string, config: ProviderConfig): void {
@@ -236,8 +222,6 @@ export class SearchToolkit {
     this.resultSources.set(name, cacheKey(name, {
       fingerprint,
       options: config.options,
-      credentials: config.keys.map((key) => (isUnresolvedSecretRef(key) ? key.trim() : keyFingerprint(key))),
-      scopes: config.keyMeta,
       policy: config.toolPolicy,
       paidTools: config.paidTools,
       tier: config.defaultTier,
@@ -263,6 +247,76 @@ export class SearchToolkit {
 
   get toolsGeneration(): number {
     return this.catalogGeneration;
+  }
+
+  get providerAvailability(): "ready" | "pending" | "unavailable" | "disabled" {
+    if (this.fullTools.size) return "ready";
+    for (const name of this.pendingDiscovery) {
+      if (hasUnresolvedHushkeyRef(this.config.providers[name]) || this.inflight.has(`secrets:${name}`)) return "pending";
+    }
+    return Object.values(this.config.providers).some((provider) => provider.enabled) ? "unavailable" : "disabled";
+  }
+
+  isDiscoveryPending(provider: string): boolean {
+    return this.pendingDiscovery.has(provider);
+  }
+
+  /** Only a requested, profile-visible tool may trigger discovery before tools/list knows its schema. */
+  pendingProviderForTool(name: string, profile?: ToolkitProfile): string | undefined {
+    if (profile === "lean" || (profile === "curated" && !CURATED_TOOL_NAMES.has(name))) return;
+    let provider: string | undefined;
+    for (const candidate of this.pendingDiscovery) {
+      if (name.startsWith(`${candidate}_`) && candidate.length > (provider?.length ?? 0)) provider = candidate;
+    }
+    if (!provider) return;
+    const config = this.config.providers[provider]!;
+    const upstream = name.slice(provider.length + 1);
+    const matches = (tool: string) => tool === name || sanitizeName(tool) === upstream;
+    const allow = config.toolPolicy?.allow;
+    if (!upstream || config.toolPolicy?.deny?.some(matches) || (allow && !allow.includes("*") && !allow.some(matches))) return;
+    return provider;
+  }
+
+  private async discoverNamedTool(name: string, args: Record<string, unknown>, options: CallToolOptions): Promise<void> {
+    const provider = this.pendingProviderForTool(name);
+    if (!provider) return;
+    // Check the requested name and supplied arguments before unlock, then check the actual schema after discovery.
+    if (options.allowTool && !options.allowTool({ name, inputSchema: { type: "object" } })) {
+      throw new Error(`Tool ${name} is not available for this token`);
+    }
+    options.assertEffectiveArguments?.(name, args);
+    await this.ensureProviderSecrets(provider, options.signal);
+  }
+
+  private async discoverAutoProviders(candidates: AutoCandidate[], capability: "search" | "fetch", options?: CallToolOptions): Promise<void> {
+    const attempted = new Set<string>();
+    let lastError: unknown;
+    for (const candidate of candidates) {
+      const provider = this.pendingProviderForTool(candidate.name);
+      if (!provider || attempted.has(provider)) continue;
+      const config = this.config.providers[provider]!;
+      if (!config.auto.includes(capability)) continue;
+      const def = providerDefinitionFor(provider, config);
+      const permitted = def?.routing?.allowedAutoTools;
+      if (permitted && !permitted[capability]?.includes(candidate.name)) continue;
+      if (def?.security?.requireExplicitAutoEntitlement && options?.allowTool
+        && !options.allowTool({ name: candidate.name, inputSchema: { type: "object" } })) continue;
+      try {
+        options?.assertEffectiveArguments?.(candidate.name, candidate.nativeArguments ?? {});
+      } catch (error) {
+        if (isArgumentDenial(error)) continue;
+        throw error;
+      }
+      attempted.add(provider);
+      try {
+        await this.ensureProviderSecrets(provider, options?.signal);
+      } catch (error) {
+        if (isAbortError(error, options?.signal)) throw error;
+        lastError = error;
+      }
+    }
+    if (lastError && !configuredRoutes({ config: this.config, bindings: this.bindings },
+      this.scopedCandidates(candidates, options), capability).length) throw lastError;
   }
 
   /** Subscribe to tool-catalog changes (an upstream's tools changed after a background refresh). */
@@ -306,18 +360,37 @@ export class SearchToolkit {
     arguments_: Record<string, unknown>,
     callOptions?: CallToolOptions,
   ): Promise<unknown> {
-    if (callOptions?.signal?.aborted) throw abortError(callOptions.signal.reason);
+    if (this.closing) throw new Error("SearchToolkit is closing");
+    const signal = callOptions?.signal ? AbortSignal.any([callOptions.signal, this.background.signal]) : this.background.signal;
+    if (signal.aborted) throw abortError(signal.reason);
+    return this.workTracker.track(this.dispatch(name, arguments_, { ...callOptions, signal }), { critical: true });
+  }
+
+  private async dispatch(name: string, arguments_: Record<string, unknown>, callOptions: CallToolOptions): Promise<unknown> {
+    if (!this.bindings.has(name)) await this.discoverNamedTool(name, arguments_, callOptions);
     const binding = this.bindings.get(name);
     if (!binding) throw new Error(`Unknown Search Toolkit tool: ${name}`);
+    if (callOptions.allowTool && !callOptions.allowTool(binding.exposed)) throw new Error(`Tool ${name} is not available for this token`);
     const input = (name === AUTO_TOOL.name || name === IMAGES_TOOL.name) && typeof arguments_?.query === "string"
       ? { ...arguments_, query: arguments_.query.trim() }
       : arguments_;
+    if (name === FETCH_TOOL.name && (input.url === undefined) === (input.urls === undefined)) {
+      throw new InvalidRequestError("fetch_auto accepts either url or urls, not both");
+    }
+    if (name === IMAGES_TOOL.name && (input.query === undefined) === (input.imageUrl === undefined)) {
+      throw new InvalidRequestError("Invalid arguments for search_images: provide either query or imageUrl, not both");
+    }
     const args = await this.validateArguments(binding.exposed, input);
     if (name === AUTO_TOOL.name) return this.callAuto(args, callOptions);
     if (name === FETCH_TOOL.name) return this.callFetch(args, callOptions);
     this.assertEffectiveArguments(binding.exposed, args, callOptions);
     if (name === IMAGES_TOOL.name) return this.callImageSearch(args, callOptions);
-    if (name === GATEWAY_LIST_TOOL.name) return this.gatewayList(args, callOptions?.allowTool);
+    if (name === GATEWAY_LIST_TOOL.name) {
+      if (typeof args.provider === "string" && this.pendingDiscovery.has(args.provider)) {
+        await this.ensureProviderSecrets(args.provider, callOptions.signal);
+      }
+      return this.gatewayList(args, callOptions.allowTool);
+    }
     if (name === GATEWAY_CALL_TOOL.name) return this.gatewayCall(args, callOptions);
     if (name === PROBE_TOOL.name) return this.probe(args, callOptions);
     if (name === STATUS_TOOL.name) {
@@ -343,16 +416,13 @@ export class SearchToolkit {
       return binding.call(args, routeCallOptions(this.config, binding, signal));
     }
     // A Grok multi-agent answer costs dollars; asking the same question again within minutes reuses it.
-    if (hasUnresolvedHushkeyRef(config)) {
-      await this.ensureProviderSecrets(binding.provider, signal);
-    }
     const key = cacheKey(binding.exposed.name, {
       source: this.resultSources.get(binding.provider),
       args: { ...args, query: typeof args.query === "string" ? args.query.trim() : args.query },
     });
     const hit = this.fromCache(key);
     if (hit) return hit;
-    return this.withSingleflight(key, async (sharedSignal) => {
+    return this.withSingleflight(`direct:${key}`, async (sharedSignal) => {
       const recheck = this.fromCache(key);
       if (recheck) return recheck;
       const output = await binding.call(args, routeCallOptions(this.config, binding, sharedSignal));
@@ -383,7 +453,8 @@ export class SearchToolkit {
       try {
         const factory = await this.getValidatorFactory();
         validator = factory.getValidator(tool.inputSchema as Parameters<AjvJsonSchemaValidator["getValidator"]>[0]);
-      } catch {
+      } catch (error) {
+        if (MANAGEMENT_TOOL_NAMES.has(tool.name)) throw error;
         validator = null;
       }
       this.validators.set(tool.name, validator);
@@ -407,14 +478,17 @@ export class SearchToolkit {
   }
 
   close(): Promise<void> {
-    this.closed = true;
+    this.closing = true;
     this.closePromise ??= (async () => {
       this.listeners.clear();
-      this.allowanceAbort.abort();
+      this.background.abort();
+      this.secrets.invalidate();
+      await this.workTracker.drain(5_000);
       await Promise.allSettled(Array.from(this.upstreams.values(), (provider) => provider.close()));
       this.catalog.close();
-      this.rotation.close();
+      this.cursors.close();
       this.cache?.close();
+      this.rotation.close();
     })();
     return this.closePromise;
   }
@@ -433,24 +507,44 @@ export class SearchToolkit {
       routingPolicy: this.effectiveRoutingPolicy(scope),
       rotation: this.rotation,
       cache: this.cache,
-      warnings: this.warnings,
+      warnings: [
+        ...this.warnings,
+        ...[...this.drifts.values()].filter(({ until }) => until > Date.now())
+          .map(({ tool, error }) => `${tool}: adapter_contract (${error})`),
+        ...[...this.pendingDiscovery].map((name) => {
+          const refs = this.config.providers[name]?.keys.filter(isUnresolvedSecretRef) ?? [];
+          return `${name}: MCP catalog discovery pending Hushkey unlock (${refs.join(", ")})`;
+        }),
+      ],
+      pendingDiscovery: [...this.pendingDiscovery],
+      secretCooldownUntil: (name) => this.secretCooldownUntil(name),
+      adapterContractDrifts: [...this.drifts.values()].filter((entry) => entry.until > Date.now()),
       listTools: (profile) => this.listTools(profile),
     }, verbose, scope);
   }
 
-  private routingContext(): RoutingContext {
+  private routingContext(policy = this.routingPolicy): RoutingContext {
     return {
       config: this.config,
       rotation: this.rotation,
       bindings: this.bindings,
       noteOutcome: (provider, failed, capability, cooldownMs, latencyMs) =>
         this.noteOutcome(provider, failed, capability, cooldownMs, latencyMs),
-      noteLatency: (provider, elapsedMs, capability) => {
+      prepareProviderSecrets: (provider, signal) => this.ensureProviderSecrets(provider, signal),
+      trackWork: this.trackWork,
+      allowancePolicy: policy.allowancePolicy,
+      noteHedgeLoss: (provider, capability, elapsedMs, threshold) => {
         try {
-          this.rotation.recordProviderLatency(provider, elapsedMs, capability, { floorExisting: true });
-        } catch {
-          // Provider health is advisory.
+          this.rotation.recordHedgeLoss(provider, capability, elapsedMs, threshold);
+        } catch (error) {
+          this.warnings.push(`${provider} hedge health update: ${cleanError(error)}`);
         }
+      },
+      contractDrift: (provider, tool, capability) =>
+        (this.drifts.get(`${provider}:${tool}:${capability}`)?.until ?? 0) > Date.now(),
+      noteAdapterContractDrift: (provider, tool, capability, error) => {
+        const key = `${provider}:${tool}:${capability}`;
+        this.drifts.set(key, { provider, tool, capability, until: Date.now() + 300_000, error: cleanError(error) });
       },
       secretCooldownUntil: (provider) => this.secretCooldownUntil(provider),
     };
@@ -482,7 +576,11 @@ export class SearchToolkit {
           pendingRefreshes.push(() => this.refreshCatalog(name, config, provider, fingerprint, known));
         }
       } else {
-        tools = await provider.discover();
+        if (hasUnresolvedHushkeyRef(config)) {
+          this.pendingDiscovery.add(name);
+          return { shaped: [], full: [] };
+        }
+        tools = await provider.discover(this.background.signal);
         this.catalog.set(name, fingerprint, tools);
       }
       bindings = provider.bindingsFor(tools);
@@ -525,8 +623,8 @@ export class SearchToolkit {
   }
 
   private refreshCatalog(name: string, config: ProviderConfig, provider: UpstreamMcpProvider, fingerprint: string, known: string): void {
-    void provider.discover().then((tools) => {
-      if (this.closed) return;
+    this.workTracker.track(provider.discover(this.background.signal).then((tools) => {
+      if (this.closing) return;
       this.catalog.set(name, fingerprint, tools);
       if (toolsFingerprint(tools) === known) return;
       try {
@@ -537,20 +635,13 @@ export class SearchToolkit {
         this.warnings.push(`${name} catalog refresh: ${cleanError(error)}`);
       }
     }).catch((error) => {
-      if (!this.closed) this.warnings.push(`${name} catalog refresh: ${cleanError(error)}`);
-    });
+      if (!this.closing) this.warnings.push(`${name} catalog refresh: ${cleanError(error)}`);
+    }));
   }
 
   private managementBindings(): ToolBinding[] {
-    return [
-      binding(STATUS_TOOL, async (args) => result(this.status(args.verbose === true))),
-      binding(AUTO_TOOL, async (args, opts) => this.callAuto(args, opts?.signal ? { signal: opts.signal } : undefined)),
-      binding(IMAGES_TOOL, async (args, opts) => this.callImageSearch(args, opts)),
-      binding(FETCH_TOOL, async (args, opts) => this.callFetch(args, opts?.signal ? { signal: opts.signal } : undefined)),
-      binding(PROBE_TOOL, async (args, opts) => this.probe(args, opts?.signal ? { signal: opts.signal } : undefined)),
-      binding(GATEWAY_LIST_TOOL, async (args) => this.gatewayList(args)),
-      binding(GATEWAY_CALL_TOOL, async (args, opts) => this.gatewayCall(args, opts?.signal ? { signal: opts.signal } : undefined)),
-    ];
+    return [STATUS_TOOL, AUTO_TOOL, IMAGES_TOOL, FETCH_TOOL, PROBE_TOOL, GATEWAY_LIST_TOOL, GATEWAY_CALL_TOOL]
+      .map((tool) => binding(tool, (args, opts) => this.callTool(tool.name, args, opts)));
   }
 
   private async withSingleflight<T>(
@@ -563,7 +654,7 @@ export class SearchToolkit {
     if (!entry) {
       const created = new Singleflight(work, () => {
         if (this.inflight.get(key) === created) this.inflight.delete(key);
-      });
+      }, this.trackWork);
       this.inflight.set(key, created);
       entry = created;
     }
@@ -586,7 +677,7 @@ export class SearchToolkit {
         const args = adaptCandidateArguments(binding.exposed, candidate.nativeArguments ?? {});
         try { this.assertEffectiveArguments(binding.exposed, args, options); }
         catch (error) {
-          if (error instanceof Error && /not allowed for this token/i.test(error.message)) return false;
+          if (isArgumentDenial(error)) return false;
           throw error;
         }
       }
@@ -601,7 +692,7 @@ export class SearchToolkit {
 
   /** Never block a search on a billing API or touch a provider that cannot run the task. */
   private updateAllowances(candidates: AutoCandidate[], capability: AutoCapability): void {
-    if (this.closed || !this.config.routing?.refreshAllowances) return;
+    if (this.closing || this.lifecycle === "oneshot" || !this.config.routing?.refreshAllowances) return;
     for (const entry of configuredRoutes(this.routingContext(), candidates.filter((c) => c.peer), capability)) {
       const name = entry.binding.provider;
       const config = this.config.providers[name];
@@ -618,9 +709,9 @@ export class SearchToolkit {
       const last = Math.max(this.allowanceReadAt.get(id) ?? 0, Number(state.keys[slot]?.status.quota_checked_at ?? 0));
       if (now - last < interval) continue;
       this.allowanceReadAt.set(id, now);
-      const signal = this.allowanceAbort.signal;
+      const signal = this.background.signal;
       const legacyMonidCli = resolveHushkeyCli(this.config);
-      void readQuota(name, config, this.rotation, {
+      this.workTracker.track(readQuota(name, config, this.rotation, {
         slot,
         signal,
         maxAgeMs: interval,
@@ -632,8 +723,33 @@ export class SearchToolkit {
           if (!signal.aborted && rows.some((r) => !r.ok)) this.warnings.push(`${name}: allowance refresh unavailable`);
         }).catch((error: unknown) => {
           if (!signal.aborted) this.warnings.push(`${name}: ${cleanError(error)}`);
-        });
+        }));
     }
+  }
+
+  private async cachedRetrieval(
+    key: string, ttl: number, preset: RoutingPreset, noCache: boolean, allowStale: boolean,
+    signal: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<unknown>,
+  ): Promise<unknown> {
+    const hit = noCache ? undefined : this.fromCache(key, preset, ttl);
+    if (hit) return hit;
+    const result = await this.withSingleflight(`${noCache ? "live" : "read"}:${key}`, async (sharedSignal) => {
+      if (sharedSignal.aborted) throw abortError(sharedSignal.reason);
+      try {
+        const output = await work(sharedSignal);
+        const check = (output as { structuredContent?: { searchAuto?: { crossCheck?: { status?: string } } } })
+          ?.structuredContent?.searchAuto?.crossCheck;
+        if (noCache || sharedSignal.aborted || (check && check.status !== "complete")) return output;
+        return this.remember(key, output, ttl);
+      } catch (error) {
+        if (allowStale && !noCache && ttl > 0 && canUseStale(error, sharedSignal)) {
+          const old = this.cache?.getStale(key);
+          if (old?.stale) return updateAutoMetadata(markCached(old.value, old.ageMs, preset), { stale: true });
+        }
+        throw error;
+      }
+    }, signal);
+    return updateAutoMetadata(result, { preset: preset === "balanced" ? undefined : preset });
   }
 
   private async callAuto(args: Record<string, unknown>, callOptions?: CallToolOptions): Promise<unknown> {
@@ -677,9 +793,16 @@ export class SearchToolkit {
       }),
       ...(effectiveFreshness ? { freshness: effectiveFreshness } : {}),
     }, callOptions);
-    const candidates = this.scopedCandidates(autoCandidates(mode, quality, args, keylessRoutes(this.config, "search"), policy.keylessPolicy), callOptions);
-    const buildCacheKey = () => cacheKey("search_auto:v6", {
-      sources: this.cacheSources(candidates, "search"),
+    const diagnostics = createSearchCandidateDiagnostics();
+    const routes = autoCandidates(mode, quality, args, keylessRoutes(this.config, "search"), policy.keylessPolicy, diagnostics);
+    if (this.pendingDiscovery.size) await this.discoverAutoProviders(routes, "search", callOptions);
+    const candidates = this.scopedCandidates(routes, callOptions);
+    const sources = this.cacheSources(candidates, "search");
+    if (!sources.length && (diagnostics.queryTooLong || diagnostics.droppedByQueryLimit.some(({ name }) => this.bindings.has(name)))) {
+      throw new InvalidRequestError("query_too_long: shorten the query or split it into separate searches.");
+    }
+    const key = cacheKey("search_auto:v7", {
+      sources, language: args.language,
       query,
       mode,
       quality,
@@ -693,21 +816,18 @@ export class SearchToolkit {
       maximumNumberOfTokens: mode === "context" ? args.maximumNumberOfTokens : undefined,
       crossCheck: wantsCrossCheck && mode !== "context",
     });
-    const key = buildCacheKey();
     const ttl = mode === "current" ? this.cacheTtl.news : this.cacheTtl.search;
-    const hit = this.fromCache(key, policy.preset, ttl);
-    if (hit) return hit;
-
-    const answer = await this.withSingleflight(key, async (sharedSignal) => {
-      const recheck = this.fromCache(buildCacheKey(), policy.preset, ttl);
-      if (recheck) return recheck;
+    const answer = await this.cachedRetrieval(key, ttl, policy.preset, args.noCache === true, mode !== "current", signal, async (sharedSignal) => {
       const hasDomainFilter = includeDomains.length > 0 || excludeDomains.length > 0;
       this.updateAllowances(candidates, "search");
       const phrases = mode === "exact" ? quotedPhrases(query) : [];
       const transform = (output: unknown, provider: string): unknown => {
-        const filtered = hasDomainFilter ? filterOutputByDomains(output, includeDomains, excludeDomains) : output;
+        const defer = { renderContent: false };
+        const filtered = hasDomainFilter ? filterOutputByDomains(output, includeDomains, excludeDomains, defer) : output;
         const requireMatch = providerDefinitionFor(provider, this.config.providers[provider])?.routing?.requireExactQuoteMatch === true;
-        return phrases.length || window ? assessSearchScope(filtered, phrases, window, requireMatch) : filtered;
+        const scoped = phrases.length || window ? assessSearchScope(filtered, phrases, window, requireMatch, defer) : filtered;
+        const items = itemsOf(scoped) as SearchItem[] | undefined;
+        return mode !== "exact" && items?.length ? replaceStructuredItems(scoped, foldNearDuplicates(items), defer) : scoped;
       };
       const spec: ChainSpec = {
         tool: "search_auto",
@@ -716,24 +836,25 @@ export class SearchToolkit {
         hedgeAfterMs: policy.searchHedgeMs,
         meta: {
           mode, quality, ...(policy.preset !== "balanced" ? { preset: policy.preset } : {}),
+          ...(args.mode === undefined ? { modeInferred: true } : {}),
           ...(effectiveFreshness ? { freshness: effectiveFreshness } : {}),
         },
         emptyError: `No automatic provider is available for mode ${mode}`,
         usable: mode === "context" ? hasContextContent : hasCitableSearchItems,
-        ...(hasDomainFilter || phrases.length || window ? { transform } : {}),
+        transform,
       };
-      const ctx = this.routingContext();
+      const ctx = this.routingContext(policy);
       let remaining = candidates;
       let history: ChainHistory | undefined;
       if (wantsCrossCheck && mode !== "context") {
         const checked = await crossCheck(ctx, candidates, spec, limit, maxCharsPerItem, query, sharedSignal);
         if (checked) {
-          if (checked.output) return checked.summary.status === "complete" ? this.remember(buildCacheKey(), checked.output, ttl) : checked.output;
+          if (checked.output) return checked.output;
           if (checked.fatalError) throw checked.fatalError;
           // Both sides were unusable. Spend the remaining attempt on a different provider.
-          const tried = new Set(checked.attempts.map((attempt) => searchIndex(attempt.tool, attempt.provider)));
+          const tried = new Set(checked.attempts.map((attempt) => searchIndex(attempt.tool, attempt.provider, this.config)));
           remaining = candidates.filter((candidate) =>
-            !tried.has(searchIndex(candidate.name, this.bindings.get(candidate.name)?.provider ?? "")));
+            !tried.has(searchIndex(candidate.name, this.bindings.get(candidate.name)?.provider ?? "", this.config)));
           spec.meta.crossCheck = checked.summary;
           history = checked;
         } else spec.meta.crossCheck = { routes: [], status: "unavailable", corroborated: 0 };
@@ -742,9 +863,13 @@ export class SearchToolkit {
       // Context mode keeps full passages unless maxCharsPerResult was explicitly given, while still capping item count.
       const capChars = mode === "context" ? explicitMaxChars : maxCharsPerItem;
       const rendered = capSearchOutput(output, capChars, limit, query);
-      return wantsCrossCheck && mode !== "context" ? rendered : this.remember(buildCacheKey(), rendered, ttl);
-    }, signal);
-    return updateAutoMetadata(answer, { preset: policy.preset === "balanced" ? undefined : policy.preset });
+      if (hasDomainFilter && !itemsOf(rendered)?.length && !hasContextContent(rendered)) {
+        return updateAutoMetadata(rendered, { diagnostic: "filtered_empty", summaryNote: "No results matched the domain filters. Try a broader domain or path." });
+      }
+      return rendered;
+    });
+    // An explicit mode and the same inferred mode share the read, but each caller gets its own route header.
+    return updateAutoMetadata(answer, { modeInferred: args.mode === undefined ? true : undefined });
   }
 
   private async callImageSearch(args: Record<string, unknown>, options?: CallToolOptions): Promise<unknown> {
@@ -772,8 +897,10 @@ export class SearchToolkit {
         throw new InvalidRequestError("Invalid arguments for search_images: imageUrl must not contain embedded credentials");
       }
     }
-    const candidates = this.scopedCandidates(imageCandidates(args, keylessRoutes(this.config, "images")), options);
-    const buildImageKey = () => cacheKey("search_images:v3", {
+    const policy = this.effectiveRoutingPolicy(options);
+    const candidates = this.scopedCandidates(imageCandidates(args, keylessRoutes(this.config, "images"), policy.keylessPolicy), options);
+    const key = cacheKey("search_images:v4", {
+      keylessPolicy: policy.keylessPolicy,
       sources: this.cacheSources(candidates, "images"),
       query: imageUrl ? undefined : query,
       imageUrl: imageUrl || undefined,
@@ -781,13 +908,8 @@ export class SearchToolkit {
       language: args.language,
       safesearch: args.safesearch,
     });
-    const key = buildImageKey();
-    const hit = this.fromCache(key);
-    if (hit) return hit;
-    return this.withSingleflight(key, async (sharedSignal) => {
-      const recheck = this.fromCache(buildImageKey());
-      if (recheck) return recheck;
-      const output = await runChain(this.routingContext(), candidates, {
+    return this.cachedRetrieval(key, this.cacheTtl.search, policy.preset, args.noCache === true, true, signal, async (sharedSignal) => {
+      const output = await runChain(this.routingContext(policy), candidates, {
         tool: "search_images",
         capability: "images",
         maxProviders: 2,
@@ -795,8 +917,8 @@ export class SearchToolkit {
         emptyError: "No automatic image-search provider is available",
         usable: hasCitableImageItems,
       }, undefined, sharedSignal);
-      return this.remember(buildImageKey(), capSearchOutput(output, undefined, Number(args.limit ?? 10), query), this.cacheTtl.search);
-    }, signal);
+      return capSearchOutput(output, undefined, Number(args.limit ?? 10), query);
+    });
   }
 
   private async callFetch(args: Record<string, unknown>, callOptions?: CallToolOptions): Promise<unknown> {
@@ -807,22 +929,46 @@ export class SearchToolkit {
     const quality: AutoQuality = args.quality === "max" || args.quality === "balanced"
       ? args.quality
       : policy.defaultFetchQuality;
-    this.assertEffectiveArguments(FETCH_TOOL, { ...args, quality }, callOptions);
     const maxChars = typeof args.maxChars === "number" ? args.maxChars : 12_000;
-    const offset = typeof args.offset === "number" && args.offset > 0 ? Math.floor(args.offset) : 0;
-    if (!Number.isSafeInteger(offset + maxChars + 1)) {
-      throw new InvalidRequestError("fetch_auto offset is too large for the requested page");
+    const outline = args.view === "outline";
+    const find = typeof args.find === "string" ? args.find.trim() : undefined;
+    const requested = typeof args.section === "string" ? args.section.trim() : undefined;
+    const paging = args.offset !== undefined || args.continuation !== undefined || args.cursor !== undefined;
+    if (urls.length > 1 && paging) throw new InvalidRequestError("fetch_auto offset, continuation and cursor require one URL");
+    if (outline && (requested || find || paging)) throw new InvalidRequestError("outline cannot be combined with section, find, offset, continuation or cursor");
+    if (find && (requested || paging)) throw new InvalidRequestError("find cannot be combined with section or pagination");
+    if (args.cursor !== undefined && (args.offset !== undefined || args.continuation !== undefined)) {
+      throw new InvalidRequestError("cursor cannot be combined with offset or continuation");
     }
-    const section = typeof args.section === "string" && args.section.trim() ? args.section.trim() : undefined;
-    if (args.continuation !== undefined && (urls.length !== 1 || !offset)) {
-      throw new InvalidRequestError("fetch_auto continuation requires one URL and a positive offset");
-    }
-    const truncateOpts: TruncateOptions = {
-      ...(offset > 0 ? { offset } : {}),
-      ...(section ? { section } : {}),
-      ...(typeof args.continuation === "string" ? { continuation: args.continuation } : {}),
+    const cursorAuth = {
+      principalScope: callOptions?.principalScope ?? (callOptions?.isOwner === false ? "client" : "local"),
+      policyDigest: cacheKey("cursor", {
+        policy: callOptions?.policyDigest, preset: policy.preset, quality, includeLinks: args.includeLinks === true,
+        profile: callOptions?.profile ?? this.profile,
+      }),
     };
+    const fetchPolicy = { ...policy, cursorAuth };
+    const cursor = typeof args.cursor === "string" ? this.cursors.resolve(args.cursor, { ...cursorAuth, url: urls[0] }) : undefined;
+    if (args.cursor && (!cursor || (requested && cursor.section !== requested))) {
+      throw new InvalidRequestError("Invalid or expired cursor for this URL or policy. Restart without cursor.");
+    }
+    const offset = cursor?.nextOffset ?? Number(args.offset ?? 0);
+    const section = cursor?.section ?? requested;
+    const continuation = cursor?.revision ?? (typeof args.continuation === "string" ? args.continuation : undefined);
+    if (!Number.isSafeInteger(offset + maxChars + 1)) throw new InvalidRequestError("fetch_auto offset is too large for the requested page");
+    if (continuation && !offset) throw new InvalidRequestError("fetch_auto continuation requires one URL and a positive offset");
+    const truncateOpts: TruncateOptions = {
+      view: outline ? "outline" : "content", includeLinks: args.includeLinks === true, noCache: args.noCache === true,
+      ...(find ? { find } : {}), ...(offset > 0 ? { offset } : {}), ...(section ? { section } : {}),
+      ...(continuation ? { continuation } : {}),
+    };
+    this.assertEffectiveArguments(FETCH_TOOL, { ...args, ...truncateOpts, offset, quality, maxChars }, callOptions);
+    const requestBudget = fetchBudget(maxChars, truncateOpts);
     const keyless = keylessRoutes(this.config, "fetch");
+    if (this.pendingDiscovery.size) {
+      const routes = urls.flatMap((url) => fetchCandidates(quality, { url, maxChars: requestBudget }, keyless, policy.keylessPolicy));
+      await this.discoverAutoProviders(routes, "fetch", callOptions);
+    }
     const readers = (url: string, maxChars: number) => this.scopedCandidates(
       fetchCandidates(quality, { url, maxChars }, keyless, policy.keylessPolicy), callOptions,
     );
@@ -835,7 +981,7 @@ export class SearchToolkit {
       (requestChars, sharedSignal) => {
         const candidates = readers(url, requestChars);
         this.updateAllowances(candidates, "fetch");
-        return runChain(this.routingContext(), candidates, {
+        return runChain(this.routingContext(policy), candidates, {
           tool: "fetch_auto",
           capability: "fetch",
           maxProviders: 3,
@@ -848,19 +994,18 @@ export class SearchToolkit {
         }, undefined, sharedSignal);
       },
       signal,
-      { ...policy, getSources: () => this.cacheSources(readers(url, budgetChars), "fetch") },
+      { ...fetchPolicy, sources: this.cacheSources(readers(url, requestBudget), "fetch") },
     );
     if (urls.length === 1) {
       return runSingle(urls[0] as string, maxChars, false);
     }
-    const perUrlChars = Math.floor(maxChars / urls.length);
     const canRunArgs = callOptions?.assertEffectiveArguments
       ? (binding: ToolBinding, effectiveArgs: Record<string, unknown>): boolean => {
           try {
             this.assertEffectiveArguments(binding.exposed, effectiveArgs, callOptions);
             return true;
           } catch (error) {
-            if (error instanceof Error && /not allowed for this token/i.test(error.message)) return false;
+            if (isArgumentDenial(error)) return false;
             throw error;
           }
         }
@@ -868,7 +1013,7 @@ export class SearchToolkit {
     const settled = await this.fetchCoordinator.fetchBatchUrls(
       urls,
       quality,
-      perUrlChars,
+      maxChars,
       truncateOpts,
       (uncachedUrls, requestChars, batchSignal) => {
         // Keep readers allowed by allowTool (per-URL and batch argument policies are enforced by canRunArgs below).
@@ -884,7 +1029,7 @@ export class SearchToolkit {
         );
         this.updateAllowances(batchCandidates, "fetch");
         return runBatchFetchChain(
-          this.routingContext(),
+          this.routingContext(policy),
           uncachedUrls,
           batchCandidates,
           {
@@ -908,8 +1053,8 @@ export class SearchToolkit {
       },
       signal,
       {
-        ...policy,
-        sourcesForUrl: (url) => this.cacheSources(readers(url, perUrlChars), "fetch"),
+        ...fetchPolicy,
+        sourcesForUrl: (url) => this.cacheSources(readers(url, requestBudget), "fetch"),
       },
     );
     if (signal?.aborted) throw abortError(signal.reason);
@@ -943,36 +1088,47 @@ export class SearchToolkit {
     }
   }
 
+  listProviderToolsStructured(provider?: string, allowTool?: (tool: Tool) => boolean): Tool[] {
+    return Array.from(this.bindings.values())
+      .filter(({ exposed, provider: owner }) => !MANAGEMENT_TOOL_NAMES.has(exposed.name)
+        && (!provider || owner === provider) && (!allowTool || allowTool(exposed)))
+      .map(({ exposed }) => this.fullTools.get(exposed.name) ?? exposed);
+  }
+
   private gatewayList(args: Record<string, unknown>, allowTool?: (tool: Tool) => boolean): unknown {
-    const name = typeof args.name === "string" ? args.name : undefined;
-    if (name) {
-      const tool = this.fullTools.get(name);
-      if (!tool || MANAGEMENT_TOOL_NAMES.has(name) || (allowTool && !allowTool(tool))) {
-        throw new Error(`Unknown provider tool: ${name}`);
-      }
-      return result({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema, annotations: tool.annotations });
-    }
     const provider = typeof args.provider === "string" ? args.provider : undefined;
-    const rows = Array.from(this.bindings.values())
-      .filter((item) => !MANAGEMENT_TOOL_NAMES.has(item.exposed.name)
-        && (!provider || item.provider === provider)
-        && (!allowTool || allowTool(item.exposed)))
-      .map((item) => {
-        const full = this.fullTools.get(item.exposed.name) ?? item.exposed;
-        const kind = full.annotations?.readOnlyHint === true ? "read" : "action";
-        return `${item.exposed.name} [${kind}] ${firstSentence(full.description ?? "", 110)}`;
-      });
+    const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
+    const tools = this.listProviderToolsStructured(provider, allowTool)
+      .filter((tool) => !query || `${tool.name} ${tool.description ?? ""}`.toLowerCase().includes(query));
+    const describe = (name: string) => {
+      const tool = tools.find((candidate) => candidate.name === name);
+      if (!tool) throw unknownProviderTool(name, tools);
+      return { name: tool.name, description: tool.description, inputSchema: tool.inputSchema, annotations: tool.annotations };
+    };
+    if (args.name && args.names) throw new InvalidRequestError("Choose name or names");
+    if (typeof args.name === "string") return result(describe(args.name));
+    if (Array.isArray(args.names)) return result({ tools: args.names.map(describe) });
+    const rows = tools.map((tool) => {
+      const kind = tool.annotations?.readOnlyHint === true ? "read" : "action";
+      const required = new Set(tool.inputSchema.required ?? []);
+      const params = [...required, ...Object.keys(tool.inputSchema.properties ?? {}).filter((name) => !required.has(name))]
+        .map((name) => name + (required.has(name) ? "*" : "?")).join(", ");
+      // The existing CLI reads the first whitespace-delimited field for provider-only listings.
+      const signature = provider && !query ? `${tool.name} [${kind}] (${params})` : `${tool.name}(${params}) [${kind}]`;
+      return `${signature} ${firstSentence(tool.description ?? "", 110)}`;
+    });
     return { content: [{ type: "text", text: rows.length ? rows.join("\n") : "No provider tools match." }] };
   }
 
-  private async gatewayCall(args: Record<string, unknown>, callOptions?: CallToolOptions): Promise<unknown> {
+  private async gatewayCall(args: Record<string, unknown>, callOptions: CallToolOptions): Promise<unknown> {
     const name = String(args.name ?? "");
+    const inner = args.arguments && typeof args.arguments === "object" ? args.arguments as Record<string, unknown> : {};
+    if (!this.bindings.has(name)) await this.discoverNamedTool(name, inner, callOptions);
     const target = this.bindings.get(name);
-    if (!target || MANAGEMENT_TOOL_NAMES.has(name)) throw new Error(`Unknown provider tool: ${name}`);
+    if (!target || MANAGEMENT_TOOL_NAMES.has(name)) throw unknownProviderTool(name, this.listProviderToolsStructured(undefined, callOptions?.allowTool));
     if (callOptions?.allowTool && !callOptions.allowTool(target.exposed)) {
       throw new Error(`Tool ${name} is not available for this token`);
     }
-    const inner = args.arguments && typeof args.arguments === "object" ? args.arguments as Record<string, unknown> : {};
     const effective = await this.validateArguments(target.exposed, inner);
     this.assertEffectiveArguments(target.exposed, effective, callOptions);
     return this.invokeBinding(target, effective, callOptions?.signal);
@@ -990,6 +1146,33 @@ export class SearchToolkit {
       poolStatus: (provider, config, verbose, isOwner) => poolStatus(this.rotation, provider, config, verbose, isOwner),
     }, args, scope);
   }
+}
+
+function isArgumentDenial(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const { code, kind, policyDenied, name } = error as { code?: unknown; kind?: unknown; policyDenied?: unknown; name?: unknown };
+  return policyDenied === true || [code, kind, name].some((value) => typeof value === "string"
+    && /^(?:policy_block|policy_denied|argument_not_allowed|argument_policy_denied|ArgumentPolicyError|ArgumentPolicyDeniedError)$/i.test(value))
+    || (error instanceof Error && /not allowed for this token/i.test(error.message));
+}
+
+function unknownProviderTool(name: string, tools: Tool[]): Error {
+  const distance = (candidate: string) => {
+    const row = Array.from({ length: candidate.length + 1 }, (_, i) => i);
+    for (const ch of name.toLowerCase().slice(0, 128)) {
+      let prev = row[0]!;
+      row[0] = prev + 1;
+      for (let i = 1; i < row.length; i++) {
+        const old = row[i]!;
+        row[i] = Math.min(old + 1, row[i - 1]! + 1, prev + Number(ch !== candidate[i - 1]));
+        prev = old;
+      }
+    }
+    return row.at(-1)!;
+  };
+  const similar = tools.map((tool) => ({ name: tool.name, score: distance(tool.name) }))
+    .sort((a, b) => a.score - b.score).slice(0, 3).map((tool) => tool.name);
+  return new Error(`Unknown provider tool: ${name}${similar.length ? `. Did you mean ${similar.join(", ")}?` : ""}`);
 }
 
 function profileFromEnv(): ToolkitProfile | undefined {

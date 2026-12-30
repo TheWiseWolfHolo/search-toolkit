@@ -1,10 +1,14 @@
 {
   "version": 2,
   "statePath": "C:/Users/you/.config/search-toolkit/state.db",
-  "profile": "full",
-  "routing": { "preset": "quality", "refreshAllowances": true },
+  "profile": "curated",
+  "routing": { "preset": "balanced", "refreshAllowances": false },
   "shaping": { "maxDescriptionChars": 700, "maxParamDescriptionChars": 220 },
-  "secrets": { "hushkeyMode": "auto" },
+  "cache": { "enabled": true },
+  "secrets": {
+    "hushkeyMode": "auto",
+    "hushkeyCli": "/absolute/path/to/hushkey/dist/src/cli.js"
+  },
   "providers": {
     "keenable": {
       "enabled": false,
@@ -16,30 +20,30 @@
       "integration": { "kind": "rest", "adapter": "keenable" }
     },
     "exa": {
-      "enabled": true,
+      "enabled": false,
       "auto": ["search", "fetch"],
-      "keys": ["replace-me"],
+      "keys": ["env:EXA_API_KEY"],
       "integration": { "kind": "rest", "adapter": "exa" }
     },
     "tavily": {
-      "enabled": true,
+      "enabled": false,
       "auto": ["search", "fetch"],
       "defaultTier": "free",
-      "keys": ["replace-me"],
+      "keys": ["env:TAVILY_API_KEY"],
       "integration": { "kind": "rest", "adapter": "tavily" }
     },
     "firecrawl": {
-      "enabled": true,
+      "enabled": false,
       "auto": ["fetch"],
       "strategy": "drain",
       "defaultTier": "paid",
-      "keys": ["replace-me"],
+      "keys": ["env:FIRECRAWL_API_KEY"],
       "integration": { "kind": "rest", "adapter": "firecrawl" }
     },
     "linkup": {
-      "enabled": true,
+      "enabled": false,
       "auto": ["fetch"],
-      "keys": ["replace-me"],
+      "keys": ["env:LINKUP_API_KEY"],
       "integration": { "kind": "rest", "adapter": "linkup" }
     },
     "perplexity": {
@@ -86,10 +90,10 @@
       "toolPolicy": { "allow": ["firecrawl_scrape", "firecrawl_parse"] }
     },
     "anysearch": {
-      "enabled": true,
+      "enabled": false,
       "auto": [],
       "strategy": "sticky",
-      "keys": ["replace-me"],
+      "keys": ["env:ANYSEARCH_API_KEY"],
       "integration": {
         "kind": "remote_mcp",
         "url": "https://api.anysearch.com/mcp",
@@ -102,58 +106,58 @@
       }
     },
     "querit": {
-      "enabled": true,
+      "enabled": false,
       "auto": [],
-      "keys": ["replace-me"],
+      "keys": ["env:QUERIT_API_KEY"],
       "defaultTier": "free",
       "integration": { "kind": "rest", "adapter": "querit" }
     },
     "tinyfish": {
-      "enabled": true,
+      "enabled": false,
       "auto": ["fetch"],
-      "keys": ["replace-me"],
+      "keys": ["env:TINYFISH_API_KEY"],
       "integration": { "kind": "rest", "adapter": "tinyfish" }
     },
     "octen": {
-      "enabled": true,
+      "enabled": false,
       "auto": ["search"],
-      "keys": ["replace-me"],
+      "keys": ["env:OCTEN_API_KEY"],
       "integration": { "kind": "rest", "adapter": "octen" }
     },
     "serper": {
-      "enabled": true,
+      "enabled": false,
       "auto": ["search", "images"],
       "defaultTier": "free",
-      "keys": ["replace-me"],
+      "keys": ["env:SERPER_API_KEY"],
       "integration": { "kind": "rest", "adapter": "serper" }
     },
     "brave": {
-      "enabled": true,
+      "enabled": false,
       "auto": ["search", "images"],
-      "keys": ["replace-me"],
+      "keys": ["env:BRAVE_API_KEY"],
       "integration": { "kind": "rest", "adapter": "brave" }
     },
     "you": {
-      "enabled": true,
+      "enabled": false,
       "auto": ["search", "fetch"],
-      "keys": ["replace-me"],
+      "keys": ["env:YOU_API_KEY"],
       "integration": { "kind": "rest", "adapter": "you" }
     },
     "parallel": {
-      "enabled": true,
+      "enabled": false,
       "auto": ["search", "images", "fetch"],
       "strategy": "drain",
       "defaultTier": "paid",
       "keys": [
-        { "key": "replace-me", "label": "older balance, spent first" },
-        { "key": "replace-me-too", "label": "new top-up" }
+        { "key": "env:PARALLEL_API_KEY_1", "label": "older balance, spent first" },
+        { "key": "env:PARALLEL_API_KEY_2", "label": "new top-up" }
       ],
       "integration": { "kind": "rest", "adapter": "parallel" }
     },
     "grok": {
-      "enabled": true,
+      "enabled": false,
       "auto": [],
-      "keys": ["replace-me"],
+      "keys": ["env:XAI_API_KEY"],
       "integration": {
         "kind": "rest",
         "adapter": "grok",
@@ -165,9 +169,9 @@
       }
     },
     "doubao": {
-      "enabled": true,
+      "enabled": false,
       "auto": [],
-      "keys": ["replace-me"],
+      "keys": ["env:DOUBAO_API_KEY"],
       "integration": { "kind": "rest", "adapter": "doubao" }
     },
     "deepseek": {

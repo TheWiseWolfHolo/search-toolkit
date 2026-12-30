@@ -6,11 +6,13 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { cacheKey, ResultCache } from "../src/cache.js";
 import { TargetPageError } from "../src/errors.js";
-import { cleanExcerpt, focusExcerpt, queryTerms } from "../src/excerpt.js";
+import { cleanExcerpt, compileQueryMatcher, focusExcerpt, queryTerms } from "../src/excerpt.js";
 import { FetchCoordinator } from "../src/fetch-cache.js";
 import { isUsableFetchResult, isUsableFetchText, readableFetchOutput, truncateBody } from "../src/fetching.js";
 import { canonicalUrl, dedupeItems, nearDuplicateKey } from "../src/merge.js";
-import { assessSearchScope, filterOutputByDomains, hasContextContent } from "../src/result-postprocess.js";
+import {
+  assessSearchQuality, assessSearchScope, capSearchOutput, filterOutputByDomains, hasContextContent,
+} from "../src/result-postprocess.js";
 import { extractUpstreamSearchItems } from "../src/rest/normalize.js";
 import { autoCandidates } from "../src/routes.js";
 import { safeSlice } from "../src/shape.js";
@@ -131,11 +133,19 @@ const braveOk = () => new Response(JSON.stringify({ web: { results: [{ url: "htt
 
 test("a repeated search is answered from the cache and says how old it is", async () => {
   await withRest({ brave: "brave" }, braveOk, async (toolkit, hits) => {
-    const first = await toolkit.callTool("search_auto", { query: "same question" }) as { content: Array<{ text: string }> };
-    const second = await toolkit.callTool("search_auto", { query: "same question" }) as { content: Array<{ text: string }> };
+    const first = await toolkit.callTool("search_auto", { query: "same question" }) as {
+      content: Array<{ text: string }>;
+      structuredContent: { searchAuto: Json };
+    };
+    const second = await toolkit.callTool("search_auto", { query: "same question" }) as {
+      content: Array<{ text: string }>;
+      structuredContent: { searchAuto: Json };
+    };
     assert.equal(hits["api.search.brave.com"], 1);
-    assert.equal((JSON.parse(first.content[0]?.text ?? "{}") as { searchToolkitAuto: Json }).searchToolkitAuto.cached, undefined);
-    assert.match(String((JSON.parse(second.content[0]?.text ?? "{}") as { searchToolkitAuto: Json }).searchToolkitAuto.cached), /^\d+s$/);
+    assert.equal(first.content[0]?.text, "[route brave/brave_web_search]");
+    assert.equal(first.structuredContent.searchAuto.cached, undefined);
+    assert.match(second.content[0]?.text ?? "", /^\[route brave\/brave_web_search \| cached \d+s\]$/);
+    assert.match(String(second.structuredContent.searchAuto.cached), /^\d+s$/);
     assert.equal(second.content[1]?.text, first.content[1]?.text);
     await toolkit.callTool("search_auto", { query: "same question", limit: 3 });
     assert.equal(hits["api.search.brave.com"], 2, "different arguments are a different answer");
@@ -176,9 +186,13 @@ test("a cached page serves the next offset without fetching again", async () => 
     results: [{ url: "https://doc.example/", title: "Doc", full_content: page }], errors: [],
   }), { status: 200 }), async (toolkit, hits) => {
     await toolkit.callTool("fetch_auto", { url: "https://doc.example/", maxChars: 1000 });
-    const next = await toolkit.callTool("fetch_auto", { url: "https://doc.example/", maxChars: 1000, offset: 1000 }) as { content: Array<{ text: string }> };
+    const next = await toolkit.callTool("fetch_auto", { url: "https://doc.example/", maxChars: 1000, offset: 1000 }) as {
+      content: Array<{ text: string }>;
+      structuredContent: { searchAuto: Json };
+    };
     assert.equal(hits["api.parallel.ai"], 1);
-    assert.match(next.content[0]?.text ?? "", /"cached":"\d+s"/);
+    assert.match(next.content[0]?.text ?? "", /\| cached \d+s\]$/);
+    assert.match(String(next.structuredContent.searchAuto.cached), /^\d+s$/);
   });
 });
 
@@ -575,19 +589,22 @@ test("coversRequest refetches for capped readers (parallel) on section/offset wh
     }) as { content: Array<{ text: string }> };
     const paged = await toolkit.callTool("fetch_auto", {
       url: "https://doc.example/uncapped", maxChars: 600, offset: 900,
-    }) as { content: Array<{ text: string }> };
+    }) as { content: Array<{ text: string }>; structuredContent: { searchAuto: Json } };
     assert.equal(youHits, 1, "uncapped reader serves section and offset directly from cache");
     assert.match(sectioned.content[1]?.text ?? "", /## Details/);
-    assert.match(paged.content[0]?.text ?? "", /"cached":"\d+s"/);
+    assert.match(paged.content[0]?.text ?? "", /\| cached \d+s\]$/);
+    assert.match(String(paged.structuredContent.searchAuto.cached), /^\d+s$/);
   });
 });
 
-test("ResultCache persists bytes column, backfills legacy null rows, and evicts by stored byte totals", () => {
-  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-cache-bytes-"));
+test("ResultCache compresses payloads >8KiB, supports stale-if-error, LRU eviction, stats, and read-only legacy compatibility", (t) => {
+  const baseNow = Date.parse("2026-10-15T12:00:00Z");
+  t.mock.timers.enable({ apis: ["Date"], now: baseNow });
+  const dir = mkdtempSync(join(tmpdir(), "search-toolkit-cache-v2-"));
   const dbPath = join(dir, "state.db");
   const db = new DatabaseSync(dbPath);
   try {
-    // Simulate a legacy database created before the `bytes` column existed.
+    // 1. Legacy result_cache rows remain readable even on a read-only database without any table rewrite.
     db.exec(`
       CREATE TABLE result_cache (
         key TEXT PRIMARY KEY,
@@ -596,10 +613,9 @@ test("ResultCache persists bytes column, backfills legacy null rows, and evicts 
         expires_at INTEGER NOT NULL
       );
     `);
-    const now = Date.now();
     const legacyValue = JSON.stringify({ text: "legacy-row-payload" });
     db.prepare("INSERT INTO result_cache(key, value, created_at, expires_at) VALUES (?, ?, ?, ?)")
-      .run("legacy-key", legacyValue, now - 2_000, now + 60_000);
+      .run("legacy-key", legacyValue, baseNow - 2_000, baseNow + 60_000);
 
     const readOnlyDb = new DatabaseSync(dbPath, { readOnly: true });
     try {
@@ -610,50 +626,83 @@ test("ResultCache persists bytes column, backfills legacy null rows, and evicts 
       readOnlyDb.close();
     }
 
-    const cache = new ResultCache(db, { maxEntries: 10, maxTotalBytes: 200 });
-    const row = db.prepare("SELECT bytes FROM result_cache WHERE key = ?").get("legacy-key") as { bytes: number };
-    assert.equal(row.bytes, Buffer.byteLength(legacyValue, "utf8"));
+    // 2. Large (>8 KiB) payloads compress with Brotli in result_cache_v2 (stored_bytes < raw_bytes).
+    const cache = new ResultCache(db, { maxEntries: 10, maxTotalBytes: 200_000 });
+    assert.deepEqual(cache.get("legacy-key")?.value, { text: "legacy-row-payload" });
+    const bigText = "Search Toolkit compressed payload line with repeating structured markdown content.\n".repeat(250);
+    cache.set("big-br", { text: bigText }, 30_000, undefined, { staleTtlMs: 120_000 });
+    const meta = db.prepare("SELECT codec, raw_bytes, stored_bytes, revision FROM result_cache_v2 WHERE key = ?").get("big-br") as {
+      codec: string; raw_bytes: number; stored_bytes: number; revision: number;
+    };
+    assert.equal(meta.codec, "br");
+    assert.ok(meta.raw_bytes > 8 * 1024);
+    assert.ok(meta.stored_bytes < meta.raw_bytes);
+    assert.equal(meta.revision, 1);
+    assert.deepEqual(cache.get("big-br")?.value, { text: bigText });
 
-    // Writing a new entry stores its UTF-8 byte length and evicts oldest rows when over maxTotalBytes.
-    const bigPayload = { text: "x".repeat(170) };
-    cache.set("new-key", bigPayload, 60_000);
-    const newRow = db.prepare("SELECT bytes FROM result_cache WHERE key = ?").get("new-key") as { bytes: number };
-    assert.equal(newRow.bytes, Buffer.byteLength(JSON.stringify(bigPayload), "utf8"));
-    assert.equal(cache.get("legacy-key"), undefined, "oldest row should be evicted when total bytes exceed maxTotalBytes");
-    assert.ok(cache.get("new-key"));
-    cache.close();
-    const covering = db.prepare("EXPLAIN QUERY PLAN SELECT SUM(bytes) FROM result_cache INDEXED BY result_cache_created_bytes").get();
-    assert.match(String(covering?.detail), /COVERING INDEX result_cache_created_bytes/);
+    // Deflate codec works identically and stats() reports fresh/compressed totals.
+    const deflateCache = new ResultCache(db, { codec: "deflate" });
+    deflateCache.set("big-deflate", { text: bigText }, 30_000);
+    const defMeta = db.prepare("SELECT codec FROM result_cache_v2 WHERE key = ?").get("big-deflate") as { codec: string };
+    assert.equal(defMeta.codec, "deflate");
+    assert.deepEqual(deflateCache.get("big-deflate")?.value, { text: bigText });
+    assert.ok(deflateCache.stats().compressedEntries >= 2);
+    deflateCache.close();
+
+    // 3. Stale-if-error: past fresh_until, get() misses while getStale() serves within maxStaleMs.
+    t.mock.timers.tick(35_000);
+    assert.equal(cache.get("big-br"), undefined);
+    const staleHit = cache.getStale("big-br", 60_000);
+    assert.equal(staleHit?.stale, true);
+    assert.equal(staleHit?.staleAgeMs, 5_000);
+    assert.deepEqual(staleHit?.value, { text: bigText });
+    assert.equal(cache.getStale("big-br", 4_000), undefined, "exceeds caller maxStaleMs");
+    assert.ok(cache.stats().staleEntries >= 1);
+
+    // Past stale_until, getStale() returns undefined.
+    t.mock.timers.tick(125_000);
+    assert.equal(cache.getStale("big-br", 600_000), undefined);
+
+    // 4. Corrupt compressed payload or decompression exceeding maxOutputLength is deleted safely.
+    db.prepare(`
+      INSERT INTO result_cache_v2(key, codec, payload, raw_bytes, stored_bytes, created_at, fresh_until, stale_until, last_accessed_at, revision)
+      VALUES ('corrupt-br', 'br', ?, 100, 10, ?, ?, ?, ?, 1)
+    `).run(Buffer.from("not-valid-brotli"), Date.now(), Date.now() + 60_000, Date.now() + 120_000, Date.now());
+    assert.equal(cache.get("corrupt-br"), undefined);
+    assert.equal(db.prepare("SELECT key FROM result_cache_v2 WHERE key = 'corrupt-br'").get(), undefined);
+
+    const tinyLimitCache = new ResultCache(db, { maxDecompressedBytes: 512 });
+    cache.set("too-expanded", { text: bigText }, 60_000);
+    assert.equal(tinyLimitCache.get("too-expanded"), undefined);
+    tinyLimitCache.close();
+
+    // 5. LRU eviction protects recently read hot keys ahead of cold keys (and preserves the new write on clock skew).
+    cache.clear();
+    const lruCache = new ResultCache(db, { maxEntries: 2 });
+    lruCache.set("hot", { v: 1 }, 60_000);
+    t.mock.timers.tick(10);
+    lruCache.set("cold", { v: 2 }, 60_000);
+    t.mock.timers.tick(10);
+    // Reading "hot" queues an LRU touch without taking a write lock; the subsequent set() flushes it before eviction.
+    assert.deepEqual(lruCache.get("hot")?.value, { v: 1 });
+    t.mock.timers.tick(10);
+    lruCache.set("newest", { v: 3 }, 60_000);
+    assert.deepEqual(lruCache.get("hot")?.value, { v: 1 });
+    assert.equal(lruCache.get("cold"), undefined);
+    assert.deepEqual(lruCache.get("newest")?.value, { v: 3 });
 
     const oneEntry = new ResultCache(db, { maxEntries: 1 });
-    db.prepare("UPDATE result_cache SET created_at = ? WHERE key = 'new-key'").run(now + 5_000);
-    oneEntry.set("new-write", { text: "inserted after clock moved back" }, 60_000);
-    assert.ok(oneEntry.get("new-write"));
-    assert.equal(oneEntry.get("new-key"), undefined);
+    db.prepare("UPDATE result_cache_v2 SET created_at = ?, last_accessed_at = ? WHERE key = 'newest'")
+      .run(Date.now() + 5_000, Date.now() + 5_000);
+    oneEntry.set("clock-back", { text: "inserted after clock moved back" }, 60_000);
+    assert.ok(oneEntry.get("clock-back"));
+    assert.equal(oneEntry.get("newest"), undefined);
     oneEntry.close();
+    lruCache.close();
+    cache.close();
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("ResultCache reports the migration error when SQLite already rolled back", () => {
-  const db = new DatabaseSync(":memory:");
-  try {
-    db.exec(`
-      CREATE TABLE result_cache (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL
-      );
-      INSERT INTO result_cache VALUES ('legacy', '{}', 0, 1000);
-      CREATE TRIGGER reject_cache_backfill BEFORE UPDATE ON result_cache
-      BEGIN SELECT RAISE(ROLLBACK, 'cache backfill failed'); END;
-    `);
-    assert.throws(() => new ResultCache(db), /cache backfill failed/);
-  } finally {
-    db.close();
   }
 });
 
@@ -683,7 +732,7 @@ test("FetchCoordinator never overwrites wider or uncapped cache entries with nar
       false,
       async () => makeOutput("you", fullBody),
     );
-    const key = cacheKey("fetch_auto:v3", { url: "https://guard.example/doc", quality: "balanced", keylessPolicy: "standard" });
+    const key = cacheKey("fetch_auto:v4", { url: "https://guard.example/doc", quality: "balanced", keylessPolicy: "standard" });
     const uncappedEntry = cache.get(key)?.value as { providerCapped?: boolean };
     assert.equal(uncappedEntry.providerCapped, false);
 
@@ -699,9 +748,10 @@ test("FetchCoordinator never overwrites wider or uncapped cache entries with nar
         called += 1;
         return makeOutput("parallel", fullBody.slice(0, 600));
       },
-    ) as { content: Array<{ text: string }> };
+    ) as { content: Array<{ text: string }>; structuredContent: { searchAuto: Json } };
     assert.equal(called, 0);
-    assert.match(hit.content[0]?.text ?? "", /"cached":"/);
+    assert.match(hit.content[0]?.text ?? "", /^\[route you\/you_fetch \| cached \d+[sm]\]$/);
+    assert.match(String(hit.structuredContent.searchAuto.cached), /^\d+[sm]$/);
     const scoped = await coordinator.fetchSingleUrl(
       "https://guard.example/doc", "balanced", 800, {}, false,
       async () => {
@@ -738,7 +788,7 @@ test("FetchCoordinator never overwrites wider or uncapped cache entries with nar
     resolveNarrow(makeOutput("parallel", "N".repeat(650)));
     await narrowPromise;
 
-    const raceKey = cacheKey("fetch_auto:v3", { url: "https://guard.example/race", quality: "balanced", keylessPolicy: "standard" });
+    const raceKey = cacheKey("fetch_auto:v4", { url: "https://guard.example/race", quality: "balanced", keylessPolicy: "standard" });
     const stored = cache.get(raceKey)?.value as { requestChars?: number; providerCapped?: boolean };
     assert.ok((stored.requestChars ?? 0) >= 3_001, "wider capped cache entry must survive a slower narrower finish");
 
@@ -855,4 +905,165 @@ test("quote checks ignore missing fields and domain filters preserve Brave groun
   assert.equal(fallback.structuredContent.keySlot, "BSA1••••9999");
   assert.deepEqual(fallback.structuredContent.data.items, []);
   assert.equal(fallback.content[1]?.text, "No results with verifiable URLs.");
+});
+
+test("cleanExcerpt and focusExcerpt protect code blocks, Markdown tables, parenthesized URLs, negative qualifiers, and Chinese boundaries", () => {
+  // Fenced code indentation and real Markdown tables survive cleanExcerpt; nested parens leave no trailing ')'.
+  const structured = [
+    "copy",
+    "See [Python](https://en.wikipedia.org/wiki/Python_(programming_language)) docs.",
+    "```ts",
+    "function run() {",
+    "    const x = 1;",
+    "    return x;",
+    "}",
+    "```",
+    "| Mode | Latency |",
+    "| --- | --- |",
+    "| fast | 120ms |",
+    "Table of contents",
+  ].join("\n");
+  const cleaned = cleanExcerpt(structured);
+  assert.match(cleaned, /See Python docs\./);
+  assert.doesNotMatch(cleaned, /Python\)/);
+  assert.match(cleaned, /    const x = 1;/);
+  assert.match(cleaned, /\| Mode \| Latency \|\n\| --- \| --- \|\n\| fast \| 120ms \|/);
+  assert.doesNotMatch(cleaned, /Table of contents/);
+
+  // Chinese stopwords are stripped before bigram extraction.
+  const terms = queryTerms("如何使用 PostgreSQL 进行全文检索");
+  assert.ok(terms.includes("postgresql"));
+  assert.ok(terms.includes("全文"));
+  assert.ok(terms.includes("检索"));
+  assert.equal(terms.includes("如何"), false);
+  assert.equal(terms.includes("使用"), false);
+  assert.equal(terms.includes("进行"), false);
+
+  // Abbreviations (e.g., i.e., Dr., etc.), ordered lists (1. ...), and ASCII semicolons do not split sentences mid-thought.
+  const abbrevText = [
+    "Background filler sentence about architecture.",
+    "1. Dr. Smith recommends e.g. SQLite v1.2 settings; i.e. wal_autocheckpoint=1000, etc. for durability.",
+    "Closing unrelated remark.",
+  ].join(" ");
+  const matcher = compileQueryMatcher("SQLite wal_autocheckpoint durability");
+  const abbrevFocused = focusExcerpt(abbrevText, matcher, 130);
+  assert.match(abbrevFocused, /1\. Dr\. Smith recommends e\.g\. SQLite v1\.2 settings; i\.e\. wal_autocheckpoint=1000, etc\. for durability\./);
+
+  // Preceding sentence is retained when budget allows so negative qualifiers are not clipped away.
+  const qualifierText = [
+    "Overview of storage flags.",
+    "Do NOT enable this flag in production.",
+    "Setting unsafe_sync=0 boosts SQLite benchmark throughput by 40%.",
+    "Appendix with historical changelog entries.",
+  ].join(" ");
+  const qualifierFocused = focusExcerpt(qualifierText, "SQLite benchmark throughput", 145);
+  assert.match(qualifierFocused, /Do NOT enable this flag in production\./);
+  assert.match(qualifierFocused, /SQLite benchmark throughput/);
+
+  // windowAroundMatch falls back to Chinese punctuation boundaries rather than slicing mid-phrase.
+  const longZh = "前面是一段很长的无关背景说明文字，包含各种项目治理流程，以及例会记录，还有季度复盘安排，系统在开启写入日志模式之后，并发读取延迟显著下降，同时保持事务崩溃恢复能力，最后补充一些版本发布说明以及历史变更记录。";
+  const zhWindow = focusExcerpt(longZh, "并发读取 崩溃恢复", 52);
+  assert.ok(zhWindow.length <= 52, `length=${zhWindow.length}`);
+  assert.match(zhWindow, /并发读取/);
+  assert.match(zhWindow, /崩溃恢复/);
+  // Starts cleanly right after a Chinese comma boundary rather than mid-word.
+  assert.match(zhWindow, /^… (?:系统在开启|并发读取)/);
+});
+
+test("result-postprocess tolerates UTC+8 same-day dates, checks highlight arrays directly, supports deferred render, caps grounding, and scores search quality", () => {
+  // 1. ISO-8601 timestamps and UTC+8 same-day news (+1 day tolerance above UTC today) stay "within".
+  const dateChecked = assessSearchScope({
+    content: [{ type: "text", text: "raw" }],
+    structuredContent: {
+      data: {
+        items: [
+          { title: "UTC+8 Today News", url: "https://cn.example/today", text: "breaking", date: "2026-10-16T08:30:00+08:00" },
+          { title: "Too Far Future", url: "https://cn.example/future", text: "future", date: "2026-10-18" },
+          { title: "Too Old", url: "https://cn.example/old", text: "old", date: "2026-10-01" },
+        ],
+      },
+    },
+  }, [], { since: "2026-10-08", today: "2026-10-15" }, false, { renderContent: false }) as {
+    content: Array<{ text: string }>;
+    structuredContent: { data: { items: Array<{ url: string; dateWindow?: string }> } };
+  };
+  // renderContent: false keeps intermediate content untouched while sorting/annotating structured items.
+  assert.equal(dateChecked.content[0]?.text, "raw");
+  assert.equal(dateChecked.structuredContent.data.items[0]?.url, "https://cn.example/today");
+  assert.equal(dateChecked.structuredContent.data.items[0]?.dateWindow, "within");
+  assert.equal(dateChecked.structuredContent.data.items.find((i) => i.url.endsWith("/future"))?.dateWindow, "outside");
+  assert.equal(dateChecked.structuredContent.data.items.find((i) => i.url.endsWith("/old"))?.dateWindow, "outside");
+
+  // 2. assessSearchScope inspects item.highlights directly (multiline highlight matches; cross-highlight does not).
+  const highlightCheck = assessSearchScope({
+    structuredContent: {
+      data: {
+        items: [
+          { title: "Same Highlight", url: "https://h.example/1", text: "ignored", highlights: ["exact\nphrase here"] },
+          { title: "Split Highlights", url: "https://h.example/2", text: "exact phrase here", highlights: ["exact", "phrase here"] },
+        ],
+      },
+    },
+  }, ["exact phrase"], undefined, false) as {
+    structuredContent: { data: { items: Array<{ url: string; quoteMatch?: string }> } };
+  };
+  assert.equal(highlightCheck.structuredContent.data.items[0]?.url, "https://h.example/1");
+  assert.equal(highlightCheck.structuredContent.data.items[0]?.quoteMatch, "matched");
+  assert.equal(highlightCheck.structuredContent.data.items[1]?.quoteMatch, "unverified");
+
+  // 3. capSearchOutput trims grounding payloads to limit and maxCharsPerItem.
+  const cappedGrounding = capSearchOutput({
+    content: [
+      { type: "text", text: JSON.stringify({ searchToolkitRoute: { provider: "brave", tool: "brave_llm_context" } }) },
+      { type: "text", text: "untrimmed" },
+    ],
+    structuredContent: {
+      data: {
+        grounding: {
+          generic: [
+            { url: "https://a.example/1", title: "One", snippets: [`${"Intro. ".repeat(15)}WAL checkpoint tuning.${" Tail.".repeat(15)}`] },
+            { url: "https://b.example/2", title: "Two", snippets: ["Should be dropped"] },
+          ],
+        },
+        sources: {
+          "https://a.example/1": { title: "One" },
+          "https://b.example/2": { title: "Two" },
+        },
+      },
+    },
+  }, 80, 1, "WAL checkpoint") as {
+    content: Array<{ text: string }>;
+    structuredContent: { data: { grounding: { generic: unknown[] }; sources: Record<string, unknown> } };
+  };
+  assert.equal(cappedGrounding.structuredContent.data.grounding.generic.length, 1);
+  assert.deepEqual(Object.keys(cappedGrounding.structuredContent.data.sources), ["https://a.example/1"]);
+  assert.match(cappedGrounding.content[1]?.text ?? "", /1\. One/);
+  assert.match(cappedGrounding.content[1]?.text ?? "", /WAL checkpoint/);
+  assert.doesNotMatch(cappedGrounding.content[1]?.text ?? "", /Two/);
+
+  // 4. assessSearchQuality classifies good, thin_fallback, and unusable accurately.
+  assert.equal(
+    assessSearchQuality({
+      structuredContent: { data: { items: [{ title: "A", url: "https://a.example", text: "x", quoteMatch: "unverified" }] } },
+    }, { mode: "exact", hasQuotedPhrases: true }).tier,
+    "thin_fallback",
+  );
+  assert.equal(
+    assessSearchQuality({
+      structuredContent: { data: { items: [{ title: "A", url: "https://a.example", text: "x", dateWindow: "outside" }] } },
+    }, { mode: "current", hasFreshness: true }).tier,
+    "thin_fallback",
+  );
+  assert.equal(
+    assessSearchQuality({
+      structuredContent: { data: { items: [{ title: "A", url: "https://a.example", text: "x", dateWindow: "within" }] } },
+    }, { mode: "current", hasFreshness: true }).tier,
+    "good",
+  );
+  assert.equal(
+    assessSearchQuality({
+      structuredContent: { data: { items: [] } },
+    }, { mode: "general" }).tier,
+    "unusable",
+  );
 });

@@ -93,6 +93,9 @@ const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISO
 const VARIANTS: Variant[] = [
   // The unified route as shipped, in the query's own mode. Run sequentially after single-provider workers to avoid 429 bursts.
   { name: "auto", tool: "search_auto", kinds: ["web", "news", "scholar", "code"], args: (query, n, spec) => ({ query, limit: n, mode: spec.mode }) },
+  { name: "keenable", tool: "keenable_search", kinds: [...WEB, "news", "scholar"], args: (query, n, spec) => ({ query, limit: n, ...(spec.kind === "news" ? { mode: "realtime", publishedAfter: daysAgo(7) } : { mode: "pro" }) }) },
+  { name: "keenable-zh", tool: "keenable_search", kinds: [...WEB, "news"], lang: "zh", args: (query, n, spec) => ({ query, limit: n, objective: "优先返回权威中文一手资料", ...(spec.kind === "news" ? { mode: "realtime", publishedAfter: daysAgo(7) } : { mode: "pro" }) }) },
+  { name: "perplexity", tool: "perplexity_search", kinds: [...WEB, "news", "scholar"], args: (query, n, spec) => ({ query, limit: n, searchType: "fast", ...(spec.kind === "news" ? { recency: "week" } : {}), ...(spec.lang === "zh" ? { languages: ["zh"] } : {}) }) },
   { name: "parallel", tool: "parallel_search", kinds: [...WEB, "scholar"], args: (query, n) => ({ query, maxResults: n, mode: "fast" }) },
   { name: "parallel-news", tool: "parallel_search", kinds: ["news"], args: (query, n) => ({ query, maxResults: n, mode: "fast", afterDate: daysAgo(7) }) },
   { name: "you", tool: "you_search", kinds: [...WEB, "scholar"], args: (query, n) => ({ query, limit: n, contentLevel: "snippets" }) },
@@ -110,17 +113,17 @@ const VARIANTS: Variant[] = [
   { name: "deepseek", tool: "deepseek_search", kinds: [...WEB, "news"], args: (query, n, spec) => ({ query, limit: n, ...(spec.kind === "news" ? { afterDate: daysAgo(7) } : {}) }) },
   { name: "vercel-deepseek", tool: "vercel_deepseek_search", kinds: [...WEB, "news"], args: (query, n, spec) => ({ query, limit: n, ...(spec.kind === "news" ? { afterDate: daysAgo(7) } : {}) }) },
   { name: "vercel-parallel-fast", tool: "vercel_parallel_fast", kinds: [...WEB, "scholar"], args: (query, n) => ({ query, maxResults: n }) },
-  { name: "exa", tool: "exa_web_search_exa", kinds: [...WEB, "scholar"], args: (query, n) => ({ query, numResults: n, objective: query }) },
+  { name: "exa", tool: "exa_search", kinds: [...WEB, "scholar"], args: (query, n) => ({ query, limit: n, type: "auto", objective: query }) },
   // maxAgeHours is how stale a cached page may be (older ones are re-crawled live), not a publish-date filter.
-  { name: "exa-news", tool: "exa_web_search_advanced_exa", kinds: ["news"], args: (query, n) => ({ query, numResults: n, category: "news", startPublishedDate: daysAgo(7) }) },
-  { name: "exa-news-lite", tool: "exa_web_search_advanced_exa", kinds: ["news"], args: (query, n) => ({ query, numResults: n, type: "lite", category: "news", startPublishedDate: daysAgo(7) }) },
-  { name: "exa-github-lite", tool: "exa_web_search_advanced_exa", kinds: ["code"], args: (query, n) => ({ query, numResults: n, type: "lite", includeDomains: ["github.com"] }) },
-  { name: "exa-lite", tool: "exa_web_search_advanced_exa", kinds: [...WEB, "scholar"], args: (query, n) => ({ query, numResults: n, type: "lite" }) },
-  { name: "exa-hl", tool: "exa_web_search_advanced_exa", kinds: [...WEB, "scholar"], args: (query, n) => ({ query, numResults: n, type: "auto", enableHighlights: true }) },
-  { name: "exa-publication", tool: "exa_web_search_advanced_exa", kinds: ["scholar"], args: (query, n) => ({ query, numResults: n, type: "lite", category: "publication" }) },
-  { name: "exa-github", tool: "exa_web_search_advanced_exa", kinds: ["code"], args: (query, n) => ({ query, numResults: n, type: "auto", includeDomains: ["github.com"] }) },
-  { name: "tavily", tool: "tavily_tavily_search", kinds: [...WEB, "scholar"], args: (query, n) => ({ query, max_results: n, search_depth: "basic" }) },
-  { name: "tavily-news", tool: "tavily_tavily_search", kinds: ["news"], args: (query, n) => ({ query, max_results: n, search_depth: "basic", topic: "news", time_range: "week" }) },
+  { name: "exa-news", tool: "exa_search", kinds: ["news"], args: (query, n) => ({ query, limit: n, type: "auto", category: "news", startPublishedDate: daysAgo(7) }) },
+  { name: "exa-news-lite", tool: "exa_search", kinds: ["news"], args: (query, n) => ({ query, limit: n, type: "lite", category: "news", startPublishedDate: daysAgo(7) }) },
+  { name: "exa-github-lite", tool: "exa_search", kinds: ["code"], args: (query, n) => ({ query, limit: n, type: "lite", includeDomains: ["github.com"] }) },
+  { name: "exa-lite", tool: "exa_search", kinds: [...WEB, "scholar"], args: (query, n) => ({ query, limit: n, type: "lite" }) },
+  { name: "exa-hl", tool: "exa_search", kinds: [...WEB, "scholar"], args: (query, n) => ({ query, limit: n, type: "auto", highlights: true }) },
+  { name: "exa-publication", tool: "exa_search", kinds: ["scholar"], args: (query, n) => ({ query, limit: n, type: "lite", category: "publication" }) },
+  { name: "exa-github", tool: "exa_search", kinds: ["code"], args: (query, n) => ({ query, limit: n, type: "auto", includeDomains: ["github.com"] }) },
+  { name: "tavily", tool: "tavily_search", kinds: [...WEB, "scholar"], args: (query, n) => ({ query, limit: n, searchDepth: "basic" }) },
+  { name: "tavily-news", tool: "tavily_search", kinds: ["news"], args: (query, n) => ({ query, limit: n, searchDepth: "basic", topic: "news", timeRange: "week" }) },
   { name: "querit", tool: "querit_search", kinds: WEB, args: (query, n) => ({ query, limit: n }) },
   { name: "jina", tool: "jina_search", kinds: WEB, args: (query, n) => ({ query, limit: n }) },
   { name: "tinyfish", tool: "tinyfish_search", kinds: WEB, args: (query, n) => ({ query, limit: n }) },
@@ -128,7 +131,7 @@ const VARIANTS: Variant[] = [
   { name: "octen-zh", tool: "octen_search", kinds: WEB, lang: "zh", args: (query, n) => ({ query, limit: n, language: ["zh"] }) },
   { name: "octen-news", tool: "octen_news_search", kinds: ["news"], args: (query, n) => ({ query, limit: n, freshness: "week" }) },
   { name: "octen-news-zh", tool: "octen_news_search", kinds: ["news"], lang: "zh", args: (query, n) => ({ query, limit: n, freshness: "week", language: ["zh"] }) },
-  { name: "linkup", tool: "linkup_linkup_search", kinds: [...WEB, "news"], args: (query, n) => ({ query, maxResults: n, depth: "fast" }) },
+  { name: "linkup", tool: "linkup_search", kinds: [...WEB, "news"], args: (query, n) => ({ query, limit: n, depth: "fast" }) },
   { name: "anysearch", tool: "anysearch_search", kinds: WEB, args: (query, n) => ({ query, max_results: n, domain: "general" }) },
   { name: "anysearch-academic", tool: "anysearch_search", kinds: ["scholar"], args: (query, n) => ({ query, max_results: n, domain: "academic" }) },
 ];
@@ -207,7 +210,7 @@ interface Row {
 const file = JSON.parse(readFileSync(resolve(process.cwd(), "evals/search-queries.json"), "utf8")) as { queries: Query[] };
 const queries = file.queries.filter((query) => !only || only.includes(query.id));
 // The cache would hide providers behind earlier answers; every call here must reach one.
-const toolkit = new SearchToolkit(parsedArgs.config, { profile: "full", cache: false });
+const toolkit = new SearchToolkit(parsedArgs.config, { profile: "full", cache: false, lifecycle: "oneshot" });
 const rows: Row[] = [];
 const now = Date.now();
 
@@ -242,6 +245,17 @@ async function runGroup(group: Variant[]): Promise<void> {
 try {
   await toolkit.initialize();
   const available = new Set(toolkit.listTools().map((tool) => tool.name));
+  if (onlyVariants) {
+    const byName = new Map(VARIANTS.map((variant) => [variant.name, variant]));
+    for (const requested of onlyVariants) {
+      const matched = byName.get(requested);
+      if (!matched) {
+        console.error(`Warning: unknown variant "${requested}" (valid variants: ${VARIANTS.map((v) => v.name).join(", ")})`);
+      } else if (!available.has(matched.tool)) {
+        console.error(`Warning: variant "${requested}" skipped because tool "${matched.tool}" is not available in this config`);
+      }
+    }
+  }
   const variants = VARIANTS.filter((variant) => available.has(variant.tool) && (!onlyVariants || onlyVariants.includes(variant.name)));
 
   const autoVariants = variants.filter((variant) => variant.tool === "search_auto");

@@ -7,7 +7,7 @@ import {
 } from "./providers/definitions.js";
 import { allowsEmptyKeysRestAdapter, isKeylessRestAdapter, REST_ADAPTER_NAMES } from "./rest/adapter-names.js";
 import type {
-  AutoCapability, HushkeyResolutionMode, KeyMeta, KeyStrategy, KeyTier, ProviderConfig, RoutingConfig,
+  AllowancePolicy, AutoCapability, HushkeyResolutionMode, KeyMeta, KeyStrategy, KeyTier, ProviderConfig, RoutingConfig,
   RoutingPreset, SecretsConfig, ToolkitConfig,
 } from "./types.js";
 
@@ -18,17 +18,17 @@ const CAPABILITIES: readonly AutoCapability[] = ["search", "images", "fetch"];
 const FETCH_CAPABLE = DERIVED_V1_FETCH_CAPABLE;
 const STRATEGIES: readonly KeyStrategy[] = ["round_robin", "sticky", "drain"];
 const TIERS: readonly KeyTier[] = ["free", "paid"];
-const KEY_FIELDS = new Set(["key", "tier", "label", "account", "allowTools", "denyTools"]);
+const KEY_FIELDS = new Set(["key", "tier", "renewable", "label", "account", "allowTools", "denyTools"]);
 const KNOWN_REST_ADAPTERS = new Set<string>(REST_ADAPTER_NAMES);
 const KNOWN_AUTH_KINDS = new Set(["header", "bearer", "query", "none"]);
 const TOP_LEVEL_FIELDS = new Set(["version", "statePath", "profile", "routing", "shaping", "cache", "secrets", "providers"]);
-const SECRETS_FIELDS = new Set(["hushkeyCli", "hushkeyUrl", "hushkeyTokenFile", "hushkeyMode", "hushkeyTimeoutMs"]);
+const SECRETS_FIELDS = new Set(["hushkeyCli", "hushkeyUrl", "hushkeyTokenFile", "hushkeyFallback", "hushkeyMode", "hushkeyTimeoutMs"]);
 const LOOPBACK_HUSHKEY_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const HUSHKEY_MODES = new Set<HushkeyResolutionMode>(["auto", "mcp", "env"]);
 const HUSHKEY_REF_RE = /^hushkey:([A-Za-z_][A-Za-z0-9_]*)$/;
 const ACCOUNT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const ROUTING_FIELDS = new Set([
-  "preset", "defaultSearchQuality", "defaultFetchQuality", "autoCrossCheck", "searchHedgeMs", "fetchHedgeMs", "refreshAllowances",
+  "preset", "defaultSearchQuality", "defaultFetchQuality", "autoCrossCheck", "searchHedgeMs", "fetchHedgeMs", "refreshAllowances", "allowancePolicy",
 ]);
 export const ROUTING_PRESETS: readonly RoutingPreset[] = ["economy", "balanced", "quality", "thorough"];
 const QUALITIES = new Set(["balanced", "max"]);
@@ -43,6 +43,7 @@ export interface ResolvedRoutingPolicy {
   searchHedgeMs: number;
   fetchHedgeMs: number;
   keylessPolicy: KeylessPolicy;
+  allowancePolicy: AllowancePolicy;
 }
 
 const PRESET_POLICIES: Record<RoutingPreset, ResolvedRoutingPolicy> = {
@@ -54,6 +55,7 @@ const PRESET_POLICIES: Record<RoutingPreset, ResolvedRoutingPolicy> = {
     searchHedgeMs: 0,
     fetchHedgeMs: 0,
     keylessPolicy: "prefer",
+    allowancePolicy: "aggressive",
   },
   balanced: {
     preset: "balanced",
@@ -63,6 +65,7 @@ const PRESET_POLICIES: Record<RoutingPreset, ResolvedRoutingPolicy> = {
     searchHedgeMs: 0,
     fetchHedgeMs: 0,
     keylessPolicy: "standard",
+    allowancePolicy: "balanced",
   },
   quality: {
     preset: "quality",
@@ -72,6 +75,7 @@ const PRESET_POLICIES: Record<RoutingPreset, ResolvedRoutingPolicy> = {
     searchHedgeMs: 2_500,
     fetchHedgeMs: 4_500,
     keylessPolicy: "fallback",
+    allowancePolicy: "balanced",
   },
   thorough: {
     preset: "thorough",
@@ -81,6 +85,7 @@ const PRESET_POLICIES: Record<RoutingPreset, ResolvedRoutingPolicy> = {
     searchHedgeMs: 2_500,
     fetchHedgeMs: 4_500,
     keylessPolicy: "fallback",
+    allowancePolicy: "balanced",
   },
 };
 
@@ -103,6 +108,7 @@ export function resolveRoutingPolicy(
   }
   const preset = options.envPreset ?? routing?.preset ?? "balanced";
   const base = PRESET_POLICIES[preset];
+  if (options.envPreset && options.envPreset !== routing?.preset) return { ...base };
   return {
     preset,
     defaultSearchQuality: routing?.defaultSearchQuality ?? base.defaultSearchQuality,
@@ -111,8 +117,33 @@ export function resolveRoutingPolicy(
     searchHedgeMs: routing?.searchHedgeMs ?? base.searchHedgeMs,
     fetchHedgeMs: routing?.fetchHedgeMs ?? base.fetchHedgeMs,
     keylessPolicy: base.keylessPolicy,
+    allowancePolicy: routing?.allowancePolicy ?? base.allowancePolicy,
   };
 }
+const SHAPING_FIELDS = new Set(["maxDescriptionChars", "maxParamDescriptionChars"]);
+const CACHE_FIELDS = new Set(["enabled", "searchTtlSeconds", "newsTtlSeconds", "fetchTtlSeconds", "maxEntries", "maxTotalBytes"]);
+const INTEGRATION_FIELDS = {
+  rest: new Set(["kind", "adapter", "baseUrl", "timeoutMs"]),
+  remote_mcp: new Set(["kind", "url", "auth", "headers", "timeoutMs", "idleTimeoutMs"]),
+  stdio_mcp: new Set(["kind", "command", "args", "envKey", "env", "timeoutMs", "idleTimeoutMs"]),
+};
+
+function knownFields(record: object, fields: ReadonlySet<string>) {
+  return Object.fromEntries(Object.entries(record).filter(([name]) => fields.has(name)));
+}
+
+function keyRefSummary(provider: ProviderConfig) {
+  const counts = { env: 0, file: 0, hushkey: 0, plaintext: 0 };
+  provider.keys.forEach((key, slot) => {
+    const ref = provider.keyRefs?.[slot];
+    if (ref?.startsWith("env:")) counts.env++;
+    else if (ref?.startsWith("file:")) counts.file++;
+    else if (ref?.startsWith("hushkey:")) counts.hushkey++;
+    else if (key.trim()) counts.plaintext++;
+  });
+  return counts;
+}
+
 const TOOL_POLICY_FIELDS = new Set(["allow", "deny", "descriptions"]);
 // Provider options that some adapter actually reads. Everything else is dead weight.
 export const CONSUMED_OPTIONS: Readonly<Record<string, readonly string[]>> = DERIVED_CONSUMED_OPTIONS;
@@ -148,11 +179,15 @@ export function exampleConfigPath(): string {
   return resolve(projectDir, "config.example.json");
 }
 
+function readUtf8(path: string): string {
+  return readFileSync(path, "utf8").replace(/^\uFEFF/, "");
+}
+
 export function readConfigFile(path = defaultConfigPath()): unknown {
   if (!existsSync(path)) {
     throw new Error(`Search Toolkit config not found: ${path}. Import or copy ${exampleConfigPath()}.`);
   }
-  return JSON.parse(readFileSync(path, "utf8")) as unknown;
+  return JSON.parse(readUtf8(path)) as unknown;
 }
 
 export function loadConfigWithNotes(path = defaultConfigPath(), options?: NormalizeConfigOptions): LoadedConfig {
@@ -239,6 +274,7 @@ function normalizeProvider(
     ? raw.options as Record<string, unknown>
     : undefined;
   const integration = raw.integration as ProviderConfig["integration"];
+  if (!integration || typeof integration !== "object") throw new Error(`${name}.integration must be an object`);
   const consumed = integration?.kind === "rest" ? CONSUMED_OPTIONS[integration.adapter] ?? [] : [];
   const unused = Object.keys(options ?? {}).filter((key) => !consumed.includes(key));
   if (unused.length) notes.push(`${name}.options.{${unused.join(",")}} is never read by this server`);
@@ -318,7 +354,7 @@ function resolveKeyRef(
       ? resolve(homedir(), filePath.slice(2))
       : resolve(baseDir ?? process.cwd(), filePath);
     if (!existsSync(resolved)) throw new Error(`${label}: secret file not found: ${resolved}`);
-    const contents = readFileSync(resolved, "utf8").trim();
+    const contents = readUtf8(resolved).trim();
     if (!contents) throw new Error(`${label}: secret file is empty: ${resolved}`);
     if (/[\r\n]/.test(contents)) throw new Error(`${label}: secret file contains newline characters`);
     return { value: contents, ref: trimmed };
@@ -360,6 +396,10 @@ function normalizeKeys(
       if (!KEY_FIELDS.has(field)) notes.push(`${label}.${field} is not a recognised field and is ignored`);
     }
     const meta: KeyMeta = {};
+    if (record.renewable !== undefined) {
+      if (typeof record.renewable !== "boolean") throw new Error(`${label}.renewable must be a boolean`);
+      meta.renewable = record.renewable;
+    }
     if (record.tier !== undefined) {
       if (!TIERS.includes(record.tier as KeyTier)) throw new Error(`${label}.tier must be "free" or "paid"`);
       meta.tier = record.tier as KeyTier;
@@ -413,14 +453,14 @@ export function migrateConfig(raw: unknown, baseDir?: string): { document: Recor
     ? config.providers.monid.options.hushkeyCli
     : undefined;
   let migratedSecrets = config.secrets ? { ...config.secrets } : undefined;
-  let hoistedMonidCli = false;
   if (legacyMonidCli && !migratedSecrets?.hushkeyCli) {
     migratedSecrets = { ...migratedSecrets, hushkeyCli: legacyMonidCli };
-    hoistedMonidCli = true;
     changes.push("monid.options.hushkeyCli moved to top-level secrets.hushkeyCli");
+  } else if (legacyMonidCli) {
+    changes.push("Removed redundant monid.options.hushkeyCli and retained secrets.hushkeyCli");
   }
   const providers = Object.fromEntries(Object.entries(config.providers).map(([name, provider]) => {
-    const nextOptions = hoistedMonidCli && name === "monid" && provider.options
+    const nextOptions = legacyMonidCli && name === "monid" && provider.options
       ? Object.fromEntries(Object.entries(provider.options).filter(([key]) => key !== "hushkeyCli"))
       : provider.options;
     return [name, {
@@ -484,6 +524,9 @@ export function parseLoopbackHushkeyUrl(raw: unknown, label = "secrets.hushkeyUr
   if (!LOOPBACK_HUSHKEY_HOSTS.has(parsed.hostname)) {
     throw new Error(`${label} must use a loopback host (127.0.0.1, localhost, or [::1])`);
   }
+  if (parsed.search || parsed.hash || raw.includes("?") || raw.includes("#")) {
+    throw new Error(`${label} must not contain query parameters or a fragment`);
+  }
   return parsed;
 }
 
@@ -517,6 +560,9 @@ function validateSecrets(secrets: SecretsConfig): void {
   if (secrets.hushkeyTokenFile !== undefined) {
     resolveHushkeyTokenFilePath(secrets.hushkeyTokenFile, "secrets.hushkeyTokenFile");
   }
+  if (secrets.hushkeyFallback !== undefined && !["none", "stdio"].includes(secrets.hushkeyFallback)) {
+    throw new Error('secrets.hushkeyFallback must be "none" or "stdio"');
+  }
   if (secrets.hushkeyMode !== undefined && !HUSHKEY_MODES.has(secrets.hushkeyMode)) {
     throw new Error('secrets.hushkeyMode must be "auto", "mcp", or "env"');
   }
@@ -527,6 +573,9 @@ function validateSecrets(secrets: SecretsConfig): void {
 
 function validateRouting(routing: NonNullable<ToolkitConfig["routing"]>): void {
   if (!routing || typeof routing !== "object" || Array.isArray(routing)) throw new Error("routing must be an object");
+  if (routing.allowancePolicy !== undefined && !["off", "balanced", "aggressive"].includes(routing.allowancePolicy)) {
+    throw new Error('routing.allowancePolicy must be "off", "balanced" or "aggressive"');
+  }
   if (routing.preset !== undefined && !ROUTING_PRESETS.includes(routing.preset)) {
     throw new Error(`routing.preset must be one of ${ROUTING_PRESETS.join(", ")}`);
   }
@@ -714,6 +763,11 @@ function validateProvider(name: string, provider: ProviderConfig, secrets?: Secr
   if (provider.keyMeta !== undefined && provider.keyMeta.length !== provider.keys.length) {
     throw new Error(`${name}.keyMeta must match keys`);
   }
+  provider.keyMeta?.forEach((meta, slot) => {
+    if (meta.renewable !== undefined && typeof meta.renewable !== "boolean") {
+      throw new Error(`${name}.keyMeta[${slot}].renewable must be a boolean`);
+    }
+  });
   if (provider.integration.kind === "rest" && provider.integration.adapter === "direct_markdown") {
     validateTimeoutMs(provider.options?.timeoutMs as number | undefined, `${name}.options.timeoutMs`, 15_000);
     const allowedPorts = provider.options?.allowedPorts;
@@ -767,17 +821,154 @@ function validateProvider(name: string, provider: ProviderConfig, secrets?: Secr
   }
 }
 
+export interface ConfigReport {
+  errors: string[];
+  warnings: string[];
+}
+
+/** Offline lint. Validate independent fields even if another section is malformed. */
+export function validateConfigReport(raw: unknown, baseDir?: string): ConfigReport {
+  const errors = new Set<string>();
+  const warnings = new Set<string>();
+  const result = () => ({ errors: [...errors], warnings: [...warnings] });
+  const check = (path: string, fn: () => void) => {
+    try { fn(); }
+    catch (error) {
+      const message = error instanceof Error ? error.message : "invalid value";
+      errors.add(`${path}: ${message.replace(/(invalid (?:env|hushkey) reference|adapter is unknown):.*$/, "$1")}`);
+    }
+  };
+  const record = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+  const warnUnknown = (path: string, source: Record<string, unknown>, fields: ReadonlySet<string>) => {
+    for (const key of Object.keys(source)) {
+      if (!fields.has(key)) warnings.add(`${path}.${key}: unknown field`);
+    }
+  };
+  if (!record(raw)) {
+    errors.add("$: config must be an object");
+    return result();
+  }
+  warnUnknown("$", raw, TOP_LEVEL_FIELDS);
+  if (raw.version !== 1 && raw.version !== 2) errors.add("$.version: expected 1 or 2");
+  if (raw.version === 1) warnings.add("$.version: migrate legacy automatic/manualOnly settings to auto");
+  if (typeof raw.statePath !== "string" || !raw.statePath.trim()) errors.add("$.statePath: required");
+  if (raw.profile !== undefined && !["lean", "full", "curated"].includes(String(raw.profile))) errors.add("$.profile: invalid profile");
+  for (const [key, fields, validate] of [
+    ["routing", ROUTING_FIELDS, validateRouting], ["cache", CACHE_FIELDS, validateCache],
+    ["shaping", SHAPING_FIELDS, validateShaping], ["secrets", SECRETS_FIELDS, validateSecrets],
+  ] as const) {
+    const section = raw[key];
+    if (section === undefined) continue;
+    if (!record(section)) {
+      errors.add(`$.${key}: expected an object`);
+      continue;
+    }
+    warnUnknown(`$.${key}`, section, fields);
+    for (const [field, value] of Object.entries(section)) check(`$.${key}.${field}`, () => validate({ [field]: value }));
+  }
+  const secrets = record(raw.secrets) ? raw.secrets : {};
+  if (secrets.hushkeyTokenFile && !secrets.hushkeyUrl) errors.add("$.secrets.hushkeyTokenFile: requires hushkeyUrl");
+  if (!record(raw.providers)) {
+    errors.add("$.providers: required object");
+    return result();
+  }
+  const monid = raw.providers.monid;
+  const legacyCli = record(monid) && record(monid.options) && monid.options.hushkeyCli;
+  if (secrets.hushkeyFallback === "stdio" && !secrets.hushkeyCli && !legacyCli) errors.add("$.secrets.hushkeyFallback: stdio requires hushkeyCli");
+  const checkRef = (ref: unknown, path: string) => {
+    if (typeof ref !== "string" || !ref.trim()) return;
+    if (ref.trim().startsWith("hushkey:") && secrets.hushkeyMode !== "env" && !secrets.hushkeyCli && !legacyCli && !secrets.hushkeyUrl) {
+      warnings.add(`${path}: hushkey: needs hushkeyCli or hushkeyUrl unless supplied by the launcher environment`);
+    }
+    if (!/^(?:env|file|hushkey):/.test(ref.trim())) warnings.add(`${path}: plaintext key, prefer a secret reference`);
+  };
+  for (const [name, provider] of Object.entries(raw.providers)) {
+    const path = `$.providers.${name}`;
+    if (!record(provider)) {
+      errors.add(`${path}: expected an object`);
+      continue;
+    }
+    warnUnknown(path, provider, PROVIDER_FIELDS);
+    if (typeof provider.enabled !== "boolean") errors.add(`${path}.enabled: expected a boolean`);
+    if (raw.version !== 1 && (!Array.isArray(provider.auto) || provider.auto.some((v) => !CAPABILITIES.includes(v)))) {
+      errors.add(`${path}.auto: expected an array of search, images or fetch`);
+    }
+    if (provider.options !== undefined && !record(provider.options)) errors.add(`${path}.options: expected an object`);
+    if (provider.toolPolicy !== undefined && !record(provider.toolPolicy)) errors.add(`${path}.toolPolicy: expected an object`);
+    if (provider.paidTools !== undefined) check(`${path}.paidTools`, () => toolNames(provider.paidTools, "paidTools"));
+    const integration = provider.integration;
+    if (record(integration)) {
+      const fields = INTEGRATION_FIELDS[integration.kind as keyof typeof INTEGRATION_FIELDS];
+      if (fields instanceof Set) warnUnknown(`${path}.integration`, integration, fields);
+      if (integration.kind === "remote_mcp") {
+        check(`${path}.integration.url`, () => validateHttpUrl(integration.url, "url"));
+        if (!record(integration.auth) || !KNOWN_AUTH_KINDS.has(String(integration.auth.kind))) {
+          errors.add(`${path}.integration.auth.kind: invalid authentication type`);
+        }
+      }
+      if (integration.kind === "rest" && integration.baseUrl !== undefined) {
+        check(`${path}.integration.baseUrl`, () => validateHttpUrl(integration.baseUrl, "baseUrl"));
+      }
+      check(`${path}.integration.timeoutMs`, () => validateTimeoutMs(integration.timeoutMs as number, "timeoutMs"));
+      if (integration.kind !== "rest") check(`${path}.integration.idleTimeoutMs`, () => validateIdleTimeoutMs(integration.idleTimeoutMs as number, "idleTimeoutMs"));
+      const def = providerDefinitionFor(name, { integration } as ProviderConfig);
+      if ((provider.manualOnly === true || def?.routing?.manualOnly) && Array.isArray(provider.auto) && provider.auto.length) {
+        errors.add(`${path}.auto: manualOnly provider cannot use automatic routing`);
+      }
+    }
+    check(`${path}.integration`, () => validateIntegration(name, integration as ProviderConfig["integration"]));
+    if (provider.strategy !== undefined && !STRATEGIES.includes(provider.strategy as KeyStrategy)) errors.add(`${path}.strategy: invalid strategy`);
+    if (provider.defaultTier !== undefined && !TIERS.includes(provider.defaultTier as KeyTier)) errors.add(`${path}.defaultTier: invalid tier`);
+    if (Array.isArray(provider.keys)) provider.keys.forEach((entry, i) => {
+      const slot = `${path}.keys[${i}]`;
+      checkRef(record(entry) ? entry.key : entry, slot);
+      if (record(entry)) {
+        warnUnknown(slot, entry, KEY_FIELDS);
+        for (const field of Object.keys(entry)) {
+          if (field === "key" || !KEY_FIELDS.has(field)) continue;
+          check(`${slot}.${field}`, () => normalizeKeys(name, [{ key: entry.key, [field]: entry[field] }], false, [], baseDir));
+        }
+      }
+      check(slot, () => normalizeKeys(name, [entry], false, [], baseDir));
+    });
+    else errors.add(`${path}.keys: expected an array`);
+    if (record(provider.billingAccounts)) {
+      for (const [id, ref] of Object.entries(provider.billingAccounts)) checkRef(ref, `${path}.billingAccounts.${id}`);
+    }
+    const notes: string[] = [];
+    check(path, () => {
+      const normalized = normalizeProvider(name, provider, raw.version, notes, baseDir, false);
+      validateProvider(name, normalized);
+    });
+    for (const note of notes) if (note.includes("never read")) warnings.add(`$.providers.${note}`);
+  }
+  return result();
+}
+
 export function sanitizedConfig(config: ToolkitConfig): unknown {
   return {
     version: config.version,
     statePath: config.statePath,
     profile: config.profile ?? "full",
     ...(config.routing ? { routing: config.routing } : {}),
+    ...(config.cache ? { cache: knownFields(config.cache, CACHE_FIELDS) } : {}),
+    ...(config.shaping ? { shaping: knownFields(config.shaping, SHAPING_FIELDS) } : {}),
+    ...(config.secrets ? { secrets: {
+      hushkeyMode: config.secrets.hushkeyMode ?? "auto",
+      hushkeyFallback: config.secrets.hushkeyFallback ?? "none",
+      hasCli: Boolean(config.secrets.hushkeyCli), hasUrl: Boolean(config.secrets.hushkeyUrl),
+      hasTokenFile: Boolean(config.secrets.hushkeyTokenFile),
+    } } : {}),
     providers: Object.fromEntries(
       Object.entries(config.providers).map(([name, value]) => [name, {
         enabled: value.enabled,
         auto: value.auto,
         keyCount: value.keys.length,
+        keyRefSummary: keyRefSummary(value),
+        ...(value.integration.kind === "rest" ? { adapter: value.integration.adapter } : {}),
+        ...(value.integration.timeoutMs !== undefined ? { timeoutMs: value.integration.timeoutMs } : {}),
+        ...(value.paidTools?.length ? { paidTools: value.paidTools } : {}),
         ...(value.billingAccounts ? { billingAccounts: Object.keys(value.billingAccounts) } : {}),
         ...(value.strategy ? { strategy: value.strategy } : {}),
         ...tierCounts(value),

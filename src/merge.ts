@@ -1,7 +1,7 @@
 import type { SearchItem } from "./types.js";
-import { stripPageAnchor } from "./url-utils.js";
+import { normalizeNonRootPath, normalizePercentEncoding, stripPageAnchor } from "./url-utils.js";
 
-interface SearchHit {
+export interface SearchHit {
   provider: string;
   index: string;
   rank: number;
@@ -9,16 +9,27 @@ interface SearchHit {
   date?: string;
 }
 
+export interface AlsoVersion {
+  label: string;
+  url: string;
+}
+
 export interface MergedItem extends SearchItem {
   foundBy: string[];
   hits: SearchHit[];
   excerptProvider: string;
   excerptIndex: string;
+  /** Provider whose hit supplied a fallback publication date when the primary hit omitted one. */
+  dateVia?: string;
+  /** Soft-folded sibling versions on the same site (non-exact mode). */
+  also?: AlsoVersion[];
 }
 
-const TRACKING_PARAM = /^(?:utm_|fbclid$|gclid$|msclkid$|mc_cid$|mc_eid$|ref_src$|spm$|vd_source$|share_source$|share_medium$)/i;
-const RRF_K = 20;
+const TRACKING_PARAM = /^(?:utm_|fbclid$|gclid$|gbraid$|wbraid$|msclkid$|twclid$|yclid$|mc_cid$|mc_eid$|ref_src$|spm$|spm_id_from$|vd_source$|share_source$|share_medium$|si$|igshid$|ved$|ei$|_hsenc$|_hsmi$|mkt_tok$)/i;
+const RRF_K = 60;
 const SCORE_EPSILON = 1e-12;
+const ISO_DATE_PREFIX = /^\d{4}-\d{2}-\d{2}(?:$|[T\s])/;
+const RICH_TEXT_CAP = 1_600;
 
 /** Citation links must be absolute HTTP(S) URLs without embedded credentials. */
 export function isCitationUrl(value: unknown): value is string {
@@ -45,7 +56,35 @@ export function canonicalUrl(value: string): string {
   }
 }
 
+/**
+ * Deduplication and cross-source corroboration key:
+ * - merges http:// into https:// for the same origin (keeping non-default ports distinct)
+ * - strips trailing slashes on non-root paths
+ * - removes tracking parameters and sorts remaining query keys
+ * - uppercases percent-encoded hex octets without decoding reserved delimiters
+ *
+ * Displayed citation URLs still keep the original (preferably HTTPS) URL.
+ */
+export function dedupeUrlKey(value: string): string {
+  try {
+    const url = new URL(value);
+    stripPageAnchor(url);
+    if (url.protocol === "http:") {
+      url.protocol = "https:";
+    }
+    url.pathname = normalizeNonRootPath(url.pathname);
+    for (const key of new Set(url.searchParams.keys())) {
+      if (TRACKING_PARAM.test(key)) url.searchParams.delete(key);
+    }
+    url.searchParams.sort();
+    return normalizePercentEncoding(url.href);
+  } catch {
+    return value.trim();
+  }
+}
+
 const RELEASE_VERSION = /\bv?(\d+)\.\d+\.\d+\b/gi;
+const EXACT_RELEASE_VERSION = /\b(v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\b/i;
 const PATH_MAJOR_VERSION = /\/(v\d+)(?:\.\d+)*(?:\/|$)/i;
 const TITLE_HAS_VERSION = /\bv\d+(?:\.\d+)*\b/i;
 const HAS_CJK = /[\u3400-\u9fff]/;
@@ -84,7 +123,7 @@ function isGenericOrShortTitle(title: string, hostname: string): boolean {
 }
 
 /**
- * Family heuristic for evaluation only. Never merge evidence by this key.
+ * Family heuristic for evaluation and soft same-site version folding. Never merge evidence by this key.
  * Group the same site and non-generic title with x.y.z releases normalized to vX. Node's
  * v24.13.1 and v24.17.0 docs for one module collapse, while v20.x vs v24.x
  * stay distinct; two-part versions (V4.1 vs V4.2) and distinct pages sharing
@@ -119,11 +158,24 @@ export function scopeRank(item: SearchItem): number {
   return (unverified ? 2 : 0) + Number(item.dateWindow === "unknown");
 }
 
-/** Pick a whole hit so the excerpt, title, URL and date always have the same source. */
+function hitRichness(item: SearchItem): number {
+  const textLen = item.text?.trim().length ?? 0;
+  const cappedLen = Math.min(textLen, RICH_TEXT_CAP);
+  const highlightsBonus = item.highlights?.length ? 200 : 0;
+  const dateBonus = item.date ? (textLen >= 40 ? 40 : 5) : 0;
+  const httpsBonus = /^https:\/\//i.test(item.url ?? "") ? 10 : 0;
+  return cappedLen + highlightsBonus + dateBonus + httpsBonus;
+}
+
+/** Pick the strongest whole hit using scopeRank, highlights presence, capped text density, date, and HTTPS preference. */
 function preferHit(candidate: SearchItem, current: SearchItem): boolean {
   const diff = scopeRank(candidate) - scopeRank(current);
   if (diff !== 0) return diff < 0;
-  return (candidate.text?.length ?? 0) > (current.text?.length ?? 0);
+  return hitRichness(candidate) > hitRichness(current);
+}
+
+function isHttpsUrl(url: string | undefined): boolean {
+  return typeof url === "string" && /^https:\/\//i.test(url);
 }
 
 export function dedupeItems<T extends SearchItem>(items: T[], limit?: number): T[] {
@@ -135,11 +187,21 @@ export function dedupeItems<T extends SearchItem>(items: T[], limit?: number): T
       seen.set(`anonymous:${position}`, item);
       continue;
     }
-    const key = `${image ? "image" : "page"}:${canonicalUrl(url)}`;
+    const key = `${image ? "image" : "page"}:${dedupeUrlKey(url)}`;
     const existing = seen.get(key);
-    if (!existing || preferHit(item, existing)) {
-      seen.set(key, { ...item, sourceRank: existing?.sourceRank ?? item.sourceRank ?? position + 1 });
+    if (!existing) {
+      seen.set(key, { ...item, sourceRank: item.sourceRank ?? position + 1 });
+      continue;
     }
+    const best = preferHit(item, existing) ? item : existing;
+    const other = best === item ? existing : item;
+    // Prefer an original HTTPS citation URL when http:// and https:// collapse to the same document.
+    const preferredUrl = !image && !isHttpsUrl(best.url) && isHttpsUrl(other.url) ? other.url : best.url;
+    seen.set(key, {
+      ...best,
+      ...(preferredUrl !== best.url ? { url: preferredUrl } : {}),
+      sourceRank: existing.sourceRank ?? item.sourceRank ?? position + 1,
+    });
   }
   const result = Array.from(seen.values());
   return limit === undefined ? result : result.slice(0, limit);
@@ -147,6 +209,7 @@ export function dedupeItems<T extends SearchItem>(items: T[], limit?: number): T
 
 interface MergeEntry {
   item: SearchItem;
+  bestHttpsUrl?: string;
   excerptProvider: string;
   excerptIndex: string;
   hits: Map<string, SearchHit>;
@@ -154,7 +217,24 @@ interface MergeEntry {
   firstSeen: number;
 }
 
-/** Reciprocal Rank Fusion counts only the best rank per index for each document. */
+function pickFallbackDate(hits: readonly SearchHit[]): { date: string; provider: string } | undefined {
+  const withDate = hits.filter((hit): hit is SearchHit & { date: string } => Boolean(hit.date?.trim()));
+  if (!withDate.length) return undefined;
+  withDate.sort((a, b) => {
+    const aIso = ISO_DATE_PREFIX.test(a.date) ? 1 : 0;
+    const bIso = ISO_DATE_PREFIX.test(b.date) ? 1 : 0;
+    if (bIso !== aIso) return bIso - aIso;
+    return a.rank - b.rank;
+  });
+  const chosen = withDate[0]!;
+  return { date: chosen.date, provider: chosen.provider };
+}
+
+/**
+ * Reciprocal Rank Fusion (k=60) counting only the best rank per index for each document.
+ * Deduplicates across http/https, trailing slashes, tracking params, and percent-case while
+ * retaining the original HTTPS URL and backfilling missing publication dates from sibling hits.
+ */
 export function mergeItems(
   lists: Array<{ provider: string; index?: string; items: SearchItem[] }>,
   limit: number,
@@ -165,11 +245,21 @@ export function mergeItems(
     for (const { provider, index = provider, items } of lists) {
       const item = items[position];
       if (!item || !isCitationUrl(item.url)) continue;
-      const key = canonicalUrl(item.url);
+      const key = dedupeUrlKey(item.url);
       let entry = merged.get(key);
       if (!entry) {
-        entry = { item, excerptProvider: provider, excerptIndex: index, hits: new Map(), score: 0, firstSeen: merged.size };
+        entry = {
+          item,
+          ...(isHttpsUrl(item.url) ? { bestHttpsUrl: item.url } : {}),
+          excerptProvider: provider,
+          excerptIndex: index,
+          hits: new Map(),
+          score: 0,
+          firstSeen: merged.size,
+        };
         merged.set(key, entry);
+      } else if (!entry.bestHttpsUrl && isHttpsUrl(item.url)) {
+        entry.bestHttpsUrl = item.url;
       }
       const rank = item.sourceRank ?? position + 1;
       const previous = entry.hits.get(index);
@@ -180,6 +270,7 @@ export function mergeItems(
         entry.item = item;
         entry.excerptProvider = provider;
         entry.excerptIndex = index;
+        if (isHttpsUrl(item.url)) entry.bestHttpsUrl = item.url;
       }
     }
   }
@@ -195,9 +286,68 @@ export function mergeItems(
     return (b.hits.size - a.hits.size) || (a.firstSeen - b.firstSeen);
   }).slice(0, limit).map((entry) => {
     const hits = Array.from(entry.hits.values());
+    const url = !isHttpsUrl(entry.item.url) && entry.bestHttpsUrl ? entry.bestHttpsUrl : entry.item.url;
+    const fallbackDate = !entry.item.date ? pickFallbackDate(hits) : undefined;
     return {
-      ...entry.item, foundBy: hits.map((hit) => hit.provider), hits,
-      excerptProvider: entry.excerptProvider, excerptIndex: entry.excerptIndex,
+      ...entry.item,
+      url,
+      ...(fallbackDate ? { date: fallbackDate.date, dateVia: fallbackDate.provider } : {}),
+      foundBy: hits.map((hit) => hit.provider),
+      hits,
+      excerptProvider: entry.excerptProvider,
+      excerptIndex: entry.excerptIndex,
     };
   });
+}
+
+function versionLabelFor(item: { title?: string | undefined; url: string }): string {
+  const fromUrl = item.url.match(EXACT_RELEASE_VERSION)?.[1];
+  if (fromUrl) return fromUrl;
+  const fromTitle = item.title?.match(EXACT_RELEASE_VERSION)?.[1];
+  if (fromTitle) return fromTitle;
+  try {
+    const parsed = new URL(item.url);
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const tail = segments[segments.length - 1];
+    if (tail) return tail;
+  } catch {
+    // Fall back to title or raw URL.
+  }
+  return item.title?.trim() || item.url;
+}
+
+/**
+ * Soft-fold same-site patch versions / alternate formats (via `nearDuplicateKey`)
+ * onto the primary result's `also` array without dropping any URL.
+ * Skipped in `exact` mode so every release remains a top-level entry.
+ */
+export function foldNearDuplicates<T extends SearchItem>(
+  items: readonly T[],
+  options: { exact?: boolean } = {},
+): Array<T & { also?: AlsoVersion[] }> {
+  if (options.exact || items.length < 2) return items.map((item) => ({ ...item }));
+  const groups = new Map<string, { primary: T & { also?: AlsoVersion[] }; seenUrls: Set<string> }>();
+  const out: Array<T & { also?: AlsoVersion[] }> = [];
+
+  for (const item of items) {
+    if (!item?.url) {
+      out.push({ ...item });
+      continue;
+    }
+    const family = nearDuplicateKey(item);
+    const urlKey = dedupeUrlKey(item.url);
+    const existing = groups.get(family);
+    if (!existing) {
+      const clone: T & { also?: AlsoVersion[] } = { ...item };
+      groups.set(family, { primary: clone, seenUrls: new Set([urlKey]) });
+      out.push(clone);
+      continue;
+    }
+    if (existing.seenUrls.has(urlKey)) continue;
+    existing.seenUrls.add(urlKey);
+    const also = existing.primary.also ?? [];
+    also.push({ label: versionLabelFor(item), url: item.url });
+    existing.primary.also = also;
+  }
+  return out;
 }

@@ -1,4 +1,25 @@
-import type { NormalizedFetchPageError } from "./types.js";
+import type { ActionableErrorCode, ActionableErrorPayload, NormalizedFetchPageError } from "./types.js";
+
+export interface AutoAttempt {
+  provider: string;
+  tool: string;
+  candidateRank: number;
+  outcome: "success" | "error" | "empty" | "thin_fallback" | "skipped" | "cancelled";
+  status?: number;
+}
+
+export class AutoFailure extends Error {
+  declare readonly cause: unknown;
+
+  constructor(message: string, readonly attempts: AutoAttempt[], readonly transient: boolean, error: unknown) {
+    super(message, { cause: error });
+  }
+}
+
+function originalFailure(error: unknown): unknown {
+  while (error instanceof AutoFailure) error = error.cause;
+  return error;
+}
 
 /** An HTTP-level failure from a provider API. */
 export class HttpError extends Error {
@@ -28,6 +49,8 @@ export type FaultScope =
 
 export type ExecutionAcceptance = "not_accepted" | "accepted" | "unknown";
 export type KeyFaultKind = "auth" | "rate_limit" | "exhausted";
+/** Which key slots (if any) a structured workspace/provider fault should bench. */
+export type FaultBenchScope = "none" | "slot" | "account";
 
 export interface ProviderFaultOptions {
   readonly scope: FaultScope;
@@ -41,6 +64,8 @@ export interface ProviderFaultOptions {
   readonly maxKeyRetries?: number | undefined;
   /** True when a key-level exhaustion fault applies to every sibling slot sharing the same `account`. */
   readonly accountScoped?: boolean | undefined;
+  /** Explicit key/account benching scope for workspace faults ("none" protects healthy keys on per-vertical limits like INDEX_DAILY_LIMIT). */
+  readonly benchScope?: FaultBenchScope | undefined;
 }
 
 /**
@@ -56,6 +81,7 @@ export class ProviderFaultError extends Error {
   readonly stopProviderFailover: boolean;
   readonly maxKeyRetries?: number;
   readonly accountScoped?: boolean;
+  readonly benchScope?: FaultBenchScope;
 
   constructor(message: string, options: ProviderFaultOptions) {
     super(message);
@@ -68,6 +94,7 @@ export class ProviderFaultError extends Error {
     this.stopProviderFailover = options.stopProviderFailover ?? (options.acceptance !== "not_accepted");
     if (options.maxKeyRetries !== undefined) this.maxKeyRetries = options.maxKeyRetries;
     if (options.accountScoped !== undefined) this.accountScoped = options.accountScoped;
+    if (options.benchScope !== undefined) this.benchScope = options.benchScope;
   }
 
   get rejectedKeyFault(): KeyFaultKind | undefined {
@@ -99,6 +126,7 @@ export class MonidError extends ProviderFaultError {
 }
 
 export function retryAfterMsFromError(error: unknown): number | undefined {
+  error = originalFailure(error);
   if (error instanceof HttpError || error instanceof ProviderFaultError) return error.retryAfterMs;
   return undefined;
 }
@@ -167,6 +195,37 @@ export class InvalidRequestError extends Error {
 }
 
 /**
+ * Upstream rejected an adapter-generated request contract (deprecated parameter, changed enum,
+ * unknown wire field). Never retries keys on the same provider, but automatic read-only routes
+ * may fail over once to a different index and temporarily demote the offending tool.
+ */
+export class ProviderRejectedError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly field?: string;
+
+  constructor(
+    message: string,
+    options: { status?: number; code?: string; field?: string } = {},
+  ) {
+    super(message);
+    this.name = "ProviderRejectedError";
+    this.status = options.status ?? 400;
+    if (options.code) this.code = options.code;
+    if (options.field) this.field = options.field;
+  }
+}
+
+/** Dedicated marker error for explicit caller-initiated cancellation (distinct from internal fetch timeouts). */
+export class CallerAbortError extends Error {
+  readonly isCallerAbort = true;
+  constructor(message = "Request aborted") {
+    super(message);
+    this.name = "AbortError";
+  }
+}
+
+/**
  * On-demand secret hydration (e.g. Hushkey / Windows Hello) failed, timed out, or is cooling down.
  * Safe to fail over to other providers without benching keys or tainting persistent EWMA health.
  */
@@ -223,6 +282,7 @@ const REQUEST_SHAPE_PATTERN = /validation error|unexpected keyword argument|inva
 const REQUEST_SHAPE_RPC_CODES = new Set([-32_601, -32_602]);
 
 export function statusFromError(error: unknown): number | undefined {
+  error = originalFailure(error);
   if (error instanceof ProviderFaultError) {
     // Use a key-specific status for the rotation store, never a downstream status.
     switch (error.rejectedKeyFault) {
@@ -233,6 +293,7 @@ export function statusFromError(error: unknown): number | undefined {
     }
   }
   if (error instanceof InvalidRequestError) return error.status;
+  if (error instanceof ProviderRejectedError) return error.status;
   if (error instanceof HttpError) return error.status;
   if (error instanceof ToolResultError) return error.status;
   if (error instanceof TargetPageError || error instanceof CapabilityGateError) return undefined;
@@ -300,20 +361,22 @@ export function isKeyFaultStatus(status: number | undefined): boolean {
   return status === 401 || status === 402 || status === 403 || status === 429;
 }
 
-/** Return a standard AbortError for caller-initiated cancellation. */
-export function abortError(reason?: unknown): Error {
-  if (reason instanceof Error && reason.name === "AbortError") return reason;
+/** Return a standard AbortError marked as caller-initiated cancellation. */
+export function abortError(reason?: unknown): CallerAbortError {
+  if (reason instanceof CallerAbortError) return reason;
   const message = reason instanceof Error ? reason.message : typeof reason === "string" && reason.trim() ? reason.trim() : "Request aborted";
-  const error = new Error(message);
-  error.name = "AbortError";
-  return error;
+  return new CallerAbortError(message);
 }
 
-/** True when an error represents an explicit caller abort (or the provided AbortSignal is aborted). */
+/**
+ * True when an error represents an explicit caller abort (or the provided AbortSignal is aborted).
+ * Bare upstream/internal `AbortError` instances without an aborted caller signal are treated as
+ * timeouts/transient failures rather than caller cancellation, so routing failover still runs.
+ */
 export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
   if (error instanceof ProviderFaultError && error.scope === "cancelled") return true;
   if (signal) return signal.aborted;
-  return error instanceof Error && error.name === "AbortError";
+  return error instanceof CallerAbortError;
 }
 
 /** The request ran out of time. Another key would wait just as long. */
@@ -328,22 +391,23 @@ export function isPolicyBlock(error: unknown): boolean {
   if (error instanceof ProviderFaultError) {
     return error.scope === "policy" || (error.scope === "workspace" && error.stopProviderFailover);
   }
-  if (error instanceof TargetPageError) return false;
+  if (error instanceof TargetPageError || error instanceof ProviderRejectedError) return false;
   if (error instanceof ToolResultError && error.status === undefined && pageAccessDenied(error.message)) return true;
   const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
   const status = statusFromError(error);
-  return isSpendRestriction(status, text) || status === 451
-    || (status === 403 && /policy|safety|legal|robots|content block|blocked by|restricted content/i.test(text));
+  return status === 451
+    || (status === 403 && /policy|safety|legal|robots|content block|blocked by|restricted content|prohibited_content/i.test(text));
 }
 
-// Only explicit key-level 432 rejections may rotate. PAYGO limits and spending controls
-// are final even when the gateway labels the response as an ordinary quota error.
+// Spending controls, PAYGO caps, and shared account/team/org credit exhaustion.
+// Distinct from content/legal policy_block: we never rotate inside the same exhausted account,
+// but we DO allow switching to a different independent account or failing over to another provider.
 const SHARED_SCOPE = /(?:^|[^a-z])(?:workspace|org(?:ani[sz]ation)?|team|tenant|account|project)(?:[^a-z]|$)|工作区|组织|团队|租户|账户|账号/i;
 const BUDGET_LIMIT = /spend(?:ing)?[ _-]*(?:cap|limit)|quota[ _-]for[ _-]entity[ _-]exceeded|free[ _-]*allowance[ _-]*exhausted|max[ _-]*cost[ _-]*(?:exceeded|reached)|(?:budget[ _-]*(?:cap|limit|exceeded|exhausted|reached)|(?:exceed(?:s|ed)?|over|out[ _-]of)[ _-]+(?:your[ _-]+)?budget)|pay[ _-]?(?:go|as[ _-]you[ _-]go)[ _-]limit|预算(?:上限|超限|已满|用尽|不足)|费用上限/i;
 const KEY_OR_PLAN_432_QUOTA = /(?:api[ _-]?)?key[ _-]+(?:usage[ _-]+)?(?:limit|quota|cap)|exceed(?:s|ed)?\s+(?:your\s+)?plan(?:'s)?\s+(?:set\s+)?(?:usage|quota|credit|monthly)?\s*(?:limit|allowance|cap)/i;
 const SPEND_RESTRICTION_STATUSES = new Set([400, 402, 403, 429, 432, 433]);
 
-function isSpendRestriction(status: number | undefined, text: string): boolean {
+export function isSpendRestriction(status: number | undefined, text: string): boolean {
   if (status === 433) return true;
   if (status !== undefined && !SPEND_RESTRICTION_STATUSES.has(status)) return false;
   if (BUDGET_LIMIT.test(text)) return true;
@@ -394,8 +458,21 @@ function canFailoverProvider(error: unknown, status: number | undefined): boolea
   return /abort|timeout|timed out|fetch failed|econnreset|econnrefused|enotfound|connection reset|connection closed|rate limit|too many requests|temporar(?:y|ily) unavailable|service unavailable|overloaded|please retry|try again|no healthy key slots|crawl_not_found|crawl_failed|extract_failed|scrape_failed/i.test(text);
 }
 
-type FailureKind = "caller_abort" | "invalid_request" | "policy_block" | "target_page" | "plan_limit" | "shared_rate_limit"
-  | "quota_exhausted" | "key_auth" | "rate_limit" | "timeout" | "transient_upstream" | "tool_error";
+export type FailureKind =
+  | "caller_abort"
+  | "invalid_request"
+  | "adapter_contract"
+  | "policy_block"
+  | "target_page"
+  | "plan_limit"
+  | "shared_rate_limit"
+  | "account_exhausted"
+  | "quota_exhausted"
+  | "key_auth"
+  | "rate_limit"
+  | "timeout"
+  | "transient_upstream"
+  | "tool_error";
 
 export function classifyFailure(error: unknown, ctx?: { intent?: ToolIntent; signal?: AbortSignal; idempotent?: boolean; rejectionOnly?: boolean }): {
   kind: FailureKind;
@@ -407,6 +484,7 @@ export function classifyFailure(error: unknown, ctx?: { intent?: ToolIntent; sig
   penalizeProvider: boolean;
   providerWide: boolean;
 } {
+  error = originalFailure(error);
   const status = statusFromError(error)
     ?? (ctx?.intent && error instanceof ToolResultError ? keyFaultStatusFromToolText(error.message, ctx.intent) : undefined);
   let kind: FailureKind;
@@ -416,17 +494,20 @@ export function classifyFailure(error: unknown, ctx?: { intent?: ToolIntent; sig
     else if (error.rejectedKeyFault === "rate_limit") kind = "rate_limit";
     else if (error.rejectedKeyFault === "exhausted") kind = "quota_exhausted";
     else if (!error.stopProviderFailover && error.scope === "workspace" && error.status === 429) kind = "shared_rate_limit";
-    else if (!error.stopProviderFailover && error.scope === "workspace" && error.status === 402) kind = "quota_exhausted";
+    else if (!error.stopProviderFailover && error.scope === "workspace" && error.status === 402) kind = "account_exhausted";
     else if (isPolicyBlock(error)) kind = "policy_block";
     else if (error.scope === "target") kind = "target_page";
     else if (error.scope === "request") kind = "invalid_request";
     else if (!error.stopProviderFailover && (error.scope === "gateway" || error.scope === "provider")) kind = "transient_upstream";
     else kind = "tool_error";
-    const benchKey = error.rejectedKeyFault !== undefined && kind !== "caller_abort";
-    const maxKeyRetries = benchKey ? (error.maxKeyRetries ?? (error.stopProviderFailover ? 1 : 2)) : 0;
+    const explicitBench = error.benchScope === "none" ? false : error.benchScope === "slot" || error.benchScope === "account" ? true : undefined;
+    const benchKey = kind !== "caller_abort" && (explicitBench ?? (error.rejectedKeyFault !== undefined || kind === "account_exhausted"));
+    const maxKeyRetries = error.rejectedKeyFault !== undefined && kind !== "caller_abort"
+      ? (error.maxKeyRetries ?? (error.stopProviderFailover ? 1 : 2))
+      : 0;
     const failoverProvider = !error.stopProviderFailover && ctx?.idempotent !== false
       && kind !== "caller_abort" && kind !== "invalid_request" && kind !== "policy_block"
-      && (benchKey || kind === "shared_rate_limit" || kind === "quota_exhausted" || kind === "transient_upstream"
+      && (benchKey || kind === "shared_rate_limit" || kind === "account_exhausted" || kind === "quota_exhausted" || kind === "transient_upstream"
         || (kind === "target_page" && !isTerminalPageError(error)));
     const penalizeProvider = failoverProvider && kind !== "target_page" && !(error instanceof SecretUnavailableError);
     return {
@@ -434,14 +515,28 @@ export function classifyFailure(error: unknown, ctx?: { intent?: ToolIntent; sig
       retryNextKey: maxKeyRetries > 0, maxKeyRetries, benchKey,
       failoverProvider,
       penalizeProvider,
-      providerWide: failoverProvider && kind !== "quota_exhausted" && kind !== "target_page"
+      providerWide: failoverProvider && kind !== "quota_exhausted" && kind !== "account_exhausted" && kind !== "target_page"
         && (kind === "shared_rate_limit" || kind === "transient_upstream" || kind === "rate_limit" || status === 401 || (status !== undefined && status >= 500)),
+    };
+  }
+  if (error instanceof ProviderRejectedError) {
+    const failoverProvider = ctx?.idempotent !== false;
+    return {
+      kind: "adapter_contract",
+      status: error.status,
+      retryNextKey: false,
+      maxKeyRetries: 0,
+      benchKey: false,
+      failoverProvider,
+      penalizeProvider: false,
+      providerWide: false,
     };
   }
   if (isAbortError(error, ctx?.signal)) kind = "caller_abort";
   else if (error instanceof TargetPageError || isTerminalPageError(error)) kind = "target_page";
   else if (error instanceof InvalidRequestError) kind = "invalid_request";
-  else if (isSpendRestriction(status, errorText(error))) kind = "policy_block";
+  else if (status === 451) kind = "policy_block";
+  else if (isSpendRestriction(status, errorText(error))) kind = "account_exhausted";
   else if (isSharedRateLimit(error)) kind = "shared_rate_limit";
   else if (isQuotaExhausted(error)) kind = "quota_exhausted";
   else if (error instanceof CapabilityGateError || isPlanLimit(error)) kind = "plan_limit";
@@ -455,9 +550,9 @@ export function classifyFailure(error: unknown, ctx?: { intent?: ToolIntent; sig
   else if (!(error instanceof ToolResultError) || (status !== undefined && status >= 500)) kind = "transient_upstream";
   else kind = "tool_error";
 
-  const benchKey = kind === "quota_exhausted" || kind === "key_auth" || kind === "rate_limit";
+  const benchKey = kind === "quota_exhausted" || kind === "account_exhausted" || kind === "key_auth" || kind === "rate_limit";
   let maxKeyRetries = 0;
-  if (benchKey || (kind === "plan_limit" && !(error instanceof CapabilityGateError))) {
+  if (kind === "quota_exhausted" || kind === "key_auth" || kind === "rate_limit" || (kind === "plan_limit" && !(error instanceof CapabilityGateError))) {
     maxKeyRetries = 2;
   } else if (kind === "transient_upstream" && ctx?.idempotent !== false
     && !(error instanceof HttpError && error.noKeyRetry)
@@ -467,10 +562,10 @@ export function classifyFailure(error: unknown, ctx?: { intent?: ToolIntent; sig
   if (ctx?.idempotent === false) {
     const rejected = (error instanceof HttpError && !error.noKeyRetry)
       || (ctx.rejectionOnly && error instanceof ToolResultError && error.rejectedBeforeExecution);
-    if (!rejected || !benchKey) maxKeyRetries = 0;
+    if (!rejected || !benchKey || kind === "account_exhausted") maxKeyRetries = 0;
   }
   const failoverProvider = ctx?.idempotent !== false && kind !== "caller_abort" && kind !== "invalid_request" && kind !== "policy_block"
-    && (kind === "timeout" || kind === "shared_rate_limit" || canFailoverProvider(error, status) || isConnectionFailure(error));
+    && (kind === "timeout" || kind === "shared_rate_limit" || kind === "account_exhausted" || canFailoverProvider(error, status) || isConnectionFailure(error));
   const penalizeProvider = failoverProvider && kind !== "plan_limit" && kind !== "target_page" && !isLocalNoHealthySlotsError(error);
   return {
     kind,
@@ -480,7 +575,7 @@ export function classifyFailure(error: unknown, ctx?: { intent?: ToolIntent; sig
     benchKey,
     failoverProvider,
     penalizeProvider,
-    providerWide: failoverProvider && kind !== "quota_exhausted" && kind !== "target_page" && kind !== "plan_limit"
+    providerWide: failoverProvider && kind !== "quota_exhausted" && kind !== "account_exhausted" && kind !== "target_page" && kind !== "plan_limit"
       && (kind === "timeout" || status === undefined || status === 401 || kind === "rate_limit" || kind === "shared_rate_limit" || status >= 500),
   };
 }
@@ -527,4 +622,177 @@ export function parseRetryAfter(value: string | null | undefined, now = Date.now
   if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000);
   const date = Date.parse(value);
   return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
+}
+
+/** Map any toolkit/upstream error into a compact, actionable error contract for MCP & CLI. */
+export function toActionableError(
+  error: unknown,
+  cleanMessage: string,
+  ctx?: { toolName?: string; signal?: AbortSignal },
+): ActionableErrorPayload {
+  error = originalFailure(error);
+  const retryAfterMs = retryAfterMsFromError(error);
+  const retryAfterSec = retryAfterMs !== undefined && retryAfterMs > 0 ? Math.max(1, Math.ceil(retryAfterMs / 1_000)) : undefined;
+  const classified = classifyFailure(error, ctx?.signal ? { signal: ctx.signal } : undefined);
+  const msg = cleanMessage.trim() || "Unknown error";
+
+  if (error instanceof ProviderFaultError && error.acceptance !== "not_accepted") {
+    return {
+      code: error instanceof MonidError || classified.kind === "policy_block" ? "POLICY_BLOCKED" : "UPSTREAM_ERROR",
+      retryable: false,
+      ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+      ...(classified.status !== undefined ? { httpStatus: classified.status } : {}),
+      message: msg,
+      next: "Do NOT resubmit automatically under any key or provider. Reconcile the original task receipt first.",
+    };
+  }
+  if (error instanceof SecretUnavailableError) {
+    return {
+      code: "AUTH_OR_SECRET_ERROR",
+      retryable: true,
+      ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+      message: msg,
+      next: retryAfterSec
+        ? `Unlock Hushkey/credentials and retry after ${retryAfterSec}s, or use an already-available provider.`
+        : "Unlock Hushkey or configure the missing secret reference, then retry.",
+    };
+  }
+  if (error instanceof MonidError) {
+    return {
+      code: classified.kind === "rate_limit" ? "RATE_LIMITED" : classified.kind === "key_auth" ? "AUTH_OR_SECRET_ERROR" : "POLICY_BLOCKED",
+      retryable: false,
+      ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+      ...(classified.status !== undefined ? { httpStatus: classified.status } : {}),
+      message: msg,
+      next: "Respect Monid workspace/pricing limits and stop retrying this operation.",
+    };
+  }
+  if (/not allowed for this token|not available for this token|requires owner access/i.test(errorText(error))) {
+    return {
+      code: "POLICY_BLOCKED",
+      retryable: false,
+      message: msg,
+      next: "This token policy restricts the requested tool or argument; adjust parameters or stop.",
+    };
+  }
+  if (isLocalNoHealthySlotsError(error)) {
+    const recoveryMatch = errorText(error).match(/next recovery at ([^)\s]+)/i);
+    let waitSec = retryAfterSec;
+    if (waitSec === undefined && recoveryMatch?.[1]) {
+      const ts = Date.parse(recoveryMatch[1]);
+      if (Number.isFinite(ts) && ts > Date.now()) {
+        waitSec = Math.max(1, Math.ceil((ts - Date.now()) / 1_000));
+      }
+    }
+    return {
+      code: "POOL_EXHAUSTED",
+      retryable: true,
+      ...(waitSec !== undefined ? { retryAfterSec: waitSec } : {}),
+      message: msg,
+      next: waitSec
+        ? `Wait ~${waitSec}s for the next slot recovery, or inspect pool health with search_pool_status.`
+        : "All candidate slots are currently cooling down; inspect pool health with search_pool_status.",
+    };
+  }
+
+  let code: ActionableErrorCode;
+  let retryable: boolean;
+  let next: string;
+
+  switch (classified.kind) {
+    case "invalid_request":
+      code = "INVALID_ARGUMENT";
+      retryable = false;
+      next = ctx?.toolName
+        ? `Fix the invalid parameters for ${ctx.toolName} (check required fields, value ranges, and mutually exclusive options).`
+        : "Fix the invalid parameters and retry.";
+      break;
+    case "target_page": {
+      const terminal = isTerminalPageError(error);
+      code = "TARGET_BLOCKED";
+      retryable = !terminal;
+      next = terminal
+        ? "Stop retrying this URL; try another search result or ask the user to open it directly."
+        : "The page could not be extracted cleanly; retry once with quality=\"max\" if JS rendering is needed.";
+      break;
+    }
+    case "policy_block":
+      code = "POLICY_BLOCKED";
+      retryable = false;
+      next = "The provider or policy refused this request; do not bypass or retry unchanged.";
+      break;
+    case "rate_limit":
+    case "shared_rate_limit":
+      code = "RATE_LIMITED";
+      retryable = true;
+      next = retryAfterSec
+        ? `Wait ${retryAfterSec}s before retrying, or switch to another available provider.`
+        : "Back off briefly before retrying, or try another provider.";
+      break;
+    case "quota_exhausted":
+    case "account_exhausted":
+    case "plan_limit":
+      code = "QUOTA_EXHAUSTED";
+      retryable = false;
+      next = "Provider quota or plan limit reached; check balances with `search-toolkit quota` or use another provider.";
+      break;
+    case "key_auth":
+      code = "AUTH_OR_SECRET_ERROR";
+      retryable = false;
+      next = "Provider credentials were rejected; verify configured API keys with `search-toolkit doctor`.";
+      break;
+    case "caller_abort":
+      code = "UPSTREAM_ERROR";
+      retryable = false;
+      next = "The request was cancelled by the caller.";
+      break;
+    case "adapter_contract":
+    case "timeout":
+    case "transient_upstream":
+    case "tool_error":
+    default:
+      code = "UPSTREAM_ERROR";
+      retryable = classified.kind !== "tool_error";
+      next = classified.kind === "timeout"
+        ? "The upstream request timed out; narrow the query/page or retry."
+        : "Retry once or try an alternate provider via provider_call.";
+      break;
+  }
+
+  return {
+    code,
+    retryable,
+    ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+    ...(classified.status !== undefined ? { httpStatus: classified.status } : {}),
+    message: msg,
+    next,
+  };
+}
+
+/** Compact 3-line actionable text envelope for MCP error responses. */
+export function formatActionableError(payload: ActionableErrorPayload): string {
+  const retryPart = payload.retryable ? "yes" : "no";
+  const waitPart = payload.retryAfterSec !== undefined ? ` | retry_after=${payload.retryAfterSec}s` : "";
+  return `[error: ${payload.code} | retryable=${retryPart}${waitPart}]\n${payload.message}\nNext: ${payload.next}`;
+}
+
+/** Map an ActionableErrorCode to consistent CLI exit codes (0 ok, 1 upstream/runtime, 2 usage/config, 3 quota/rate, 4 blocked, 5 auth/secret). */
+export function cliExitCodeForError(code: ActionableErrorCode): number {
+  switch (code) {
+    case "INVALID_ARGUMENT":
+    case "CONFIG_ERROR":
+      return 2;
+    case "RATE_LIMITED":
+    case "POOL_EXHAUSTED":
+    case "QUOTA_EXHAUSTED":
+      return 3;
+    case "TARGET_BLOCKED":
+    case "POLICY_BLOCKED":
+      return 4;
+    case "AUTH_OR_SECRET_ERROR":
+      return 5;
+    case "UPSTREAM_ERROR":
+    default:
+      return 1;
+  }
 }

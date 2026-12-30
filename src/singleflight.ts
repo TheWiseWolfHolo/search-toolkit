@@ -4,11 +4,31 @@ export class Singleflight<T> {
   private readonly controller = new AbortController();
   readonly promise: Promise<T>;
   private waiters = 0;
+  private settled = false;
+  private removed = false;
 
-  constructor(work: (signal: AbortSignal) => Promise<T>, private readonly remove: () => void) {
-    this.promise = Promise.resolve().then(() => work(this.controller.signal)).finally(remove);
+  constructor(
+    work: (signal: AbortSignal) => Promise<T>,
+    private readonly remove: () => void,
+    onWorkCreated?: (promise: Promise<unknown>) => void,
+  ) {
+    this.promise = Promise.resolve().then(async () => {
+      try {
+        return await work(this.controller.signal);
+      } finally {
+        this.settled = true;
+        this.detach();
+      }
+    });
     // The last waiter can leave before the shared work settles.
     void this.promise.catch(() => undefined);
+    onWorkCreated?.(this.promise);
+  }
+
+  private detach(): void {
+    if (this.removed) return;
+    this.removed = true;
+    this.remove();
   }
 
   async join(signal?: AbortSignal): Promise<T> {
@@ -25,8 +45,8 @@ export class Singleflight<T> {
       return await new Promise<T>((resolve, reject) => {
         onAbort = () => {
           release();
-          if (this.waiters === 0) {
-            this.remove();
+          if (!this.settled && this.waiters === 0) {
+            this.detach();
             this.controller.abort(signal.reason);
           }
           reject(abortError(signal.reason));

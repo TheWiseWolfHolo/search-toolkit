@@ -1,15 +1,32 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { abortError, HttpError, InvalidRequestError, statusFromError, TargetPageError } from "../../errors.js";
-import { cleanError } from "../../provenance.js";
+import {
+  CallerAbortError, HttpError, InvalidRequestError, statusFromError, TargetPageError,
+} from "../../errors.js";
+import { cleanError, redact } from "../../provenance.js";
 import type { NormalizedFetchPage, NormalizedFetchPageError, ProviderConfig, SearchItem } from "../../types.js";
 import {
-  cleanHosts, collectValidatedUrls, endpointOf, formatExtractedPage, READ_ONLY_OPEN, requestJson, searchTool, timeoutOf,
+  cleanHosts, collectValidatedUrls, READ_ONLY_OPEN, searchTool, timeoutOf,
   type RestAdapter, type RestAdapterContext,
 } from "../base.js";
+import { finalizeBatchFetch, mapWithConcurrency } from "../batch-fetch.js";
+import { postProviderJson, resolveProviderEndpoint, type HttpErrorContext } from "../http.js";
 import {
   arrayArg, DEFAULT_ITEM_TEXT_CHARS, normalizeYouKnowledge, normalizeYouSection, numberArg, objectRecord,
   pickDate, stringArg, stringValue,
 } from "../normalize.js";
+import { requireNonBlankQuery } from "../schema.js";
+
+const YOU_SEARCH_ROOT = "https://ydc-index.io";
+const YOU_ANSWER_ROOT = "https://api.you.com";
+const YOU_KNOWN_SUFFIXES = [
+  "/v1/search",
+  "/v1/extract",
+  "/v1/answer",
+  "/search",
+  "/extract",
+  "/answer",
+  "/v1",
+] as const;
 
 const FULL_PAGE_MAX_CHARS = 32_000;
 const CONTENTS_CONCURRENCY = 3;
@@ -50,55 +67,56 @@ function youAnswerEndpoint(config: ProviderConfig | undefined): string {
     try {
       const host = new URL(configured).hostname.toLowerCase();
       if (host === "ydc-index.io" || host.endsWith(".ydc-index.io")) {
-        return "https://api.you.com/v1/answer";
+        return `${YOU_ANSWER_ROOT}/v1/answer`;
       }
     } catch {
-      // Fall through to endpointOf for non-URL values.
+      // Fall through to resolveProviderEndpoint for non-URL values.
     }
   }
-  return endpointOf(config, "https://api.you.com", "/v1/answer");
+  return resolveProviderEndpoint(config, YOU_ANSWER_ROOT, "/v1/answer", YOU_KNOWN_SUFFIXES);
 }
 
-function parseYouErrorPayload(message: string): { code: string; reason: string } {
-  const jsonStart = message.indexOf("{");
-  if (jsonStart >= 0) {
-    try {
-      const parsed = objectRecord(JSON.parse(message.slice(jsonStart)));
-      const errObj = objectRecord(parsed.error);
-      const details = objectRecord(errObj.details ?? parsed.details);
-      const code = (stringValue(errObj.code) ?? stringValue(parsed.code) ?? "").trim().toLowerCase();
-      const reason = (stringValue(details.reason) ?? stringValue(parsed.reason) ?? "").trim().toLowerCase();
-      return { code, reason };
-    } catch {
-      // Truncated or non-JSON error body; fall back to field regexes below.
-    }
+function parseYouErrorFields(
+  parsed: Record<string, unknown> | undefined,
+  rawText: string,
+): { code: string; reason: string } {
+  if (parsed) {
+    const errObj = objectRecord(parsed.error);
+    const details = objectRecord(errObj.details ?? parsed.details);
+    const code = (stringValue(errObj.code) ?? stringValue(parsed.code) ?? "").trim().toLowerCase();
+    const reason = (stringValue(details.reason) ?? stringValue(parsed.reason) ?? "").trim().toLowerCase();
+    if (code || reason) return { code, reason };
   }
-  const codeMatch = message.match(/"code"\s*:\s*"([^"]+)"/i);
-  const reasonMatch = message.match(/"reason"\s*:\s*"([^"]+)"/i);
+  const codeMatch = rawText.match(/"code"\s*:\s*"([^"]+)"/i);
+  const reasonMatch = rawText.match(/"reason"\s*:\s*"([^"]+)"/i);
   return {
     code: codeMatch?.[1]?.trim().toLowerCase() ?? "",
     reason: reasonMatch?.[1]?.trim().toLowerCase() ?? "",
   };
 }
 
-function classifyYouExtractError(error: HttpError): TargetPageError | undefined {
+/** Classify You.com /v1/extract HTTP failures on the FULL untrimmed response body before any truncation. */
+function classifyYouExtractHttpError(ctx: HttpErrorContext): Error | undefined {
+  const { status, rawText, parsed } = ctx;
   // Key, billing, rate-limit, and upstream infra errors must never be masked as target-page failures.
-  if (error.status === 401 || error.status === 402 || error.status === 403 || error.status === 429 || error.status === 500 || error.status === 503) {
+  if (status === 401 || status === 402 || status === 403 || status === 429 || status === 500 || status === 503) {
     return undefined;
   }
-  const lower = error.message.toLowerCase();
-  const { code, reason } = parseYouErrorPayload(error.message);
+  const lower = rawText.toLowerCase();
+  const { code, reason } = parseYouErrorFields(parsed, rawText);
   if (code === "invalid_request") return undefined;
 
+  const safeMsg = `HTTP ${status}: ${redact(rawText).slice(0, 500)}`;
+
   // Target-page timeout (504 / code=timeout): NEVER bench healthy key, and omit terminal status so failover works.
-  if (code === "timeout" || reason === "timeout" || (error.status === 504 && /\btimeout\b|timed[\s_]+out|timeout_s/.test(lower))) {
-    return new TargetPageError(`You.com could not read the page: ${error.message}`);
+  if (code === "timeout" || reason === "timeout" || (status === 504 && /\btimeout\b|timed[\s_]+out|timeout_s/.test(lower))) {
+    return new TargetPageError(`You.com could not read the page: ${safeMsg}`);
   }
 
   const isKnownReason = reason === "not_found" || reason === "login_required" || reason === "anti_bot"
     || reason === "unsupported_site" || YOU_NON_TERMINAL_REASONS.has(reason);
   const isTargetText = YOU_PAGE_ERROR_TEXT.test(lower)
-    || ((error.status === 502 || error.status === 422) && /\b(?:not_found|login_required|anti_bot)\b/.test(lower));
+    || ((status === 502 || status === 422) && /\b(?:not_found|login_required|anti_bot)\b/.test(lower));
 
   if (!YOU_PAGE_ERROR_CODES.has(code) && !isKnownReason && !isTargetText) {
     return undefined;
@@ -120,7 +138,7 @@ function classifyYouExtractError(error: HttpError): TargetPageError | undefined 
   } else if (code === "site_blocked" || /anti[\s_]+bot|site_blocked|\b403\b/.test(lower)) {
     pageStatus = 403;
   }
-  return new TargetPageError(`You.com could not read the page: ${error.message}`, pageStatus);
+  return new TargetPageError(`You.com could not read the page: ${safeMsg}`, pageStatus);
 }
 
 /** The estimate is a decimal string. Missing or malformed metering must not turn into a zero charge. */
@@ -145,29 +163,50 @@ function readUsage(headers: Headers): YouUsage | undefined {
   return typeof cost === "string" && /^\d+(?:\.\d+)?$/.test(cost) ? { usage, estimated_cost_usd: cost } : { usage };
 }
 
-async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  concurrency: number,
-  worker: (item: T, index: number) => Promise<R>,
-  signal?: AbortSignal,
-): Promise<Array<PromiseSettledResult<R>>> {
-  const results = new Array<PromiseSettledResult<R>>(items.length);
-  let cursor = 0;
-  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    for (;;) {
-      if (signal?.aborted) throw abortError(signal.reason);
-      const index = cursor;
-      cursor += 1;
-      if (index >= items.length) return;
-      try {
-        results[index] = { status: "fulfilled", value: await worker(items[index] as T, index) };
-      } catch (reason) {
-        results[index] = { status: "rejected", reason };
-      }
-    }
+function stringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const entry of value) {
+    if (typeof entry === "string" && entry.trim()) out.push(entry.trim());
+  }
+  return out;
+}
+
+/** Preserve highlights[], siteName, and author alongside normalizeYouSection's canonical fields. */
+function enrichYouSection(
+  rows: unknown,
+  section: "web" | "news",
+  maxChars: number,
+): Array<SearchItem & { section: string }> {
+  if (!Array.isArray(rows)) return [];
+  const baseItems = normalizeYouSection(rows, section, maxChars);
+  return baseItems.map((base, idx) => {
+    const raw = objectRecord(rows[idx]);
+    const contents = objectRecord(raw.contents);
+    const highlights = stringArray(contents.highlights);
+    const fallbackHighlights = highlights.length ? highlights : stringArray(raw.highlights);
+    const sourceObj = objectRecord(raw.source);
+    const siteName = stringValue(raw.site_name)?.trim()
+      ?? stringValue(raw.siteName)?.trim()
+      ?? stringValue(raw.publisher)?.trim()
+      ?? (typeof raw.source === "string" ? raw.source.trim() || undefined : undefined)
+      ?? stringValue(sourceObj.name)?.trim();
+    const rawAuthors = Array.isArray(raw.authors)
+      ? raw.authors
+          .map((entry) => (typeof entry === "string" ? entry.trim() : stringValue(objectRecord(entry).name)?.trim() ?? ""))
+          .filter(Boolean)
+          .join(", ")
+      : "";
+    const author = stringValue(raw.author)?.trim()
+      ?? stringValue(raw.byline)?.trim()
+      ?? (rawAuthors || undefined);
+    return {
+      ...base,
+      ...(fallbackHighlights.length ? { highlights: fallbackHighlights } : {}),
+      ...(siteName ? { siteName } : {}),
+      ...(author ? { author } : {}),
+    };
   });
-  await Promise.all(runners);
-  return results;
 }
 
 export class YouAdapter implements RestAdapter {
@@ -328,6 +367,7 @@ export class YouAdapter implements RestAdapter {
     config: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
+    const query = requireNonBlankQuery(args, "query", "you_search");
     const contentLevel = stringArg(args, "contentLevel");
     const requestedLimit = Math.max(1, Math.round(numberArg(args, "limit", 6)));
     const maxCount = contentLevel === "highlights" ? 50 : 100;
@@ -337,7 +377,7 @@ export class YouAdapter implements RestAdapter {
       warnings.push("You.com highlights mode supports count <= 50; capped limit to 50");
     }
     const body: Record<string, unknown> = {
-      query: stringArg(args, "query"),
+      query,
       count: limit,
     };
     for (const [source, target] of [
@@ -412,22 +452,24 @@ export class YouAdapter implements RestAdapter {
       };
     }
     let usage: YouUsage | undefined;
-    const data = await requestJson(endpointOf(config, "https://ydc-index.io", "/v1/search"), {
-      method: "POST",
-      headers: { "X-API-Key": key, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs: timeoutOf(config, 30_000),
-      onHeaders: (headers) => { usage = readUsage(headers); },
-      ...(context?.signal ? { signal: context.signal } : {}),
-    });
+    const data = await postProviderJson(
+      resolveProviderEndpoint(config, YOU_SEARCH_ROOT, "/v1/search", YOU_KNOWN_SUFFIXES),
+      { "X-API-Key": key },
+      body,
+      {
+        timeoutMs: timeoutOf(config, 30_000),
+        signal: context?.signal,
+        providerLabel: "You.com",
+        onHeaders: (headers) => { usage = readUsage(headers); },
+      },
+    );
     const results = data.results && typeof data.results === "object"
       ? data.results as Record<string, unknown>
       : {};
     const maxChars = contentLevel === "full_page" ? FULL_PAGE_MAX_CHARS : DEFAULT_ITEM_TEXT_CHARS;
     const knowledge = normalizeYouKnowledge(results.knowledge, maxChars);
-    const web = normalizeYouSection(results.web, "web", maxChars);
-    const news = normalizeYouSection(results.news, "news", maxChars);
+    const web = enrichYouSection(results.web, "web", maxChars);
+    const news = enrichYouSection(results.news, "news", maxChars);
     const items: SearchItem[] = [...knowledge.slice(0, Math.min(2, limit))];
     const preferNews = args.preferNews === true;
     const hasFreshness = Boolean(stringArg(args, "freshness").trim());
@@ -465,8 +507,7 @@ export class YouAdapter implements RestAdapter {
     config: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
-    const query = stringArg(args, "query").trim();
-    if (!query) throw new InvalidRequestError("you_answer requires a non-empty query");
+    const query = requireNonBlankQuery(args, "query", "you_answer");
     const body: Record<string, unknown> = { query };
     const freshness = stringArg(args, "freshness").trim();
     if (freshness) body.freshness = freshness;
@@ -495,20 +536,22 @@ export class YouAdapter implements RestAdapter {
     }
 
     let usage: YouUsage | undefined;
-    const data = await requestJson(youAnswerEndpoint(config), {
-      method: "POST",
-      headers: { "X-API-Key": key, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs: timeoutOf(config, 30_000),
-      onHeaders: (headers) => { usage = readUsage(headers); },
-      ...(context?.signal ? { signal: context.signal } : {}),
-    });
+    const data = await postProviderJson(
+      youAnswerEndpoint(config),
+      { "X-API-Key": key },
+      body,
+      {
+        timeoutMs: timeoutOf(config, 30_000),
+        signal: context?.signal,
+        providerLabel: "You.com",
+        onHeaders: (headers) => { usage = readUsage(headers); },
+      },
+    );
     if (typeof data.answer !== "string") {
-      throw new HttpError("HTTP 502: You.com Answer returned no answer text", 502);
+      throw new HttpError("HTTP 502: You.com Answer returned no answer text", 502, undefined, { noKeyRetry: true });
     }
     const resultsObj = objectRecord(data.results);
-    const webResults = normalizeYouSection(resultsObj.web, "web");
+    const webResults = enrichYouSection(resultsObj.web, "web", DEFAULT_ITEM_TEXT_CHARS);
     const titlesByUrl = new Map<string, string>();
     for (const item of webResults) {
       if (item.url && item.title && item.title !== item.url && !titlesByUrl.has(item.url)) {
@@ -569,11 +612,11 @@ export class YouAdapter implements RestAdapter {
     const timeout = typeof args.crawlTimeout === "number" && Number.isFinite(args.crawlTimeout)
       ? Math.min(100, Math.max(2, Math.round(args.crawlTimeout)))
       : undefined;
-    const endpoint = endpointOf(config, "https://ydc-index.io", "/v1/extract");
+    const endpoint = resolveProviderEndpoint(config, YOU_SEARCH_ROOT, "/v1/extract", YOU_KNOWN_SUFFIXES);
     const timeoutMs = timeoutOf(config, Math.max(45_000, (timeout ?? 30) * 1000 + 15_000));
 
     const usage = urls.map((): YouUsage | null => null);
-    const settled = await mapWithConcurrency(urls, CONTENTS_CONCURRENCY, async (url, index) => {
+    const settled = await mapWithConcurrency(urls, CONTENTS_CONCURRENCY, async (url, index, workerSignal) => {
       const body: Record<string, unknown> = {
         url,
         ...(fullPageFormats.length ? { full_page: { extraction_formats: fullPageFormats } } : {}),
@@ -581,34 +624,35 @@ export class YouAdapter implements RestAdapter {
         ...(parseEffort ? { parse_effort: parseEffort } : {}),
         ...(timeout !== undefined ? { timeout } : {}),
       };
-      try {
-        const raw = await requestJson(endpoint, {
-          method: "POST",
-          headers: { "X-API-Key": key, "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        }, {
-          timeoutMs,
-          allowArray: true,
-          onHeaders: (headers) => { usage[index] = readUsage(headers) ?? null; },
-          ...(context?.signal ? { signal: context.signal } : {}),
-        });
-        return objectRecord(Array.isArray(raw) ? raw[0] : raw);
-      } catch (error) {
-        if (error instanceof HttpError) {
-          const targetError = classifyYouExtractError(error);
-          if (targetError) throw targetError;
-        }
-        throw error;
+      const raw = await postProviderJson(endpoint, { "X-API-Key": key }, body, {
+        timeoutMs,
+        allowArray: true,
+        signal: workerSignal,
+        providerLabel: "You.com",
+        onHeaders: (headers) => { usage[index] = readUsage(headers) ?? null; },
+        classifyHttpError: classifyYouExtractHttpError,
+      });
+      return objectRecord(Array.isArray(raw) ? raw[0] : raw);
+    }, {
+      signal: context?.signal,
+      failFastOnProviderFault: true,
+    });
+
+    // Prefer the originating non-abort provider fault over secondary sibling aborts triggered by failFast.
+    let firstFatalError: unknown;
+    for (const outcome of settled) {
+      if (outcome.status !== "rejected") continue;
+      const reason = outcome.reason;
+      if (reason instanceof TargetPageError) continue;
+      if (firstFatalError === undefined || (firstFatalError instanceof CallerAbortError && !(reason instanceof CallerAbortError))) {
+        firstFatalError = reason;
       }
-    }, context?.signal);
+    }
 
     const pages: Array<Record<string, unknown>> = [];
     const batchPages: NormalizedFetchPage[] = [];
     const errors: Array<{ url: string; error: string }> = [];
     const batchErrors: NormalizedFetchPageError[] = [];
-    const formatted: string[] = [];
-    let firstFatalError: unknown;
-    let firstPageError: TargetPageError | undefined;
     let hasText = false;
     const wantsText = fullPageFormats.length > 0;
 
@@ -633,11 +677,6 @@ export class YouAdapter implements RestAdapter {
           : "";
         const body = content.trim() || metaBlock;
         if (body) {
-          formatted.push(formatExtractedPage({
-            ...(title ? { title } : {}),
-            ...(returnedUrl ? { url: returnedUrl } : {}),
-            body,
-          }));
           batchPages.push({
             url: requestedUrl,
             ...(returnedUrl && returnedUrl !== requestedUrl ? { finalUrl: returnedUrl } : {}),
@@ -654,7 +693,6 @@ export class YouAdapter implements RestAdapter {
       } else {
         const reason = outcome.reason;
         if (reason instanceof TargetPageError) {
-          firstPageError ??= reason;
           errors.push({ url: requestedUrl, error: reason.message });
           batchErrors.push({
             url: requestedUrl,
@@ -662,9 +700,11 @@ export class YouAdapter implements RestAdapter {
             ...(reason.pageStatus !== undefined ? { status: reason.pageStatus } : {}),
           });
         } else {
-          firstFatalError ??= reason;
-          const msg = cleanError(reason);
-          const status = statusFromError(reason);
+          const effectiveReason = reason instanceof CallerAbortError && !context?.signal?.aborted && firstFatalError !== undefined
+            ? firstFatalError
+            : reason;
+          const msg = cleanError(effectiveReason);
+          const status = statusFromError(effectiveReason);
           errors.push({ url: requestedUrl, error: msg });
           batchErrors.push({
             url: requestedUrl,
@@ -676,45 +716,36 @@ export class YouAdapter implements RestAdapter {
       }
     });
 
-    if (!pages.length) {
-      if (firstFatalError) throw firstFatalError;
-      const outerStatus = batchErrors.length === 1
-        ? firstPageError?.pageStatus
-        : batchErrors.every((entry) => entry.status !== undefined)
-          ? firstPageError?.pageStatus
-          : undefined;
-      throw new TargetPageError(
-        firstPageError?.message ?? "You.com returned no content for the page",
-        outerStatus,
-        batchErrors,
-      );
+    if (!batchPages.length || (wantsText && !hasText)) {
+      if (firstFatalError !== undefined) throw firstFatalError;
+      return finalizeBatchFetch({
+        label: "You.com",
+        requestedUrls: urls,
+        pages: [],
+        errors: batchErrors,
+        omittedMessage: "You.com returned no content for the page",
+      });
     }
 
-    if (wantsText && !hasText) {
-      if (firstFatalError) throw firstFatalError;
-      const erroredUrls = new Set(batchErrors.map((entry) => entry.url));
-      const allPageErrors: NormalizedFetchPageError[] = [
-        ...batchErrors,
-        ...urls
-          .filter((url) => !erroredUrls.has(url))
-          .map((url) => ({ url, error: "You.com returned no content for the page" })),
-      ];
-      throw new TargetPageError("You.com returned no content for the page", undefined, allPageErrors);
-    }
     const warnings: string[] = [];
     if (firstFatalError !== undefined) {
       // Record key-level / provider-level fatal failures even when earlier URLs in the batch succeeded.
       context?.recordFailure?.(firstFatalError);
       warnings.push(`Some URLs failed with provider error: ${cleanError(firstFatalError)}`);
     }
-    return {
-      text: formatted.join("\n\n---\n\n"),
-      pages,
-      batchPages,
-      batchErrors,
-      ...(usage.some(Boolean) ? { usage: urls.length === 1 ? usage[0] : usage } : {}),
-      ...(errors.length ? { errors } : {}),
-      ...(warnings.length ? { warnings } : {}),
-    };
+
+    return finalizeBatchFetch({
+      label: "You.com",
+      requestedUrls: urls,
+      pages: batchPages,
+      errors: batchErrors,
+      warnings,
+      omittedMessage: "You.com returned no content for the page",
+      extra: {
+        pages,
+        ...(usage.some(Boolean) ? { usage: urls.length === 1 ? usage[0] : usage } : {}),
+        ...(errors.length ? { errors } : {}),
+      },
+    });
   }
 }

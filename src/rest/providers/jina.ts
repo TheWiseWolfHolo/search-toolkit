@@ -1,7 +1,10 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { InvalidRequestError } from "../../errors.js";
 import type { ProviderConfig } from "../../types.js";
-import { baseUrlOf, requestJson, searchTool, timeoutOf, type RestAdapter, type RestAdapterContext } from "../base.js";
+import { baseUrlOf, searchTool, timeoutOf, type RestAdapter, type RestAdapterContext } from "../base.js";
+import { postProviderJson } from "../http.js";
 import { DEFAULT_ITEM_TEXT_CHARS, normalizeItem, numberArg, stringArg } from "../normalize.js";
+import { requireNonBlankQuery } from "../schema.js";
 
 const FULL_CONTENT_MAX_CHARS = 32_000;
 
@@ -17,21 +20,24 @@ export class JinaAdapter implements RestAdapter {
   }
 
   async call(
-    _tool: string,
+    tool: string,
     args: Record<string, unknown>,
     key: string,
     config?: ProviderConfig,
     context?: RestAdapterContext,
   ): Promise<unknown> {
+    if (tool !== "jina_search") {
+      throw new InvalidRequestError(`Unsupported Jina tool: ${tool}`);
+    }
+    const query = requireNonBlankQuery(args, "query", "jina_search");
     const fullContent = args.fullContent === true;
     const limit = Math.min(20, Math.max(1, Math.round(numberArg(args, "limit", 6))));
     const headers: Record<string, string> = {
       Authorization: `Bearer ${key}`,
       Accept: "application/json",
-      "Content-Type": "application/json",
     };
     if (!fullContent) headers["X-Respond-With"] = "no-content";
-    const body: Record<string, unknown> = { q: stringArg(args, "query"), num: limit };
+    const body: Record<string, unknown> = { q: query, num: limit };
     const gl = stringArg(args, "gl").trim().toLowerCase();
     const hl = stringArg(args, "hl").trim();
     if (gl) body.gl = gl;
@@ -39,14 +45,16 @@ export class JinaAdapter implements RestAdapter {
     if (typeof args.page === "number" && Number.isFinite(args.page) && args.page >= 1) {
       body.page = Math.round(args.page);
     }
-    const data = await requestJson(baseUrlOf(config, "https://s.jina.ai/"), {
-      method: "POST",
+    const data = await postProviderJson(
+      baseUrlOf(config, "https://s.jina.ai/"),
       headers,
-      body: JSON.stringify(body),
-    }, {
-      timeoutMs: timeoutOf(config, fullContent ? 30_000 : 20_000),
-      ...(context?.signal ? { signal: context.signal } : {}),
-    });
+      body,
+      {
+        timeoutMs: timeoutOf(config, fullContent ? 30_000 : 20_000),
+        signal: context?.signal,
+        providerLabel: "Jina",
+      },
+    );
     const rows = data.data ?? data.results;
     const maxChars = fullContent ? FULL_CONTENT_MAX_CHARS : DEFAULT_ITEM_TEXT_CHARS;
     return { items: Array.isArray(rows) ? rows.slice(0, limit).map((row) => normalizeItem(row, { maxChars })) : [] };

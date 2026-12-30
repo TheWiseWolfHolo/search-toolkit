@@ -29,6 +29,7 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
       - run: npm run typecheck
       - run: npm run build:all
       - run: node --test dist/tests/*.test.js
@@ -41,14 +42,26 @@ jobs:
           import { execFileSync, spawn } from 'node:child_process';
           import { createHash } from 'node:crypto';
           import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+          import { createServer } from 'node:net';
           import { tmpdir } from 'node:os';
           import { join } from 'node:path';
+          import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+          import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
           for (const bin of ['dist/src/cli.js', 'dist/src/mcp-server.js', 'dist/src/http-server.js']) {
             const ver = execFileSync(process.execPath, [bin, '--version'], { encoding: 'utf8' }).trim();
             if (!/^\d+\.\d+\.\d+/.test(ver)) throw new Error(bin + ' invalid version: ' + ver);
             const help = execFileSync(process.execPath, [bin, '--help'], { encoding: 'utf8' });
             if (!help.includes('Usage:') && !help.includes('Commands:')) throw new Error(bin + ' missing help output');
           }
+          const getFreePort = () => new Promise((resolve, reject) => {
+            const srv = createServer();
+            srv.once('error', reject);
+            srv.listen(0, '127.0.0.1', () => {
+              const addr = srv.address();
+              const port = typeof addr === 'object' && addr ? addr.port : 0;
+              srv.close((err) => (err ? reject(err) : resolve(port)));
+            });
+          });
           const dir = mkdtempSync(join(tmpdir(), 'st-ci-smoke-'));
           const cfg = join(dir, 'providers.json');
           writeFileSync(cfg, JSON.stringify({
@@ -62,7 +75,7 @@ jobs:
             let failedUnknown = false;
             try { execFileSync(process.execPath, ['dist/src/cli.js', 'search', 'hi', '--unknown-flag', '1', '--config', cfg], { stdio: 'pipe' }); } catch { failedUnknown = true; }
             if (!failedUnknown) throw new Error('Expected unknown flag to fail');
-            const port = 19000 + Math.floor(Math.random() * 10000);
+            const port = await getFreePort();
             const token = 'ci-smoke-token';
             const hash = createHash('sha256').update(token).digest('hex');
             const child = spawn(process.execPath, ['dist/src/http-server.js', '--config', cfg], {
@@ -85,6 +98,27 @@ jobs:
                 await new Promise((r) => setTimeout(r, 150));
               }
               if (!ok) throw new Error('http-server healthz did not become ready');
+              const readyz = await fetch('http://127.0.0.1:' + port + '/readyz');
+              if (readyz.status !== 200) throw new Error('readyz failed: ' + readyz.status);
+              const readyBody = await readyz.json();
+              if (!readyBody?.ready) throw new Error('readyz did not report ready=true');
+              const client = new Client({ name: 'ci-http-smoke', version: '1.0.0' }, { capabilities: {} });
+              const transport = new StreamableHTTPClientTransport(new URL('http://127.0.0.1:' + port + '/mcp'), {
+                requestInit: { headers: { Authorization: 'Bearer ' + token } },
+              });
+              try {
+                await client.connect(transport);
+                const listed = await client.listTools();
+                const names = listed.tools.map((t) => t.name);
+                if (!names.includes('search_pool_status') || !names.includes('search_auto')) {
+                  throw new Error('HTTP listTools missing expected tools: ' + names.join(', '));
+                }
+                const statusRes = await client.callTool({ name: 'search_pool_status', arguments: {} });
+                if (statusRes.isError) throw new Error('HTTP search_pool_status returned isError=true');
+              } finally {
+                await client.close().catch(() => undefined);
+                await transport.close().catch(() => undefined);
+              }
               const shut = await fetch('http://127.0.0.1:' + port + '/admin/shutdown', {
                 method: 'POST',
                 headers: { Authorization: 'Bearer ' + token },

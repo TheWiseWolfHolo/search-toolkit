@@ -66,7 +66,7 @@ function allKnownToolNames(): Set<string> {
   return names;
 }
 
-const TOOL_PREFIX = /^(?:search|fetch|provider|brave|serper|parallel|you|octen|deepseek|vercel|direct_markdown|tinyfish|jina|querit|grok|doubao|exa|firecrawl|tavily|linkup|anysearch|keenable|perplexity)_[a-z0-9_]+$/;
+const TOOL_PREFIX = /^(?:search|fetch|provider|brave|serper|parallel|you|octen|deepseek|vercel|direct_markdown|tinyfish|jina|querit|grok|doubao|exa|firecrawl|tavily|linkup|anysearch|keenable|perplexity|monid)_[a-z0-9_]+$/;
 const BANNED_PHANTOM_TOOLS = [
   "firecrawl_extract",
   "firecrawl_check_crawl_status",
@@ -109,6 +109,7 @@ test("every unified tool is described in the skill, and SKILL.md + provider-rout
 test("CURATED_SPECIALIST_TOOLS stays in parity with README.md, README.zh-CN.md, and provider-routing.md", () => {
   const expectedTools = Array.from(CURATED_SPECIALIST_TOOLS).sort();
   const expectedCount = expectedTools.length;
+  assert.equal(expectedCount, 16, "curated profile exposes exactly 16 specialist tools");
 
   const readmeEn = readFileSync(resolve(root, "README.md"), "utf8");
   const readmeZh = readFileSync(resolve(root, "README.zh-CN.md"), "utf8");
@@ -143,11 +144,20 @@ test("config.example.json is a valid v2 template with accurate capabilities and 
   const { config, notes } = normalizeConfig(readConfigFile(exampleConfigPath()));
   assert.deepEqual(notes, []);
   assert.equal(config.version, 2);
+  assert.equal(config.profile, "curated");
+  assert.equal(config.routing?.preset, "balanced");
+  assert.equal(config.routing?.refreshAllowances, false);
+  assert.equal(config.cache?.enabled, true);
   assert.equal(config.providers.exa?.auto.includes("images"), false, "exa has no image search tool");
   assert.equal(config.providers.tavily?.auto.includes("images"), false, "tavily has no image search tool");
   assert.deepEqual(config.providers.doubao?.auto, [], "doubao must remain manual-only");
   assert.deepEqual(config.providers.direct_markdown?.keys, [], "direct_markdown requires no keys");
   for (const [name, provider] of Object.entries(config.providers)) {
+    assert.equal(
+      provider.keys.some((key) => key.includes("replace-me")),
+      false,
+      `${name} must not ship placeholder replace-me keys`,
+    );
     if (provider.integration.kind === "rest") {
       assert.ok(REST_ADAPTER_NAMES.includes(provider.integration.adapter), `${name} uses a registered REST adapter`);
     }

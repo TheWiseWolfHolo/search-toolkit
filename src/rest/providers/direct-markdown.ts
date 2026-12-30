@@ -1,6 +1,6 @@
 import { lookup } from "node:dns/promises";
-import { request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { Agent as HttpAgent, request as httpRequest } from "node:http";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import type { Readable } from "node:stream";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
@@ -20,6 +20,17 @@ const MAX_BODY_BYTES = 1_000_000;
 const MAX_RAW_BODY_BYTES = 2 * MAX_BODY_BYTES;
 const MARKDOWN_CONTENT_TYPE = /^text\/(?:x-)?markdown(?:\s*;|$)/i;
 const DEFAULT_ALLOWED_PORTS = new Set(["", "80", "443"]);
+const NON_MARKDOWN_EXTENSION_RE = /\.(pdf|png|jpe?g|webp|gif|zip|tar|gz|mp4|mp3)$/i;
+const SUPPORTED_CONTENT_ENCODINGS = new Set(["", "identity", "gzip", "x-gzip", "br", "deflate"]);
+
+const DEFAULT_HOST_CACHE_MAX_ENTRIES = 512;
+const DEFAULT_NEGATIVE_HOST_TTL_MS = 30 * 60_000;
+const DEFAULT_POSITIVE_HOST_TTL_MS = 24 * 60 * 60_000;
+
+// Dedicated non-keepalive agents isolate pinned sockets from Node's shared globalAgent pool,
+// preventing keep-alive connection reuse from bypassing pinnedLookup.
+const defaultHttpAgent = new HttpAgent({ keepAlive: false });
+const defaultHttpsAgent = new HttpsAgent({ keepAlive: false });
 
 export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string }>>;
 
@@ -39,6 +50,11 @@ export interface PublicUrlOptions {
   signal?: AbortSignal;
 }
 
+export interface PinnedHttpGetOptions {
+  httpAgent?: HttpAgent;
+  httpsAgent?: HttpsAgent;
+}
+
 export interface DirectHttpResponse {
   status: number;
   headers: Headers;
@@ -51,6 +67,97 @@ export type DirectMarkdownTransport = (
   headers: Record<string, string>,
   signal: AbortSignal,
 ) => Promise<DirectHttpResponse>;
+
+export type HostMarkdownCapability = "positive" | "negative";
+
+interface HostCacheEntry {
+  kind: HostMarkdownCapability;
+  expiresAt: number;
+}
+
+export interface HostMarkdownCacheOptions {
+  maxEntries?: number;
+  negativeTtlMs?: number;
+  positiveTtlMs?: number;
+}
+
+/**
+ * Bounded LRU host capability cache for native `text/markdown` support.
+ * Negatively caches non-markdown hosts (default 30 min) to skip wasted probes and
+ * positively caches native-markdown hosts (default 24 h) so isolated HTML subpages do not poison the host.
+ */
+export class HostMarkdownCache {
+  private readonly entries = new Map<string, HostCacheEntry>();
+  private readonly maxEntries: number;
+  private readonly negativeTtlMs: number;
+  private readonly positiveTtlMs: number;
+
+  constructor(options: HostMarkdownCacheOptions = {}) {
+    this.maxEntries = Math.max(1, Math.floor(options.maxEntries ?? DEFAULT_HOST_CACHE_MAX_ENTRIES));
+    this.negativeTtlMs = Math.max(1, Math.floor(options.negativeTtlMs ?? DEFAULT_NEGATIVE_HOST_TTL_MS));
+    this.positiveTtlMs = Math.max(1, Math.floor(options.positiveTtlMs ?? DEFAULT_POSITIVE_HOST_TTL_MS));
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get(host: string, now = Date.now()): HostMarkdownCapability | undefined {
+    const key = host.trim().toLowerCase();
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    if (now >= entry.expiresAt) {
+      this.entries.delete(key);
+      return undefined;
+    }
+    // Refresh LRU recency.
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry.kind;
+  }
+
+  private setEntry(host: string, kind: HostMarkdownCapability, ttlMs: number, now: number): void {
+    const key = host.trim().toLowerCase();
+    if (!key) return;
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+    } else if (this.entries.size >= this.maxEntries) {
+      this.pruneExpired(now);
+      while (this.entries.size >= this.maxEntries) {
+        const oldest = this.entries.keys().next().value;
+        if (oldest === undefined) break;
+        this.entries.delete(oldest);
+      }
+    }
+    this.entries.set(key, { kind, expiresAt: now + ttlMs });
+  }
+
+  markPositive(host: string, now = Date.now()): void {
+    this.setEntry(host, "positive", this.positiveTtlMs, now);
+  }
+
+  markNegative(host: string, now = Date.now()): void {
+    if (this.get(host, now) === "positive") return;
+    this.setEntry(host, "negative", this.negativeTtlMs, now);
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  private pruneExpired(now: number): void {
+    for (const [key, entry] of this.entries) {
+      if (now >= entry.expiresAt) this.entries.delete(key);
+    }
+  }
+}
+
+export interface DirectMarkdownAdapterOptions {
+  httpAgent?: HttpAgent;
+  httpsAgent?: HttpsAgent;
+  /** Custom host capability cache, or `false` to disable host caching (useful for isolated tests). */
+  hostCache?: HostMarkdownCache | false;
+}
 
 const defaultLookup: DnsLookupFn = (hostname) => lookup(hostname, { all: true });
 
@@ -114,7 +221,19 @@ function isPrivateIpv4Octets(a: number, b: number, c: number): boolean {
   return false;
 }
 
-/** Reject loopback, link-local, RFC1918, CGNAT, cloud-metadata, NAT64/6to4/Teredo, site-local, and ULA IPv4/IPv6 addresses. */
+/** True for any IPv6 address inside deprecated IPv4-compatible `::/96` (RFC 4291 §2.5.5.1). */
+export function isDeprecatedIpv4CompatibleIpv6(address: string): boolean {
+  const ip = address.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (isIP(ip) !== 6) return false;
+  const groups = expandIpv6(ip);
+  if (!groups) return false;
+  return groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0;
+}
+
+/**
+ * Reject loopback, link-local, RFC1918, CGNAT, cloud-metadata, NAT64/6to4/Teredo,
+ * RFC 9637 documentation (`3fff::/20`), site-local, and ULA IPv4/IPv6 addresses.
+ */
 export function isPrivateIp(address: string): boolean {
   const ip = address.trim().toLowerCase().replace(/^\[|\]$/g, "");
   const version = isIP(ip);
@@ -128,11 +247,8 @@ export function isPrivateIp(address: string): boolean {
     if (!groups) return true;
     const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [number, number, number, number, number, number, number, number];
     const allZeroPrefix = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
-    // :: (unspecified), ::1 (loopback), ::/96 (IPv4-compatible), ::ffff:0:0/96 (IPv4-mapped)
-    if (allZeroPrefix && g5 === 0) {
-      if (g6 === 0 && (g7 === 0 || g7 === 1)) return true;
-      return isPrivateIpv4Octets(g6 >> 8, g6 & 0xff, g7 >> 8);
-    }
+    // :: (unspecified), ::1 (loopback), deprecated ::/96 (RFC 4291 IPv4-compatible), and ::ffff:0:0/96 (IPv4-mapped)
+    if (allZeroPrefix && g5 === 0) return true;
     if (allZeroPrefix && g5 === 0xffff) {
       return isPrivateIpv4Octets(g6 >> 8, g6 & 0xff, g7 >> 8);
     }
@@ -150,6 +266,8 @@ export function isPrivateIp(address: string): boolean {
       if (g1 === 0x0002 && g2 === 0x0000) return true;
       if ((g1 & 0xfff0) === 0x0010 || (g1 & 0xfff0) === 0x0020) return true;
     }
+    // RFC 9637 IPv6 documentation prefix 3fff::/20 (3fff:0000:: - 3fff:0fff:ffff:...)
+    if (g0 === 0x3fff && (g1 & 0xf000) === 0x0000) return true;
     // Unique local fc00::/7, link-local fe80::/10, deprecated site-local fec0::/10, multicast ff00::/8
     if ((g0 & 0xfe00) === 0xfc00) return true;
     if ((g0 & 0xffc0) === 0xfe80) return true;
@@ -158,6 +276,10 @@ export function isPrivateIp(address: string): boolean {
     return false;
   }
   return true;
+}
+
+function isDisallowedPublicIp(address: string): boolean {
+  return isPrivateIp(address) || isDeprecatedIpv4CompatibleIpv6(address);
 }
 
 async function lookupWithBudget(
@@ -189,12 +311,10 @@ async function lookupWithBudget(
   }
 }
 
-/** Validate a URL and resolve its verified public IP addresses once so callers can pin the socket connection. */
-export async function resolvePublicFetchTarget(
+function parseAndValidateStaticUrl(
   rawUrl: string,
-  lookupFn: DnsLookupFn = defaultLookup,
-  options: PublicUrlOptions = {},
-): Promise<ResolvedPublicTarget> {
+  allowedPorts: ReadonlySet<string>,
+): { parsed: URL; bareHost: string; literalVersion: 0 | 4 | 6 } {
   const trimmed = rawUrl.trim();
   let parsed: URL;
   try {
@@ -223,18 +343,26 @@ export async function resolvePublicFetchTarget(
   ) {
     throw new InvalidRequestError(`direct_markdown_fetch refused private or local host: ${bareHost || rawUrl}`);
   }
-  const literalVersion = isIP(bareHost);
-  if (literalVersion !== 0) {
-    if (isPrivateIp(bareHost)) throw new InvalidRequestError(`direct_markdown_fetch refused private IP: ${bareHost}`);
-    const allowedPorts = options.allowedPorts ?? DEFAULT_ALLOWED_PORTS;
-    if (!allowedPorts.has(parsed.port)) {
-      throw new InvalidRequestError(`direct_markdown_fetch refused disallowed port: ${parsed.port}`);
-    }
-    return { url: parsed, addresses: [{ address: bareHost, family: literalVersion as 4 | 6 }] };
+  const literalVersion = isIP(bareHost) as 0 | 4 | 6;
+  if (literalVersion !== 0 && isDisallowedPublicIp(bareHost)) {
+    throw new InvalidRequestError(`direct_markdown_fetch refused private IP: ${bareHost}`);
   }
-  const allowedPorts = options.allowedPorts ?? DEFAULT_ALLOWED_PORTS;
   if (!allowedPorts.has(parsed.port)) {
     throw new InvalidRequestError(`direct_markdown_fetch refused disallowed port: ${parsed.port}`);
+  }
+  return { parsed, bareHost, literalVersion };
+}
+
+/** Validate a URL and resolve its verified public IP addresses once so callers can pin the socket connection. */
+export async function resolvePublicFetchTarget(
+  rawUrl: string,
+  lookupFn: DnsLookupFn = defaultLookup,
+  options: PublicUrlOptions = {},
+): Promise<ResolvedPublicTarget> {
+  const allowedPorts = options.allowedPorts ?? DEFAULT_ALLOWED_PORTS;
+  const { parsed, bareHost, literalVersion } = parseAndValidateStaticUrl(rawUrl, allowedPorts);
+  if (literalVersion !== 0) {
+    return { url: parsed, addresses: [{ address: bareHost, family: literalVersion }] };
   }
   let records: Array<{ address: string }>;
   try {
@@ -244,9 +372,9 @@ export async function resolvePublicFetchTarget(
     // while using TargetPageError so fetch_auto still fails over cleanly to remote readers.
     throw new TargetPageError(`direct_markdown_fetch could not resolve public IP for host: ${bareHost}`);
   }
-  if (!records.length || records.some((record) => isPrivateIp(record.address))) {
-    // Fail closed locally (never connect to private or TUN fake-ip addresses such as 198.18.0.0/15),
-    // while throwing TargetPageError so fetch_auto still falls over cleanly to remote cloud readers.
+  if (!records.length || records.some((record) => isDisallowedPublicIp(record.address))) {
+    // Fail closed locally (never connect to private, deprecated ::/96, or TUN fake-ip addresses),
+    // while throwing TargetPageError so fetch_auto still fails over cleanly to remote cloud readers.
     throw new TargetPageError(`direct_markdown_fetch refused host resolving to non-public IP: ${bareHost}`);
   }
   const addresses: ResolvedAddress[] = [];
@@ -277,6 +405,10 @@ function toHeaders(raw: Record<string, string | string[] | undefined>): Headers 
   return headers;
 }
 
+function isSupportedContentEncoding(encoding: string): boolean {
+  return SUPPORTED_CONTENT_ENCODINGS.has(encoding.toLowerCase().trim());
+}
+
 function readStreamLimited(
   rawStream: Readable,
   encoding: string,
@@ -286,12 +418,19 @@ function readStreamLimited(
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const normalized = encoding.toLowerCase().trim();
+    if (!isSupportedContentEncoding(normalized)) {
+      rawStream.on("error", () => undefined);
+      rawStream.destroy();
+      reject(new TargetPageError(`direct_markdown_fetch skipped unsupported content-encoding: ${normalized}`));
+      return;
+    }
+    const maxOutputLength = maxBytes + 1;
     const decompressor = normalized === "gzip" || normalized === "x-gzip"
-      ? createGunzip()
+      ? createGunzip({ maxOutputLength })
       : normalized === "br"
-        ? createBrotliDecompress()
+        ? createBrotliDecompress({ maxOutputLength })
         : normalized === "deflate"
-          ? createInflate()
+          ? createInflate({ maxOutputLength })
           : undefined;
     const output: Readable = decompressor ? rawStream.pipe(decompressor) : rawStream;
     const decoder = new TextDecoder();
@@ -318,6 +457,7 @@ function readStreamLimited(
     };
 
     const destroyStreams = () => {
+      if (decompressor) rawStream.unpipe(decompressor);
       rawStream.destroy();
       decompressor?.destroy();
     };
@@ -338,6 +478,11 @@ function readStreamLimited(
       settled = true;
       cleanup();
       destroyStreams();
+      const code = err && typeof err === "object" ? (err as { code?: unknown }).code : undefined;
+      if (code === "ERR_BUFFER_TOO_LARGE") {
+        reject(new TargetPageError("direct_markdown_fetch rejected oversized compressed response"));
+        return;
+      }
       reject(err instanceof Error ? err : new Error(String(err)));
     };
 
@@ -386,12 +531,14 @@ function readStreamLimited(
 
 /**
  * Perform a single HTTP(S) GET pinned directly to the already-validated IP addresses
- * (eliminating DNS rebinding TOCTOU while keeping TLS SNI and Host verification intact).
+ * using isolated non-keepalive agents (eliminating DNS rebinding TOCTOU and globalAgent socket reuse
+ * while keeping TLS SNI and Host verification intact).
  */
 export function pinnedHttpGet(
   target: ResolvedPublicTarget,
   headers: Record<string, string>,
   signal: AbortSignal,
+  options?: PinnedHttpGetOptions,
 ): Promise<DirectHttpResponse> {
   return new Promise<DirectHttpResponse>((resolve, reject) => {
     if (signal.aborted) {
@@ -406,14 +553,14 @@ export function pinnedHttpGet(
     }
     const pinnedLookup = (
       _hostname: string,
-      options: unknown,
+      lookupOptions: unknown,
       callback?: (err: NodeJS.ErrnoException | null, address: string | Array<{ address: string; family: number }>, family?: number) => void,
     ) => {
-      const cb = typeof options === "function"
-        ? (options as (err: NodeJS.ErrnoException | null, address: string | Array<{ address: string; family: number }>, family?: number) => void)
+      const cb = typeof lookupOptions === "function"
+        ? (lookupOptions as (err: NodeJS.ErrnoException | null, address: string | Array<{ address: string; family: number }>, family?: number) => void)
         : callback;
       if (!cb) return;
-      const all = typeof options === "object" && options !== null && (options as { all?: boolean }).all === true;
+      const all = typeof lookupOptions === "object" && lookupOptions !== null && (lookupOptions as { all?: boolean }).all === true;
       // Preserve dns.lookup's async callback contract so http.Agent/ClientRequest finishes attaching
       // socket error listeners before internalConnect runs (Node 22 can emit uncaught ENETUNREACH/EHOSTUNREACH otherwise).
       setImmediate(() => {
@@ -435,6 +582,7 @@ export function pinnedHttpGet(
           method: "GET",
           headers: requestHeaders,
           signal,
+          agent: options?.httpsAgent ?? defaultHttpsAgent,
           lookup: pinnedLookup as never,
           ...(isIP(bareHost) === 0 ? { servername: bareHost } : {}),
         })
@@ -442,6 +590,7 @@ export function pinnedHttpGet(
           method: "GET",
           headers: requestHeaders,
           signal,
+          agent: options?.httpAgent ?? defaultHttpAgent,
           lookup: pinnedLookup as never,
         });
 
@@ -509,10 +658,32 @@ function allowedPortsFromConfig(config: ProviderConfig | undefined): ReadonlySet
 }
 
 export class DirectMarkdownAdapter implements RestAdapter {
+  private readonly hostCache: HostMarkdownCache | undefined;
+  private readonly pinnedOptions: PinnedHttpGetOptions | undefined;
+
   constructor(
     private readonly lookupFn: DnsLookupFn = defaultLookup,
     private readonly transport?: DirectMarkdownTransport,
-  ) {}
+    options?: DirectMarkdownAdapterOptions,
+  ) {
+    this.hostCache = options?.hostCache === false ? undefined : (options?.hostCache ?? new HostMarkdownCache());
+    if (options?.httpAgent || options?.httpsAgent) {
+      this.pinnedOptions = {
+        ...(options.httpAgent ? { httpAgent: options.httpAgent } : {}),
+        ...(options.httpsAgent ? { httpsAgent: options.httpsAgent } : {}),
+      };
+    }
+  }
+
+  /** Clear cached host Markdown capabilities (useful for test isolation). */
+  clearHostCache(): void {
+    this.hostCache?.clear();
+  }
+
+  /** Inspect cached capability for a hostname (undefined if uncached or expired). */
+  cachedHostCapability(host: string): HostMarkdownCapability | undefined {
+    return this.hostCache?.get(host);
+  }
 
   tools(): Tool[] {
     return [DIRECT_MARKDOWN_TOOL];
@@ -546,14 +717,27 @@ export class DirectMarkdownAdapter implements RestAdapter {
       : undefined;
     const timeoutMs = Math.min(15_000, Math.max(1_000, Math.round(optionTimeout ?? integrationTimeout ?? DEFAULT_TIMEOUT_MS)));
     const allowedPorts = allowedPortsFromConfig(config);
+    const rawUrl = stringArg(args, "url");
+
+    // Validate URL syntax, scheme, credentials, local/private literal IP, and port BEFORE any pre-skip check.
+    const staticCheck = parseAndValidateStaticUrl(rawUrl, allowedPorts);
+    const extMatch = NON_MARKDOWN_EXTENSION_RE.exec(staticCheck.parsed.pathname);
+    if (extMatch?.[1]) {
+      throw new TargetPageError(`direct_markdown_fetch skipped non-markdown extension: .${extMatch[1].toLowerCase()}`);
+    }
+    if (staticCheck.literalVersion === 0 && this.hostCache?.get(staticCheck.bareHost) === "negative") {
+      throw new TargetPageError(`direct_markdown_fetch skipped cached non-markdown host: ${staticCheck.bareHost}`);
+    }
+
     const deadlineAt = Date.now() + timeoutMs;
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const totalSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
     const remainingMs = () => Math.max(1, deadlineAt - Date.now());
 
-    const activeTransport: DirectMarkdownTransport = this.transport ?? pinnedHttpGet;
+    const activeTransport: DirectMarkdownTransport = this.transport
+      ?? ((target, headers, sig) => pinnedHttpGet(target, headers, sig, this.pinnedOptions));
 
-    let current = await resolvePublicFetchTarget(stringArg(args, "url"), this.lookupFn, {
+    let current = await resolvePublicFetchTarget(rawUrl, this.lookupFn, {
       allowedPorts,
       timeoutMs: remainingMs(),
       signal: totalSignal,
@@ -575,18 +759,21 @@ export class DirectMarkdownAdapter implements RestAdapter {
         if (error instanceof TargetPageError || error instanceof InvalidRequestError) throw error;
         throw new TargetPageError(`direct_markdown_fetch network failure: ${error instanceof Error ? error.message : String(error)}`);
       }
-      if (response.status < 200 || response.status >= 400) {
-        await response.discard();
-        throw new TargetPageError(`direct_markdown_fetch got HTTP ${response.status}`, response.status);
-      }
-      const directives = parseContentSignal(response.headers.get("content-signal"));
-      if (response.headers.get("cf-mitigated") === "challenge") {
+      // Inspect cf-mitigated and Content-Signal BEFORE status >= 400 so 503/403 challenges and origin
+      // Content-Signal restrictions always stop terminally without failing over to bypass them.
+      const cfMitigated = (response.headers.get("cf-mitigated") ?? "").trim().toLowerCase();
+      if (cfMitigated === "challenge") {
         await response.discard();
         throw new TargetPageError("The site requires browser verification", 403);
       }
+      const directives = parseContentSignal(response.headers.get("content-signal"));
       if (directives["ai-input"] === "no" || directives.search === "no") {
         await response.discard();
         throw new TargetPageError("Origin Content-Signal forbids this use", 403);
+      }
+      if (response.status < 200 || response.status >= 400) {
+        await response.discard();
+        throw new TargetPageError(`direct_markdown_fetch got HTTP ${response.status}`, response.status);
       }
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get("location");
@@ -614,16 +801,25 @@ export class DirectMarkdownAdapter implements RestAdapter {
     }
 
     if (!response) throw new TargetPageError("direct_markdown_fetch received no response");
+    const finalHost = current.url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+    const cacheableHost = isIP(finalHost) === 0 ? finalHost : undefined;
     const contentType = (response.headers.get("content-type") ?? "").trim();
     if (!MARKDOWN_CONTENT_TYPE.test(contentType)) {
       await response.discard();
+      if (cacheableHost) this.hostCache?.markNegative(cacheableHost);
       throw new TargetPageError(`direct_markdown_fetch skipped non-markdown content-type: ${contentType || "unknown"}`);
+    }
+    const contentEncoding = (response.headers.get("content-encoding") ?? "").trim();
+    if (!isSupportedContentEncoding(contentEncoding)) {
+      await response.discard();
+      throw new TargetPageError(`direct_markdown_fetch skipped unsupported content-encoding: ${contentEncoding.toLowerCase()}`);
     }
     let body: string;
     let truncated = response.status === 206;
     try {
       body = (await response.bodyText(() => { truncated = true; })).trim();
     } catch (error) {
+      if (error instanceof TargetPageError) throw error;
       throw new TargetPageError(`direct_markdown_fetch body read failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     if (body.includes("\0")) {
@@ -632,6 +828,7 @@ export class DirectMarkdownAdapter implements RestAdapter {
     if (!isUsableFetchText(body)) {
       throw new TargetPageError("direct_markdown_fetch returned thin or challenge markdown", fetchFailureStatus(body));
     }
+    if (cacheableHost) this.hostCache?.markPositive(cacheableHost);
     // Cloudflare Markdown for Agents stopped emitting x-markdown-tokens on 2026-10-09
     // when it switched to in-process streaming conversion; keep opportunistic parsing for other hosts.
     const tokensHeader = response.headers.get("x-markdown-tokens");

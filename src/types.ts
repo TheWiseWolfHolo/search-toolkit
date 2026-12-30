@@ -53,6 +53,8 @@ export interface SecretsConfig {
   hushkeyUrl?: string;
   /** Absolute path (or ~/...) to a local UTF-8 Bearer token file for `hushkeyUrl` (or env SEARCH_TOOLKIT_HUSHKEY_TOKEN_FILE). */
   hushkeyTokenFile?: string;
+  /** Optional fallback when `hushkeyUrl` cannot connect ("none" default; "stdio" falls back to `hushkeyCli` on connection refusal). */
+  hushkeyFallback?: "none" | "stdio";
   /** How `hushkey:<NAME>` refs are resolved: "auto" (env then batched MCP), "mcp" (always batched MCP), or "env" (launcher env only). */
   hushkeyMode?: HushkeyResolutionMode;
   /** Timeout in ms for one batched HushKey MCP resolution (1000-120000, default 90000). */
@@ -65,6 +67,8 @@ export interface KeyMeta {
   label?: string;
   /** Optional org/account/workspace identifier shared by keys on the same billing account. */
   account?: string;
+  /** Whether this slot has recurring renewable credits (false avoids daily retry probes on spent prepaid keys under drain). */
+  renewable?: boolean;
   /** Only these tools (upstream or exposed names) may use this key. */
   allowTools?: string[];
   /** These tools never use this key. */
@@ -102,9 +106,15 @@ export type ToolkitProfile = "full" | "curated" | "lean";
 
 export type RoutingPreset = "economy" | "balanced" | "quality" | "thorough";
 
+export type AllowancePolicy = "off" | "balanced" | "aggressive";
+
+export type ToolkitLifecycle = "daemon" | "oneshot";
+
 export interface RoutingConfig {
   /** Refresh an eligible plan's included credits on demand, at most twice a day per slot. */
   refreshAllowances?: boolean;
+  /** How renewable included monthly allowances influence routing within peer tiers ("off", "balanced", or "aggressive"). */
+  allowancePolicy?: AllowancePolicy;
   /** High-level routing posture: economy, balanced (default), quality, or thorough. */
   preset?: RoutingPreset;
   /** Default quality for search_auto when the caller omits `quality`. */
@@ -173,6 +183,8 @@ export interface PassiveAllowanceReport {
   observedAt?: number | undefined;
 }
 
+export type FetchCoverageKind = "full" | "prefix" | "excerpt" | "unknown";
+
 export interface NormalizedFetchPage {
   url: string;
   finalUrl?: string | undefined;
@@ -183,6 +195,8 @@ export interface NormalizedFetchPage {
   truncated?: boolean | undefined;
   /** True when the reader returned only search/extract excerpts rather than the full page body. */
   excerptOnly?: boolean | undefined;
+  /** Unified coverage classification shared by single-URL and batch paths. */
+  coverage?: FetchCoverageKind | undefined;
 }
 
 export interface NormalizedFetchPageError {
@@ -191,6 +205,14 @@ export interface NormalizedFetchPageError {
   status?: number | undefined;
   /** True when the failure came from the upstream provider/API (e.g. 429/401/5xx) rather than the target website. */
   providerFault?: boolean | undefined;
+  /** True when this URL must stop immediately without failing over to another reader. */
+  terminal?: boolean | undefined;
+  /** Optional structured upstream error code (e.g. invalid_url, plan_limit, policy_block). */
+  code?: string | undefined;
+  /** Optional retry delay hint in ms. */
+  retryAfterMs?: number | undefined;
+  /** Discriminated error source for unified single & batch dispatch decisions. */
+  scope?: "target" | "provider" | "policy" | "request" | undefined;
 }
 
 export interface MonthlyRequestQuota {
@@ -239,6 +261,10 @@ export interface CallToolOptions {
   assertEffectiveArguments?: (toolName: string, effectiveArgs: Record<string, unknown>) => void;
   /** Whether the caller has owner-level access (e.g. live quota refresh). Defaults to true for local stdio/CLI. */
   isOwner?: boolean;
+  /** Stable principal identifier (e.g. HTTP token hash prefix or "local") for cursor and cache isolation. */
+  principalScope?: string;
+  /** Digest of caller policy/restrictions for cross-request cursor authorization checks. */
+  policyDigest?: string;
   /** Abort signal propagated from MCP client cancellation (`notifications/cancelled`). */
   signal?: AbortSignal;
 }
@@ -263,6 +289,40 @@ export interface SearchItem {
   dateWindow?: "within" | "outside" | "unknown";
   /** Publication or crawl date as the provider reports it (ISO date when available). */
   date?: string;
+  /** Author / creator name when supplied by the upstream index (papers, blogs, posts). */
+  author?: string;
+  /** Publisher or site display name when supplied by the upstream index. */
+  siteName?: string;
+  /** Upstream relevance score when supplied. */
+  score?: number;
+  /** Upstream authority score when supplied. */
+  authority?: number;
+  /** Optional separate summary when requested alongside text/highlights. */
+  summary?: string;
+  /** Optional related/extracted links returned with the search hit. */
+  links?: string[];
+  /** Optional content type hint (e.g. "pdf"). */
+  contentType?: string;
+}
+
+export type ActionableErrorCode =
+  | "INVALID_ARGUMENT"
+  | "CONFIG_ERROR"
+  | "RATE_LIMITED"
+  | "POOL_EXHAUSTED"
+  | "QUOTA_EXHAUSTED"
+  | "TARGET_BLOCKED"
+  | "POLICY_BLOCKED"
+  | "AUTH_OR_SECRET_ERROR"
+  | "UPSTREAM_ERROR";
+
+export interface ActionableErrorPayload {
+  code: ActionableErrorCode;
+  retryable: boolean;
+  retryAfterSec?: number | undefined;
+  httpStatus?: number | undefined;
+  message: string;
+  next: string;
 }
 
 export interface ImageSearchItem extends SearchItem {

@@ -2,11 +2,19 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import ts from "typescript";
 import { CONSUMED_OPTIONS, type KeylessPolicy } from "../src/config.js";
 import { adapterFor, REST_ADAPTER_NAMES } from "../src/rest/adapters.js";
-import { autoCandidates, fetchCandidates, type AutoMode, type AutoQuality } from "../src/routes.js";
+import {
+  autoCandidates, fetchCandidates, SIMPLIFIED_ONLY_HAN_CHARS, TRADITIONAL_ONLY_HAN_CHARS,
+  type AutoMode, type AutoQuality,
+} from "../src/routes.js";
+import {
+  AUTO_TOOL, FETCH_TOOL, GATEWAY_CALL_TOOL, GATEWAY_LIST_TOOL, IMAGES_TOOL, PROBE_TOOL, STATUS_TOOL,
+} from "../src/tools.js";
 import type { ProviderConfig } from "../src/types.js";
+import { PACKAGE_VERSION } from "../src/version.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -138,7 +146,7 @@ function checkSources(): void {
   let optionReads = 0;
   let networkCalls = 0;
   for (const file of [...files.map((name) => `${providerDir}/${name}`), "src/quota.ts", "src/rest/base.ts",
-    "src/monid-run.ts"]) {
+    "src/rest/http.ts", "src/monid-run.ts"]) {
     const code = codeOnly(read(file));
     if (file.startsWith(providerDir)) {
       const adapter = file.slice(providerDir.length + 1, -3).replaceAll("-", "_");
@@ -167,6 +175,20 @@ function checkSources(): void {
       networkCalls += 1;
     }
   }
+  const restRootFiles = readdirSync(join(root, "src/rest"))
+    .filter((name) => name.endsWith(".ts"))
+    .sort()
+    .map((name) => `src/rest/${name}`);
+  let redactOrderChecks = 0;
+  for (const file of [...restRootFiles, ...files.map((name) => `${providerDir}/${name}`)]) {
+    const code = codeOnly(read(file));
+    for (const call of code.matchAll(/(?<![\w$.])redact\s*\(/g)) {
+      const [firstArg = ""] = topLevelParts(code, call.index + call[0].length);
+      const slicesBeforeRedact = /(?:\.(?:slice|substring|substr)|\bsafeSlice)\s*\(/.test(firstArg);
+      check(!slicesBeforeRedact, `${at(file, code, call.index)}: redact() must be called before slicing`);
+      redactOrderChecks += 1;
+    }
+  }
   for (const [adapter, keys] of Object.entries(CONSUMED_OPTIONS)) {
     for (const key of keys) {
       check(documentedOptions.get(adapter)?.has(key), `CONSUMED_OPTIONS[${adapter}]: ${key} missing from the Provider Options table`);
@@ -174,6 +196,91 @@ function checkSources(): void {
   }
   counts.optionReads = optionReads;
   counts.rawFetchCalls = networkCalls;
+  counts.redactOrderChecks = redactOrderChecks;
+}
+
+function checkToolSchemas(): void {
+  const managementTools = [
+    STATUS_TOOL, AUTO_TOOL, IMAGES_TOOL, FETCH_TOOL, PROBE_TOOL, GATEWAY_LIST_TOOL, GATEWAY_CALL_TOOL,
+  ];
+  const validator = new AjvJsonSchemaValidator();
+  type AjvSchema = Parameters<AjvJsonSchemaValidator["getValidator"]>[0];
+  let compiled = 0;
+  for (const tool of managementTools) {
+    check(
+      tool.inputSchema.additionalProperties === false,
+      `${tool.name}: unified/management tool inputSchema must set additionalProperties: false`,
+    );
+    try {
+      validator.getValidator(tool.inputSchema as AjvSchema);
+      compiled += 1;
+    } catch (error) {
+      failures.push(`${tool.name}: inputSchema failed AJV compilation: ${String(error)}`);
+    }
+  }
+  for (const adapterName of REST_ADAPTER_NAMES) {
+    const config: ProviderConfig = {
+      enabled: true, auto: [], keys: [],
+      integration: { kind: "rest", adapter: adapterName },
+    };
+    for (const tool of adapterFor(adapterName).tools(adapterName, config)) {
+      try {
+        validator.getValidator(tool.inputSchema as AjvSchema);
+        compiled += 1;
+      } catch (error) {
+        failures.push(`${tool.name} (${adapterName}): inputSchema failed AJV compilation: ${String(error)}`);
+      }
+    }
+  }
+  counts.compiledToolSchemas = compiled;
+}
+
+function checkVersionSync(): void {
+  const pkg = JSON.parse(read("package.json")) as { version?: string };
+  check(
+    typeof pkg.version === "string" && PACKAGE_VERSION === pkg.version,
+    `PACKAGE_VERSION (${PACKAGE_VERSION}) must match package.json version (${String(pkg.version)})`,
+  );
+  const lock = JSON.parse(read("package-lock.json")) as {
+    version?: string;
+    packages?: Record<string, { version?: string }>;
+  };
+  check(
+    lock.version === pkg.version && lock.packages?.[""]?.version === pkg.version,
+    `package-lock.json version (${String(lock.version)} / ${String(lock.packages?.[""]?.version)}) must match package.json (${String(pkg.version)})`,
+  );
+}
+
+function checkHttpEnvHelpSync(): void {
+  const httpServerSrc = read("src/http-server.ts");
+  const httpSettingsSrc = read("src/http-settings.ts");
+  const helpMatch = httpServerSrc.match(/if\s*\(\s*parsed\.help\s*\)\s*\{[\s\S]*?console\.log\(`([\s\S]*?)`\)/);
+  if (!helpMatch?.[1]) {
+    failures.push("src/http-server.ts: could not locate --help output block");
+    return;
+  }
+  const helpText = helpMatch[1];
+  const nonHelpServer = httpServerSrc.slice(0, helpMatch.index!) + httpServerSrc.slice(helpMatch.index! + helpMatch[0].length);
+  const readVars = new Set<string>();
+  for (const src of [nonHelpServer, httpSettingsSrc]) {
+    for (const match of src.matchAll(/\b(SEARCH_TOOLKIT_HTTP_[A-Z0-9_]+)\b/g)) {
+      readVars.add(match[1]!);
+    }
+  }
+  check(readVars.size > 0, "Expected SEARCH_TOOLKIT_HTTP_* env vars in src/http-server.ts / src/http-settings.ts");
+  for (const envVar of Array.from(readVars).sort()) {
+    check(helpText.includes(envVar), `src/http-server.ts --help text is missing ${envVar}`);
+  }
+  counts.httpEnvVars = readVars.size;
+}
+
+function checkHanDisjoint(): void {
+  const trad = new Set(Array.from(TRADITIONAL_ONLY_HAN_CHARS));
+  const simp = new Set(Array.from(SIMPLIFIED_ONLY_HAN_CHARS));
+  check(trad.size > 0 && simp.size > 0, "TRADITIONAL_ONLY_HAN_CHARS and SIMPLIFIED_ONLY_HAN_CHARS must be non-empty");
+  const overlap = Array.from(trad).filter((ch) => simp.has(ch));
+  check(overlap.length === 0, `TRADITIONAL_ONLY_HAN and SIMPLIFIED_ONLY_HAN must be disjoint; overlap: ${overlap.join("")}`);
+  counts.hanDiscriminators = trad.size + simp.size;
 }
 
 function checkAutoRouting(): void {
@@ -443,6 +550,10 @@ function checkRoutingReference(): void {
 
 checkSourceScanner();
 checkSources();
+checkToolSchemas();
+checkVersionSync();
+checkHttpEnvHelpSync();
+checkHanDisjoint();
 checkAutoRouting();
 await checkResultLimits();
 checkRoutingReference();

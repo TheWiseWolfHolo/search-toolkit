@@ -47,10 +47,10 @@ test("REST direct results expose the same route provenance shape", async () => {
     );
     const content = output.content as Array<{ text: string }>;
     assert.equal(content.length, 2);
-    // The model sees provider and exposed tool; the upstream name stays in structured metadata.
-    assert.deepEqual(JSON.parse(content[0]?.text ?? "{}").searchToolkitRoute, { provider: "brave", tool: "brave_web_search" });
-    // Model-visible text is a compact rendering, not an escaped JSON dump.
-    assert.equal(content[1]?.text, ["1. Example (2026-09-30)", "   https://example.com", "   Line one", "   Line two"].join(String.fromCharCode(10)));
+    // The model sees provider and exposed tool as a compact route header; upstream details stay in structured metadata.
+    assert.equal(content[0]?.text, "[route brave/brave_web_search]");
+    // Model-visible text is a compact rendering with inline URL · date metadata, not an escaped JSON dump.
+    assert.equal(content[1]?.text, ["1. Example", "   https://example.com · 2026-09-30", "   Line one", "   Line two"].join(String.fromCharCode(10)));
   } finally {
     rotation.close();
     rmSync(directory, { recursive: true, force: true });
@@ -1126,6 +1126,45 @@ test("Octen covers octen_news_search, new search/news/extract params, and non-ba
       adapter.call("octen_search", { query: "q" }, "o-key", cfg),
       (err: unknown) => err instanceof HttpError && err.status === 403,
     );
+
+    // 5. Wave 2B regressions: whitespace-only query rejection, octen_extract pickDate, and octen_image_search empty imageUrl filtering.
+    for (const toolName of ["octen_search", "octen_news_search", "octen_broad_search"] as const) {
+      await assert.rejects(
+        adapter.call(toolName, { query: "   \t  " }, "o-key", cfg),
+        InvalidRequestError,
+      );
+    }
+
+    reply = {
+      code: 0,
+      data: {
+        results: [{
+          url: "https://example.com/dated",
+          status: "success",
+          title: "Dated",
+          full_content: "Body content",
+          time_published: "2026/5/9",
+        }],
+      },
+    };
+    const datedOut = await adapter.call("octen_extract", { url: "https://example.com/dated" }, "o-key", cfg) as { date?: string };
+    assert.equal(datedOut.date, "2026-05-09");
+
+    reply = {
+      code: 0,
+      data: {
+        results: [
+          { title: "Missing img", url: "", source_page: "https://img.example/0" },
+          { title: "Bad scheme", url: "data:image/png;base64,abc", source_page: "https://img.example/1" },
+          { title: "Good img", url: "https://cdn.example/good.jpg", source_page: "https://img.example/2" },
+        ],
+      },
+    };
+    const imgOut = await adapter.call("octen_image_search", { query: "cat", limit: 2 }, "o-key", cfg) as {
+      items: Array<{ title: string; imageUrl: string }>;
+    };
+    assert.equal(imgOut.items.length, 1);
+    assert.equal(imgOut.items[0]?.imageUrl, "https://cdn.example/good.jpg");
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -4,6 +4,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { MonidError } from "./errors.js";
 import { DEFAULT_MAX_JSON_BYTES, parseRateLimitResetMs, readLimitedText } from "./rest/base.js";
 import { objectRecord } from "./rest/normalize.js";
+import { isUnresolvedSecretRef } from "./secrets.js";
 import { keyFingerprint } from "./rotation.js";
 
 // Only audited, numeric zero-price operations. Do not infer a paid path from offer.regularEndpoint.
@@ -23,7 +24,25 @@ type Reply = { status: number; body: JsonObject; retryAfterMs: number | undefine
 const ACTIVE = new Set(["READY", "RUNNING", "STOPPING"]);
 const TERMINAL = new Set(["BLOCKED", "COMPLETED", "FAILED", "STOPPED", "TIMED_OUT"]);
 const RETAIN_MS = 7 * 24 * 60 * 60 * 1_000;
+const CHECKING_TTL_MS = 5 * 60_000;
 const initialized = new WeakSet<DatabaseSync>();
+
+const PENDING = "state NOT IN ('COMPLETED','STOPPED','FAILED','BLOCKED','TIMED_OUT','REJECTED')";
+const RUN_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+
+class LocalMonidLimit extends MonidError {}
+
+function immediate<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
 
 function initialize(db: DatabaseSync): void {
   if (initialized.has(db)) return;
@@ -48,6 +67,22 @@ function initialize(db: DatabaseSync): void {
       PRIMARY KEY(key_ref, bucket)
     );
   `);
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'monid_runs_inflight_uniq'").get()) {
+    immediate(db, () => {
+      // Keep every legacy receipt addressable. The original hex digest remains a searchable prefix on older duplicates.
+      db.exec(`
+        WITH pending AS (
+          SELECT operation, row_number() OVER (
+            PARTITION BY key_ref, tool, digest ORDER BY updated_at DESC, created_at DESC, operation
+          ) AS ordinal FROM monid_runs WHERE ${PENDING}
+        )
+        UPDATE monid_runs SET digest = digest || ':' || operation
+          WHERE operation IN (SELECT operation FROM pending WHERE ordinal > 1);
+        CREATE UNIQUE INDEX IF NOT EXISTS monid_runs_inflight_uniq ON monid_runs(key_ref, tool, digest)
+          WHERE ${PENDING};
+      `);
+    });
+  }
   initialized.add(db);
 }
 
@@ -84,8 +119,15 @@ async function request(
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
-  const data: unknown = JSON.parse(await readLimitedText(response, DEFAULT_MAX_JSON_BYTES));
-  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid Monid envelope");
+  let data: unknown;
+  try {
+    data = JSON.parse(await readLimitedText(response, DEFAULT_MAX_JSON_BYTES));
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid Monid envelope");
+  } catch (error) {
+    if (response.ok || signal.aborted) throw error;
+    // Preserve HTTP metadata even on a truncated gateway error. It cannot prove that a POST was rejected.
+    data = {};
+  }
   return { status: response.status, body: objectRecord(data), retryAfterMs: parseRateLimitResetMs(response.headers) };
 }
 
@@ -113,6 +155,7 @@ function rejection(reply: Reply, inspecting: boolean): MonidError {
         "request", "not_accepted", status);
     }
   }
+  if (inspecting && status === 429) return new MonidError("Monid request limit reached", "workspace", "not_accepted", status, retryAfterMs);
   return inspecting
     ? new MonidError("Unable to verify Monid pricing", "gateway", "not_accepted", status, retryAfterMs)
     : new MonidError("Monid acceptance unknown. Do not resubmit", "unknown", "unknown", status, retryAfterMs);
@@ -135,7 +178,7 @@ function verifyEndpoint(reply: Reply, spec: Endpoint, input: JsonObject): void {
 }
 
 function isOwned(run: JsonObject, spec: Endpoint, tag: string, id?: string): run is JsonObject & { runId: string; status: string } {
-  return typeof run.runId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(run.runId)
+  return typeof run.runId === "string" && RUN_ID.test(run.runId)
     && (!id || run.runId === id) && run.provider === spec.provider && run.endpoint === spec.endpoint
     && run.tag === tag && (run.tenantId === undefined || run.tenantId === "main")
     && typeof run.status === "string" && (ACTIVE.has(run.status) || TERMINAL.has(run.status));
@@ -182,6 +225,57 @@ async function cancelRun(key: string, spec: Endpoint, tag: string, id: string, o
   if (after.status === 200 && isOwned(after.body, spec, tag, id)) observe(after.body);
 }
 
+export interface PendingMonidRun {
+  operation: string;
+  key_ref: string;
+  tool: MonidTool;
+  state: string;
+  run_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+const RECEIPT = "operation, key_ref, tool, state, run_id, created_at, updated_at";
+
+export function listPendingMonidRuns(db: DatabaseSync): PendingMonidRun[] {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='monid_runs'").get()) return [];
+  return db.prepare(`SELECT ${RECEIPT} FROM monid_runs WHERE ${PENDING} ORDER BY updated_at DESC`)
+    .all() as unknown as PendingMonidRun[];
+}
+
+async function reconcileOne(db: DatabaseSync, key: string, row: PendingMonidRun, signal: AbortSignal): Promise<boolean> {
+  if (!row.run_id || !RUN_ID.test(row.run_id) || !Object.hasOwn(ENDPOINTS, row.tool)) return false;
+  const reply = await request(key, `runs/${row.run_id}`, signal);
+  if (reply.status !== 200 || !isOwned(reply.body, ENDPOINTS[row.tool], `search-${row.operation}`, row.run_id)
+    || !TERMINAL.has(reply.body.status)) return false;
+  return Boolean(db.prepare(`UPDATE monid_runs SET state = ?, reported_micros = ?, updated_at = ?
+    WHERE operation = ? AND key_ref = ? AND tool = ? AND run_id = ? AND ${PENDING}`)
+    .run(reply.body.status, reportedMicros(reply.body), Date.now(), row.operation, row.key_ref, row.tool, row.run_id).changes);
+}
+
+/** The operator can inspect outstanding receipts without replaying, paying for or stopping a job. */
+export async function reconcileMonidRuns(
+  db: DatabaseSync, keys: readonly string[], options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<{ reconciled: number; pending: PendingMonidRun[]; errors: number }> {
+  const byRef = new Map(keys.filter((key) => key.trim() && !isUnresolvedSecretRef(key)).map((key) => [keyFingerprint(key), key]));
+  const timeout = AbortSignal.timeout(options.timeoutMs ?? 15_000);
+  const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
+  let reconciled = 0;
+  let errors = 0;
+  for (const row of listPendingMonidRuns(db)) {
+    signal.throwIfAborted();
+    const key = byRef.get(row.key_ref);
+    if (!key || !row.run_id) continue;
+    try {
+      if (await reconcileOne(db, key, row, signal)) reconciled++;
+    } catch {
+      signal.throwIfAborted();
+      errors++;
+    }
+  }
+  return { reconciled, pending: listPendingMonidRuns(db), errors };
+}
+
 /** One logical attempt. The only Run POST is below. Polls and stop requests stay on this key. */
 export async function executeMonid(
   db: DatabaseSync, key: string, tool: MonidTool, fields: JsonObject, timeoutMs: number, caller?: AbortSignal,
@@ -196,11 +290,13 @@ export async function executeMonid(
   const route = { provider: spec.provider, endpoint: spec.endpoint };
   const input = spec.method === "GET" ? { queryParams: fields } : { body: fields };
   const payload = { ...route, input, maxCost: 0 };
+  const deadline = Date.now() + timeoutMs;
+  let deadlineExceeded = false;
   let submitted = false;
   let id: string | undefined;
   let terminal = false;
   function update(state: string, micros: number | null = null): void {
-    db.prepare("UPDATE monid_runs SET state = ?, run_id = ?, reported_micros = ?, updated_at = ? WHERE operation = ?")
+    db.prepare(`UPDATE monid_runs SET state = ?, run_id = ?, reported_micros = ?, updated_at = ? WHERE operation = ? AND ${PENDING}`)
       .run(state, id ?? null, micros, Date.now(), operation);
   }
   function observe(run: JsonObject): void {
@@ -208,54 +304,82 @@ export async function executeMonid(
     update(state, reportedMicros(run));
     terminal = TERMINAL.has(state);
   }
-  try {
-    signal.throwIfAborted();
-    initialize(db);
+  signal.throwIfAborted();
+  const digest = createHmac("sha256", key).update(JSON.stringify(payload)).digest("hex");
+  function checkLimit(): void {
     const limit = db.prepare("SELECT reset_at FROM monid_limits WHERE key_ref = ? AND bucket = ?").get(ref, bucket);
     const remainingMs = Number(limit?.reset_at) - Date.now();
-    if (remainingMs > 0) {
-      throw new MonidError("Monid rate limit is still active", "workspace", "not_accepted", 429, remainingMs);
+    if (remainingMs > 0) throw new LocalMonidLimit("Monid rate limit is still active", "workspace", "not_accepted", 429, remainingMs);
+  }
+  const findPrior = () => db.prepare(`SELECT ${RECEIPT} FROM monid_runs
+    WHERE key_ref = ? AND tool = ? AND (digest = ? OR digest GLOB ?) AND ${PENDING}
+    ORDER BY updated_at DESC LIMIT 1`).get(ref, tool, digest, `${digest}:*`) as unknown as PendingMonidRun | undefined;
+  const blocked = (prior: PendingMonidRun) => new MonidError(
+    `Monid has an unresolved prior submission (${prior.state}) for this request. Do not resubmit`,
+    "unknown", prior.run_id ? "accepted" : "unknown",
+  );
+  if (initialized.has(db) || db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='monid_limits'").get()) checkLimit();
+  initialize(db);
+  const prior = findPrior();
+  if (prior && (prior.state !== "CHECKING" || prior.run_id || prior.updated_at >= Date.now() - CHECKING_TTL_MS)) {
+    if (prior.run_id) {
+      let reconciled: boolean;
+      try {
+        reconciled = await reconcileOne(db, key, prior, signal);
+      } catch {
+        throw blocked(prior);
+      }
+      if (reconciled) throw new MonidError("Prior Monid run reconciled. No new run submitted", "unknown", "accepted");
     }
-    const digest = createHmac("sha256", key).update(JSON.stringify(payload)).digest("hex");
-    // Fail closed if an unresolved prior submission exists for the same (key_ref, tool, digest).
-    // Never replay a SUBMITTING, UNKNOWN, or active run under a fresh Idempotency-Key.
-    const prior = db.prepare(`SELECT state, run_id FROM monid_runs
-      WHERE key_ref = ? AND tool = ? AND digest = ?
-        AND state NOT IN ('COMPLETED','STOPPED','FAILED','BLOCKED','TIMED_OUT','REJECTED')
-      ORDER BY updated_at DESC LIMIT 1`).get(ref, tool, digest) as { state?: string; run_id?: string | null } | undefined;
-    if (prior) {
-      const priorAccepted = prior.run_id ? "accepted" : "unknown";
-      throw new MonidError(
-        `Monid has an unresolved prior submission (${prior.state ?? "UNKNOWN"}) for this request. Do not resubmit`,
-        "unknown",
-        priorAccepted,
-      );
-    }
-    // Check the actual authenticated price before sending any query. A promotion can end without notice.
+    throw blocked(prior);
+  }
+  // A local limit never enters the remote-error handler. There is no await inside either claim transaction.
+  try {
+    immediate(db, () => {
+      checkLimit();
+      const now = Date.now();
+      // A live inspector must still win the CHECKING -> SUBMITTING update before it can POST /run.
+      if (prior) db.prepare(`UPDATE monid_runs SET state = 'REJECTED', updated_at = ?
+        WHERE operation = ? AND state = 'CHECKING' AND run_id IS NULL AND updated_at < ?`)
+        .run(now, prior.operation, now - CHECKING_TTL_MS);
+      const concurrent = findPrior();
+      if (concurrent) throw blocked(concurrent);
+      db.prepare("DELETE FROM monid_limits WHERE reset_at <= ?").run(now);
+      db.prepare(`DELETE FROM monid_runs WHERE updated_at < ? AND NOT (${PENDING})`).run(now - RETAIN_MS);
+      db.prepare(`INSERT INTO monid_runs (operation, key_ref, tool, digest, state, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'CHECKING', ?, ?)`).run(operation, ref, tool, digest, now, now);
+    });
+  } catch (error) {
+    if (error instanceof MonidError) throw error;
+    throw new MonidError("Cannot claim Monid operation. Run withheld", "unknown", "unknown");
+  }
+  try {
     verifyEndpoint(await request(key, "inspect", signal, route), spec, fields);
     signal.throwIfAborted();
-    const now = Date.now();
-    db.prepare("DELETE FROM monid_runs WHERE updated_at < ? AND state IN ('COMPLETED','STOPPED','FAILED','BLOCKED','TIMED_OUT','REJECTED')")
-      .run(now - RETAIN_MS);
-    // Persist before the network boundary. A process crash in SUBMITTING is ambiguous, never permission to replay.
-    db.prepare(`INSERT INTO monid_runs (operation, key_ref, tool, digest, state, created_at, updated_at)
-      VALUES (?, ?, ?, ?, 'SUBMITTING', ?, ?)`).run(operation, ref, tool, digest, now, now);
+    immediate(db, () => {
+      checkLimit();
+      if (!db.prepare("UPDATE monid_runs SET state = 'SUBMITTING', updated_at = ? WHERE operation = ? AND state = 'CHECKING'")
+        .run(Date.now(), operation).changes) throw new MonidError("Monid claim lost. Run withheld", "unknown", "unknown");
+    });
     submitted = true;
     let reply = await request(key, "run", signal, { ...payload, tag }, operation);
     for (;;) {
       const run = reply.body;
       if (!isOwned(run, spec, tag, id)) {
         if (!id) throw rejection(reply, false);
-        throw new MonidError("Monid status could not be verified. Do not resubmit", "unknown", "accepted", reply.status);
+        throw new MonidError("Monid status could not be verified. Do not resubmit", "unknown", "accepted", reply.status, reply.retryAfterMs);
       }
       id = run.runId;
       observe(run);
       if (terminal) return safeOutput(reply, spec);
       if (reply.status !== 202 && reply.status !== 200) {
-        throw new MonidError("Monid accepted the run but status is unavailable", "unknown", "accepted", reply.status);
+        throw new MonidError("Monid accepted the run but status is unavailable", "unknown", "accepted", reply.status, reply.retryAfterMs);
       }
       const delay = Math.max(500, reply.retryAfterMs ?? 1_000);
-      if (delay > timeoutMs) throw new MonidError("Monid poll deferred beyond deadline", "unknown", "accepted");
+      if (Date.now() + delay > deadline) {
+        deadlineExceeded = true;
+        throw new MonidError("Monid poll deferred beyond deadline", "unknown", "accepted");
+      }
       await wait(delay, undefined, { signal });
       reply = await request(key, `runs/${id}`, signal);
     }
@@ -268,13 +392,19 @@ export async function executeMonid(
         : new MonidError(submitted ? "Monid outcome unavailable. Do not resubmit" : "Monid preflight unavailable",
           submitted ? "unknown" : "gateway", accepted);
     try {
-      if (submitted && !id) update(failure.acceptance === "not_accepted" ? "REJECTED" : "UNKNOWN");
-      if (failure.scope === "workspace" && failure.status === 429) {
-        const reset = Date.now() + Math.max(1_000, failure.retryAfterMs ?? 60_000);
-        db.prepare(`INSERT INTO monid_limits (key_ref, bucket, reset_at) VALUES (?, ?, ?)
-          ON CONFLICT(key_ref, bucket) DO UPDATE SET reset_at = max(reset_at, excluded.reset_at)`).run(ref, bucket, reset);
+      const rateLimited = !(error instanceof LocalMonidLimit) && failure.status === 429 && failure.scope !== "provider";
+      if (!id || rateLimited) immediate(db, () => {
+        if (!id) update(!submitted || failure.acceptance === "not_accepted" ? "REJECTED" : "UNKNOWN");
+        if (rateLimited) {
+          const reset = Date.now() + Math.max(1_000, failure.retryAfterMs ?? 60_000);
+          db.prepare(`INSERT INTO monid_limits (key_ref, bucket, reset_at) VALUES (?, ?, ?)
+            ON CONFLICT(key_ref, bucket) DO UPDATE SET reset_at = max(reset_at, excluded.reset_at)`).run(ref, bucket, reset);
+        }
+      });
+      if ((signal.aborted || deadlineExceeded) && id && !terminal) {
+        update("UNKNOWN");
+        await cancelRun(key, spec, tag, id, observe);
       }
-      if (signal.aborted && id && !terminal) await cancelRun(key, spec, tag, id, observe);
     } catch {
       // A failed receipt write or interrupted stop does not prove a rejection. Preserve the prior journal state.
       throw new MonidError("Monid reconciliation incomplete. Do not resubmit",
